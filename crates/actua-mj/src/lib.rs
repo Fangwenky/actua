@@ -633,6 +633,13 @@ impl SimKernel for MuJoCoKernel {
                 self.model_params_dirty = true;
             }
             Perturbation::SetBodyPose { body, pos, quat } => {
+                if !pos.iter().all(|c| c.is_finite()) {
+                    return Err(KernelError::Backend(format!(
+                        "invalid non-finite body position: {pos:?}"
+                    )));
+                }
+                let unit_quat = actua_kernel::validate_and_normalize_quat(*quat)
+                    .map_err(KernelError::Backend)?;
                 let &bid = self
                     .body_handle_to_id
                     .get(body)
@@ -645,10 +652,10 @@ impl SimKernel for MuJoCoKernel {
                     *qpos.add(0) = pos[0];
                     *qpos.add(1) = pos[1];
                     *qpos.add(2) = pos[2];
-                    *qpos.add(3) = quat[0];
-                    *qpos.add(4) = quat[1];
-                    *qpos.add(5) = quat[2];
-                    *qpos.add(6) = quat[3];
+                    *qpos.add(3) = unit_quat[0];
+                    *qpos.add(4) = unit_quat[1];
+                    *qpos.add(5) = unit_quat[2];
+                    *qpos.add(6) = unit_quat[3];
                     sys::mj_kinematics(self.model, self.data);
                 }
             }
@@ -1844,5 +1851,58 @@ mod tests {
         let grown = kernel.to_mjcf_xml_with_initial_cap(64).unwrap();
         assert_eq!(grown, full);
         assert!(grown.contains("<mujoco"));
+    }
+
+    #[test]
+    fn set_body_pose_validates_and_normalizes_quaternions() {
+        let mut kernel = MuJoCoKernel::from_scene(&sample_drop_scene(0.5)).unwrap();
+        let body = kernel.resolve_body("block").unwrap();
+
+        // Zero-norm quaternion rejected
+        assert!(kernel
+            .apply_perturbation(&Perturbation::SetBodyPose {
+                body,
+                pos: [0.0, 0.0, 0.5],
+                quat: [0.0, 0.0, 0.0, 0.0],
+            })
+            .is_err());
+
+        // NaN / Inf quaternion rejected
+        assert!(kernel
+            .apply_perturbation(&Perturbation::SetBodyPose {
+                body,
+                pos: [0.0, 0.0, 0.5],
+                quat: [f64::NAN, 0.0, 0.0, 0.0],
+            })
+            .is_err());
+        assert!(kernel
+            .apply_perturbation(&Perturbation::SetBodyPose {
+                body,
+                pos: [0.0, 0.0, 0.5],
+                quat: [f64::INFINITY, 0.0, 0.0, 0.0],
+            })
+            .is_err());
+
+        // Non-finite position rejected
+        assert!(kernel
+            .apply_perturbation(&Perturbation::SetBodyPose {
+                body,
+                pos: [f64::NAN, 0.0, 0.5],
+                quat: [1.0, 0.0, 0.0, 0.0],
+            })
+            .is_err());
+
+        // Non-unit finite quaternion is normalized and applied cleanly
+        kernel
+            .apply_perturbation(&Perturbation::SetBodyPose {
+                body,
+                pos: [0.25, -0.1, 0.6],
+                quat: [2.0, 0.0, 0.0, 0.0],
+            })
+            .unwrap();
+        kernel.forward().unwrap();
+        let st = kernel.body_state("block").unwrap();
+        assert!((st.pos[0] - 0.25).abs() < 1e-9);
+        assert!((st.quat[0] - 1.0).abs() < 1e-9);
     }
 }

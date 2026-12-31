@@ -1,0 +1,24 @@
+[package]
+name = "actua-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Local HTTP + WebSocket simulation server aligned 1:1 with Actua Web Studio (apps/studio) protocol"
+
+[dependencies]
+actua-dsl.workspace = true
+actua-kernel.workspace = true
+actua-mj.workspace = true
+actua-mujoco-sys.workspace = true
+actua-timeline.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+
+[lints]
+workspace = true

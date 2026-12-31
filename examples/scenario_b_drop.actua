@@ -1,0 +1,29 @@
+# Scenario B: Asymmetric concave STL L-bracket CoM, CoACD convex decomposition & drop test
+# Official Actua Phase 1 (M1) Benchmark Example B (PRD Section 2.3)
+
+world {
+  gravity: -9.81 m/s^2
+  dt: 1ms
+  solver_iters: 80
+  seed: 101
+}
+
+param drop_height = 0.35m range(0.10m .. 2.00m)
+param drop_pitch  = 15deg range(0deg .. 90deg)
+
+test_plate = box(1.5m, 1.5m, 0.05m)
+  | static
+  | mat("steel", mu=0.45, restitution=0.20)
+  | at(0, 0, -0.025m)
+  | probe(contact_force)
+
+bracket = mesh("assets/l_bracket.stl", unit="mm", repair="auto")
+  | mat("pla", density=1240 kg/m^3, mu=0.35, restitution=0.18)
+  | collider("coacd", max_hulls=16, threshold=0.04)
+  | on(test_plate.top, offset=(0, 0, drop_height))
+  | rot(ry=drop_pitch, rx=5deg)
+  | probe(com, inertia, pos, vel, ang_vel, contact_force, peak_accel, upright_angle)
+
+goal landed_stable: speed(bracket) < 0.02 m/s and ang_speed(bracket) < 0.1 rad/s hold(0.4s)
+goal upright_ok:    angle(bracket.up, world.up) < 20deg
+goal impact_safe:   peak_accel(bracket) < 785 m/s^2

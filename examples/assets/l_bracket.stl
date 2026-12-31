@@ -1,0 +1,142 @@
+solid l_bracket
+  facet normal 0.000000 -1.000000 0.000000
+    outer loop
+      vertex -80.000 -20.000 0.000
+      vertex 80.000 -20.000 0.000
+      vertex 80.000 -20.000 30.000
+    endloop
+  endfacet
+  facet normal 0.000000 -1.000000 0.000000
+    outer loop
+      vertex -80.000 -20.000 0.000
+      vertex 80.000 -20.000 30.000
+      vertex -50.000 -20.000 30.000
+    endloop
+  endfacet
+  facet normal 0.000000 -1.000000 0.000000
+    outer loop
+      vertex -80.000 -20.000 0.000
+      vertex -50.000 -20.000 30.000
+      vertex -50.000 -20.000 140.000
+    endloop
+  endfacet
+  facet normal 0.000000 -1.000000 0.000000
+    outer loop
+      vertex -80.000 -20.000 0.000
+      vertex -50.000 -20.000 140.000
+      vertex -80.000 -20.000 140.000
+    endloop
+  endfacet
+  facet normal 0.000000 1.000000 0.000000
+    outer loop
+      vertex -80.000 20.000 0.000
+      vertex 80.000 20.000 30.000
+      vertex 80.000 20.000 0.000
+    endloop
+  endfacet
+  facet normal 0.000000 1.000000 0.000000
+    outer loop
+      vertex -80.000 20.000 0.000
+      vertex -50.000 20.000 30.000
+      vertex 80.000 20.000 30.000
+    endloop
+  endfacet
+  facet normal 0.000000 1.000000 0.000000
+    outer loop
+      vertex -80.000 20.000 0.000
+      vertex -50.000 20.000 140.000
+      vertex -50.000 20.000 30.000
+    endloop
+  endfacet
+  facet normal 0.000000 1.000000 0.000000
+    outer loop
+      vertex -80.000 20.000 0.000
+      vertex -80.000 20.000 140.000
+      vertex -50.000 20.000 140.000
+    endloop
+  endfacet
+  facet normal 0.000000 0.000000 -1.000000
+    outer loop
+      vertex -80.000 -20.000 0.000
+      vertex 80.000 20.000 0.000
+      vertex 80.000 -20.000 0.000
+    endloop
+  endfacet
+  facet normal 0.000000 0.000000 -1.000000
+    outer loop
+      vertex -80.000 -20.000 0.000
+      vertex -80.000 20.000 0.000
+      vertex 80.000 20.000 0.000
+    endloop
+  endfacet
+  facet normal 1.000000 0.000000 0.000000
+    outer loop
+      vertex 80.000 -20.000 0.000
+      vertex 80.000 20.000 30.000
+      vertex 80.000 -20.000 30.000
+    endloop
+  endfacet
+  facet normal 1.000000 0.000000 0.000000
+    outer loop
+      vertex 80.000 -20.000 0.000
+      vertex 80.000 20.000 0.000
+      vertex 80.000 20.000 30.000
+    endloop
+  endfacet
+  facet normal 0.000000 0.000000 1.000000
+    outer loop
+      vertex 80.000 -20.000 30.000
+      vertex -50.000 20.000 30.000
+      vertex -50.000 -20.000 30.000
+    endloop
+  endfacet
+  facet normal 0.000000 -0.000000 1.000000
+    outer loop
+      vertex 80.000 -20.000 30.000
+      vertex 80.000 20.000 30.000
+      vertex -50.000 20.000 30.000
+    endloop
+  endfacet
+  facet normal 1.000000 0.000000 0.000000
+    outer loop
+      vertex -50.000 -20.000 30.000
+      vertex -50.000 20.000 140.000
+      vertex -50.000 -20.000 140.000
+    endloop
+  endfacet
+  facet normal 1.000000 0.000000 0.000000
+    outer loop
+      vertex -50.000 -20.000 30.000
+      vertex -50.000 20.000 30.000
+      vertex -50.000 20.000 140.000
+    endloop
+  endfacet
+  facet normal 0.000000 0.000000 1.000000
+    outer loop
+      vertex -50.000 -20.000 140.000
+      vertex -80.000 20.000 140.000
+      vertex -80.000 -20.000 140.000
+    endloop
+  endfacet
+  facet normal 0.000000 -0.000000 1.000000
+    outer loop
+      vertex -50.000 -20.000 140.000
+      vertex -50.000 20.000 140.000
+      vertex -80.000 20.000 140.000
+    endloop
+  endfacet
+  facet normal -1.000000 0.000000 0.000000
+    outer loop
+      vertex -80.000 -20.000 140.000
+      vertex -80.000 20.000 0.000
+      vertex -80.000 -20.000 0.000
+    endloop
+  endfacet
+  facet normal -1.000000 0.000000 0.000000
+    outer loop
+      vertex -80.000 -20.000 140.000
+      vertex -80.000 20.000 140.000
+      vertex -80.000 20.000 0.000
+    endloop
+  endfacet
+endsolid l_bracket

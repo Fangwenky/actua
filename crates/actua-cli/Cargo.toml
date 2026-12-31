@@ -1,0 +1,28 @@
+[package]
+name = "actua-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Actua CLI binary: eval, lint, run, serve, and mcp"
+
+[[bin]]
+name = "actua"
+path = "src/main.rs"
+
+[dependencies]
+actua-dsl.workspace = true
+actua-kernel.workspace = true
+actua-mcp.workspace = true
+actua-mj.workspace = true
+actua-mujoco-sys.workspace = true
+actua-render.workspace = true
+actua-server.workspace = true
+actua-timeline.workspace = true
+hex.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

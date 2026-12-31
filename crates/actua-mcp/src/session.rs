@@ -1,0 +1,1389 @@
+// Copyright 2026 Actua Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Stateful MCP simulation session implementing the 5 canonical primitives:
+//! `define`, `simulate`, `observe`, `intervene`, `export`.
+
+use crate::sandbox::{Sandbox, SandboxError};
+use actua_dsl::{compile_dsl, patch_dsl, CompileOptions};
+use actua_kernel::{
+    canonical_pair, evaluate_goal_expression, lint_scene_static, lint_zero_step_kernel,
+    validate_and_normalize_quat, Diagnostic, GeometryPrimitive, GoalEvalContext, LintConfig,
+    LintSeverity, SceneSpec, SimKernel,
+};
+use actua_mj::MuJoCoKernel;
+use actua_render::{render_four_view_sheet, render_view, DebugView};
+use actua_timeline::{
+    replay_from_root, ActorKind, InterventionEvent, InterventionKind, InterventionPayload, NodeId,
+    PhysicalEvent, TimelineStore,
+};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+use std::time::Instant;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum ToolError {
+    #[error("invalid arguments: {0}")]
+    InvalidArgs(String),
+    #[error("no active scene; call `define` first")]
+    NoScene,
+    #[error(transparent)]
+    Sandbox(#[from] SandboxError),
+    #[error("execution error: {0}")]
+    Runtime(String),
+}
+
+/// Result returned by a tool call (JSON payload + optional inline PNG attachments).
+#[derive(Debug, Clone)]
+pub struct ToolOutput {
+    pub json: Value,
+    pub images_base64: Vec<String>,
+    pub is_error: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct BranchGoalState {
+    hold_started_s: BTreeMap<String, f64>,
+    met_goals: BTreeMap<String, bool>,
+    prev_vel: BTreeMap<String, [f64; 3]>,
+    peak_accel_mps2: BTreeMap<String, f64>,
+}
+
+/// Stateful session backing `actua-mcp`.
+pub struct McpSession {
+    sandbox: Sandbox,
+    store: TimelineStore,
+    kernels: HashMap<String, MuJoCoKernel>,
+    branch_dsl: HashMap<String, String>,
+    branch_scene: HashMap<String, SceneSpec>,
+    branch_goals: HashMap<String, BranchGoalState>,
+    lint_config: LintConfig,
+}
+
+impl McpSession {
+    pub fn new(sandbox: Sandbox) -> Self {
+        let lint_config = LintConfig {
+            sandbox_roots: sandbox.roots().to_vec(),
+            ..LintConfig::default()
+        };
+        Self {
+            sandbox,
+            store: TimelineStore::new(128, 250),
+            kernels: HashMap::new(),
+            branch_dsl: HashMap::new(),
+            branch_scene: HashMap::new(),
+            branch_goals: HashMap::new(),
+            lint_config,
+        }
+    }
+
+    pub fn dispatch_tool(&mut self, name: &str, args: &Value) -> Result<ToolOutput, ToolError> {
+        match name {
+            "define" => self.tool_define(args),
+            "simulate" => self.tool_simulate(args),
+            "observe" => self.tool_observe(args),
+            "intervene" => self.tool_intervene(args),
+            "export" => self.tool_export(args),
+            other => Err(ToolError::InvalidArgs(format!("unknown tool '{other}'"))),
+        }
+    }
+
+    fn tool_define(&mut self, args: &Value) -> Result<ToolOutput, ToolError> {
+        let code = args
+            .get("code")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ToolError::InvalidArgs("define requires string field `code`".into()))?;
+        let mode = args
+            .get("mode")
+            .and_then(Value::as_str)
+            .unwrap_or("replace");
+        let strict = args.get("strict").and_then(Value::as_bool).unwrap_or(true);
+        let seed_override = args.get("seed").and_then(Value::as_u64);
+        let branch = args
+            .get("branch")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| self.store.active_branch.clone());
+
+        let effective_dsl = if mode == "patch" {
+            let base = self.branch_dsl.get(&branch).cloned().unwrap_or_default();
+            format!("{base}\n# patch\n{code}\n")
+        } else {
+            code.to_string()
+        };
+
+        let opts = CompileOptions {
+            seed_override,
+            base_dir: None,
+            cache_dir: Some(self.sandbox.primary_root().join(".actua-cache")),
+            sandbox_roots: self.sandbox.roots().to_vec(),
+            load_meshes: false,
+            ..Default::default()
+        };
+
+        // Parse & lower first without touching disk so multi-root sandbox resolution runs on every mesh path.
+        let mut scene = match if mode == "patch" {
+            let base = self.branch_dsl.get(&branch).cloned().unwrap_or_default();
+            patch_dsl(&base, code, &opts)
+        } else {
+            compile_dsl(code, &opts)
+        } {
+            Ok(s) => s,
+            Err(e) => {
+                let diag = Diagnostic {
+                    code: "DSL-E001".to_string(),
+                    severity: LintSeverity::Error,
+                    category: "dsl_parse_compile".to_string(),
+                    entity: None,
+                    related_entity: None,
+                    span: None,
+                    measured: json!({ "error": e.to_string() }),
+                    limit: json!({ "valid_dsl": true }),
+                    message: e.to_string(),
+                    hint: "Check Actua DSL v0.1 syntax via resource `actua://spec/dsl`."
+                        .to_string(),
+                };
+                return Ok(self.define_rollback_output(&branch, vec![diag]));
+            }
+        };
+
+        // Resolve every mesh asset across ALL configured --root directories via Sandbox::resolve_read!
+        let mut sandbox_diags = Vec::new();
+        let cache = actua_kernel::AssetCache::new(self.sandbox.primary_root().join(".actua-cache"));
+        for entity in &mut scene.entities {
+            if let GeometryPrimitive::Mesh {
+                ref mut path,
+                unit_scale,
+                repair,
+                ref mut mesh,
+            } = entity.primitive
+            {
+                if mesh.is_some() {
+                    continue;
+                }
+                match self.sandbox.resolve_read(path) {
+                    Ok(safe_path) => {
+                        *path = safe_path.to_string_lossy().into_owned();
+                        match actua_kernel::load_mesh_file(&safe_path, unit_scale) {
+                            Ok(loaded) => {
+                                let analysis = cache.analyze_and_decompose(
+                                    &loaded,
+                                    entity.material.density_kg_m3,
+                                    entity.mass_override,
+                                    &entity.collider,
+                                    repair,
+                                );
+                                *mesh = Some(loaded);
+                                entity.mesh_analysis = Some(analysis);
+                            }
+                            Err(err) => {
+                                sandbox_diags.push(Diagnostic {
+                                    code: "PHY-E006".to_string(),
+                                    severity: LintSeverity::Error,
+                                    category: "dangling_reference".to_string(),
+                                    entity: Some(entity.name.clone()),
+                                    related_entity: None,
+                                    span: entity.source_span,
+                                    measured: json!({ "asset_path": path, "error": err.to_string() }),
+                                    limit: json!({ "valid_mesh": true }),
+                                    message: format!("Failed to load mesh '{path}': {err}"),
+                                    hint: "Verify STL/OBJ/GLB format and file integrity."
+                                        .to_string(),
+                                });
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        sandbox_diags.push(Diagnostic {
+                            code: "PHY-E006".to_string(),
+                            severity: LintSeverity::Error,
+                            category: "dangling_reference".to_string(),
+                            entity: Some(entity.name.clone()),
+                            related_entity: None,
+                            span: entity.source_span,
+                            measured: json!({ "asset_path": path, "sandbox_error": err.to_string() }),
+                            limit: json!({ "within_root_sandbox": true }),
+                            message: format!("Asset '{path}' rejected by --root sandbox: {err}"),
+                            hint: "Place mesh files inside a configured `--root` directory."
+                                .to_string(),
+                        });
+                    }
+                }
+            }
+        }
+
+        // Stage 1: static Physics Lint
+        let mut report = lint_scene_static(&scene, &self.lint_config);
+        report.diagnostics.extend(sandbox_diags);
+        if strict && report.has_errors() {
+            return Ok(self.define_rollback_output(&branch, report.diagnostics));
+        }
+
+        // Stage 2: compile isolated candidate MuJoCoKernel & zero-step forward lint
+        let mut kernel = match MuJoCoKernel::from_scene(&scene) {
+            Ok(k) => k,
+            Err(err) => {
+                report.diagnostics.push(Diagnostic {
+                    code: "PHY-E004".to_string(),
+                    severity: LintSeverity::Error,
+                    category: "degenerate_geometry".to_string(),
+                    entity: None,
+                    related_entity: None,
+                    span: None,
+                    measured: json!({ "error": err.to_string() }),
+                    limit: json!({ "valid_model": true }),
+                    message: format!("MuJoCo compilation failed: {err}"),
+                    hint: "Inspect entity geometry, mass, and joints.".to_string(),
+                });
+                return Ok(self.define_rollback_output(&branch, report.diagnostics));
+            }
+        };
+
+        lint_zero_step_kernel(&scene, &mut kernel, &self.lint_config, &mut report);
+        if strict && report.has_errors() {
+            return Ok(self.define_rollback_output(&branch, report.diagnostics));
+        }
+
+        // Commit atomically to TimelineStore
+        let prov = kernel.provenance();
+        let root = self
+            .store
+            .register_root(&effective_dsl, scene.clone(), &prov);
+        let node_id = self
+            .store
+            .init_branch(&branch, root, scene.world.seed, &mut kernel)
+            .map_err(|e| ToolError::Runtime(e.to_string()))?;
+
+        let cameras: Vec<String> = scene
+            .entities
+            .iter()
+            .filter(|e| e.camera.is_some())
+            .map(|e| e.name.clone())
+            .collect();
+        let summary = json!({
+            "bodies": kernel.nbody(),
+            "dof": kernel.nv(),
+            "actuators": kernel.nu(),
+            "cameras": cameras,
+            "dt_ms": round4(kernel.dt() * 1000.0),
+            "platform_tag": prov.platform_tag,
+            "static_stability": kernel.static_stability(),
+        });
+
+        self.kernels.insert(branch.clone(), kernel);
+        self.branch_dsl.insert(branch.clone(), effective_dsl);
+        self.branch_scene.insert(branch.clone(), scene);
+        self.branch_goals
+            .insert(branch.clone(), BranchGoalState::default());
+
+        Ok(ToolOutput {
+            json: json!({
+                "committed": true,
+                "rolled_back": false,
+                "branch": branch,
+                "node_id": format!("n_{node_id:04}"),
+                "scene_summary": summary,
+                "lints": report.diagnostics,
+            }),
+            images_base64: Vec::new(),
+            is_error: false,
+        })
+    }
+
+    fn define_rollback_output(&self, branch: &str, lints: Vec<Diagnostic>) -> ToolOutput {
+        let prev_node = self
+            .store
+            .branches
+            .get(branch)
+            .map(|id| format!("n_{id:04}"))
+            .unwrap_or_else(|| "n_0000".to_string());
+        let (bodies, dof, actuators, dt_ms) = self
+            .kernels
+            .get(branch)
+            .map(|k| (k.nbody(), k.nv(), k.nu(), round4(k.dt() * 1000.0)))
+            .unwrap_or((0, 0, 0, 0.0));
+        ToolOutput {
+            json: json!({
+                "committed": false,
+                "rolled_back": true,
+                "branch": branch,
+                "node_id": prev_node,
+                "scene_summary": {
+                    "bodies": bodies,
+                    "dof": dof,
+                    "actuators": actuators,
+                    "dt_ms": dt_ms,
+                },
+                "lints": lints,
+            }),
+            images_base64: Vec::new(),
+            is_error: false,
+        }
+    }
+
+    fn tool_simulate(&mut self, args: &Value) -> Result<ToolOutput, ToolError> {
+        let branch = args
+            .get("branch")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| self.store.active_branch.clone());
+
+        if !self.kernels.contains_key(&branch) {
+            return Err(ToolError::NoScene);
+        }
+
+        // Optional parallel deterministic A/B sweep branches
+        if let Some(sweep_arr) = args.get("sweep").and_then(Value::as_array) {
+            let base_dsl = self
+                .branch_dsl
+                .get(&branch)
+                .cloned()
+                .ok_or(ToolError::NoScene)?;
+            let mut runs = Vec::with_capacity(sweep_arr.len());
+            for item in sweep_arr {
+                let sw_branch = item
+                    .get("branch")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ToolError::InvalidArgs("sweep item requires `branch`".into()))?;
+                let mut overrides = BTreeMap::new();
+                if let Some(obj) = item.get("params").and_then(Value::as_object) {
+                    for (k, v) in obj {
+                        if let Some(num) = v.as_f64() {
+                            overrides.insert(k.clone(), num);
+                        }
+                    }
+                }
+                let seed_override = item.get("seed").and_then(Value::as_u64);
+                let opts = CompileOptions {
+                    param_overrides: overrides,
+                    seed_override,
+                    base_dir: Some(self.sandbox.primary_root().to_path_buf()),
+                    cache_dir: Some(self.sandbox.primary_root().join(".actua-cache")),
+                    sandbox_roots: self.sandbox.roots().to_vec(),
+                    load_meshes: true,
+                };
+                let sw_scene =
+                    compile_dsl(&base_dsl, &opts).map_err(|e| ToolError::Runtime(e.to_string()))?;
+                let mut sw_kernel = MuJoCoKernel::from_scene(&sw_scene)
+                    .map_err(|e| ToolError::Runtime(e.to_string()))?;
+                let prov = sw_kernel.provenance();
+                let root = self.store.register_root(&base_dsl, sw_scene.clone(), &prov);
+                self.store
+                    .init_branch(sw_branch, root, sw_scene.world.seed, &mut sw_kernel)
+                    .map_err(|e| ToolError::Runtime(e.to_string()))?;
+                self.kernels.insert(sw_branch.to_string(), sw_kernel);
+                self.branch_dsl
+                    .insert(sw_branch.to_string(), base_dsl.clone());
+                self.branch_scene.insert(sw_branch.to_string(), sw_scene);
+                self.branch_goals
+                    .insert(sw_branch.to_string(), BranchGoalState::default());
+
+                let run_val = self.run_single_branch(sw_branch, args)?;
+                runs.push(run_val);
+            }
+            return Ok(ToolOutput {
+                json: json!({
+                    "status": "completed",
+                    "runs": runs,
+                }),
+                images_base64: Vec::new(),
+                is_error: false,
+            });
+        }
+
+        let run_val = self.run_single_branch(&branch, args)?;
+        let status = run_val
+            .get("stop_reason")
+            .and_then(Value::as_str)
+            .map(|r| {
+                if r.starts_with("until:") {
+                    "stopped_until"
+                } else if r == "diverged" {
+                    "diverged"
+                } else {
+                    "completed"
+                }
+            })
+            .unwrap_or("completed");
+
+        Ok(ToolOutput {
+            json: json!({
+                "status": status,
+                "runs": [run_val],
+            }),
+            images_base64: Vec::new(),
+            is_error: false,
+        })
+    }
+
+    fn run_single_branch(&mut self, branch: &str, args: &Value) -> Result<Value, ToolError> {
+        let dt = self.kernels.get(branch).ok_or(ToolError::NoScene)?.dt();
+        let total_steps = if let Some(s) = args.get("steps").and_then(Value::as_u64) {
+            s.max(1)
+        } else if let Some(dur) = args.get("duration_s").and_then(Value::as_f64) {
+            if dur <= 0.0 || !dur.is_finite() {
+                return Err(ToolError::InvalidArgs("duration_s must be > 0".into()));
+            }
+            (dur / dt).round().max(1.0) as u64
+        } else {
+            (1.0 / dt).round().max(1.0) as u64
+        };
+
+        let until_preds: Vec<String> = args
+            .get("until")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let t0 = Instant::now();
+        let mut steps_executed = 0u64;
+        let mut stop_reason = "duration_reached".to_string();
+        let mut last_node_id = *self.store.branches.get(branch).ok_or(ToolError::NoScene)?;
+
+        // When `until` predicates are specified, advance in small deterministic chunks so early-stop fires promptly.
+        let chunk_size: u64 = if until_preds.is_empty() {
+            total_steps
+        } else {
+            5
+        };
+
+        while steps_executed < total_steps {
+            let chunk = (total_steps - steps_executed).min(chunk_size);
+            let mut kernel = self.kernels.remove(branch).ok_or(ToolError::NoScene)?;
+            let res = self
+                .store
+                .advance_branch(branch, chunk, Vec::new(), &mut kernel);
+            let diverged = kernel.has_non_finite_state();
+            self.kernels.insert(branch.to_string(), kernel);
+
+            last_node_id = res.map_err(|e| ToolError::Runtime(e.to_string()))?;
+            steps_executed += chunk;
+
+            let goals_now = self.update_and_evaluate_branch_goals(branch, chunk as f64 * dt);
+
+            if diverged {
+                stop_reason = "diverged".to_string();
+                break;
+            }
+
+            if !until_preds.is_empty() {
+                if let Some(hit) = self.check_until_predicates(branch, &until_preds, &goals_now) {
+                    stop_reason = format!("until:{hit}");
+                    break;
+                }
+            }
+        }
+
+        let sim_time = self
+            .kernels
+            .get(branch)
+            .map(|k| k.sim_time())
+            .unwrap_or(0.0);
+        let diverged = self
+            .kernels
+            .get(branch)
+            .map(|k| k.has_non_finite_state())
+            .unwrap_or(false);
+        let wall_ms = round4(t0.elapsed().as_secs_f64() * 1000.0);
+        let goals = self.update_and_evaluate_branch_goals(branch, 0.0);
+
+        Ok(json!({
+            "branch": branch,
+            "node_id": format!("n_{last_node_id:04}"),
+            "steps_executed": steps_executed,
+            "sim_time_s": round4(sim_time),
+            "wall_ms": wall_ms,
+            "stop_reason": stop_reason,
+            "goals": goals,
+            "numeric_health": if diverged { "diverged" } else { "ok" },
+        }))
+    }
+
+    fn check_until_predicates(
+        &mut self,
+        branch: &str,
+        until_preds: &[String],
+        goals_now: &BTreeMap<String, bool>,
+    ) -> Option<String> {
+        let hist_pairs = self.historical_contact_pairs(branch);
+        let kernel = self.kernels.get(branch)?;
+        let bodies = kernel.body_states();
+        let contacts = kernel.contacts();
+        let peak_acc = self
+            .branch_goals
+            .get(branch)
+            .map(|g| g.peak_accel_mps2.clone())
+            .unwrap_or_default();
+        let ctx = GoalEvalContext {
+            bodies: &bodies,
+            contacts: &contacts,
+            historical_contact_pairs: &hist_pairs,
+            peak_accel_mps2: &peak_acc,
+        };
+
+        for pred in until_preds {
+            if let Some(&met) = goals_now.get(pred) {
+                if met {
+                    return Some(pred.clone());
+                }
+                continue;
+            }
+            if evaluate_goal_expression(pred, &ctx) {
+                return Some(pred.clone());
+            }
+        }
+        None
+    }
+
+    fn historical_contact_pairs(&mut self, branch: &str) -> BTreeSet<(String, String)> {
+        let mut pairs = BTreeSet::new();
+        if let Ok(summary) = self.store.observe_summary(branch, 200) {
+            for ev in &summary.event_timeline {
+                match ev {
+                    PhysicalEvent::ContactStart { pair, .. }
+                    | PhysicalEvent::ContactLost { pair, .. }
+                    | PhysicalEvent::Impact { pair, .. } => {
+                        pairs.insert(canonical_pair(&pair[0], &pair[1]));
+                    }
+                }
+            }
+            if let Some(ref peak) = summary.max_contact_force_n {
+                pairs.insert(canonical_pair(&peak.pair[0], &peak.pair[1]));
+            }
+        }
+        pairs
+    }
+
+    fn update_and_evaluate_branch_goals(
+        &mut self,
+        branch: &str,
+        chunk_dt_s: f64,
+    ) -> BTreeMap<String, bool> {
+        let mut out = BTreeMap::new();
+        let Some(scene) = self.branch_scene.get(branch).cloned() else {
+            return out;
+        };
+        let hist_pairs = self.historical_contact_pairs(branch);
+        let Some(kernel) = self.kernels.get(branch) else {
+            return out;
+        };
+        let bodies = kernel.body_states();
+        let contacts = kernel.contacts();
+        let t_s = kernel.sim_time();
+
+        let state = self.branch_goals.entry(branch.to_string()).or_default();
+        if chunk_dt_s > 0.0 {
+            for b in &bodies {
+                if let Some(&pv) = state.prev_vel.get(&b.name) {
+                    let dv = [
+                        b.lin_vel[0] - pv[0],
+                        b.lin_vel[1] - pv[1],
+                        b.lin_vel[2] - pv[2],
+                    ];
+                    let acc = (dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]).sqrt() / chunk_dt_s;
+                    let entry = state.peak_accel_mps2.entry(b.name.clone()).or_insert(0.0);
+                    if acc > *entry {
+                        *entry = acc;
+                    }
+                }
+                state.prev_vel.insert(b.name.clone(), b.lin_vel);
+            }
+        }
+
+        let ctx = GoalEvalContext {
+            bodies: &bodies,
+            contacts: &contacts,
+            historical_contact_pairs: &hist_pairs,
+            peak_accel_mps2: &state.peak_accel_mps2,
+        };
+
+        for g in &scene.goals {
+            let instant_met = evaluate_goal_expression(&g.expression, &ctx);
+            let met = if let Some(hold_s) = g.hold_s {
+                if instant_met {
+                    let start = *state.hold_started_s.entry(g.name.clone()).or_insert(t_s);
+                    (t_s - start) >= hold_s
+                } else {
+                    state.hold_started_s.remove(&g.name);
+                    false
+                }
+            } else {
+                instant_met
+            };
+            state.met_goals.insert(g.name.clone(), met);
+            out.insert(g.name.clone(), met);
+        }
+        out
+    }
+
+    fn tool_observe(&mut self, args: &Value) -> Result<ToolOutput, ToolError> {
+        let branch = args
+            .get("branch")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| self.store.active_branch.clone());
+        let detail = args
+            .get("detail")
+            .and_then(Value::as_str)
+            .unwrap_or("summary");
+        let max_events = args
+            .get("max_events")
+            .and_then(Value::as_u64)
+            .map(|v| (v as usize).min(100))
+            .unwrap_or(if detail == "summary" { 4 } else { 30 });
+        let entity_filter: Option<Vec<String>> =
+            args.get("entities").and_then(Value::as_array).map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            });
+
+        let summary = self
+            .store
+            .observe_summary(&branch, max_events)
+            .map_err(|e| ToolError::Runtime(e.to_string()))?;
+        let goals = self.update_and_evaluate_branch_goals(&branch, 0.0);
+
+        let ab_diff = if let Some(cmp_branch) = args.get("compare_branch").and_then(Value::as_str) {
+            let cmp = self
+                .store
+                .compare_branches(&branch, cmp_branch)
+                .map_err(|e| ToolError::Runtime(e.to_string()))?;
+            Some(json!({
+                "compare_branch": cmp.branch_b,
+                "peak_force_delta_N": round4(cmp.peak_contact_force_delta_n),
+                "peak_force_delta_pct": cmp.peak_contact_force_delta_pct.map(round4),
+                "energy_delta_J": round4(cmp.energy_final_delta_j),
+                "summary": cmp.summary_lines,
+            }))
+        } else {
+            None
+        };
+
+        let mut final_states = serde_json::Map::new();
+        for (name, st) in &summary.final_states {
+            if let Some(ref flt) = entity_filter {
+                if !flt.iter().any(|x| x == name) {
+                    continue;
+                }
+            } else if let Some(scene) = self.branch_scene.get(&branch) {
+                if scene
+                    .find_entity(name)
+                    .map(|e| e.is_static)
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+            }
+            final_states.insert(
+                name.clone(),
+                json!({
+                    "pos": [round4(st.pos[0]), round4(st.pos[1]), round4(st.pos[2])],
+                    "v": round4(st.speed_mps),
+                    "disp_m": round4(st.max_displacement_m),
+                    "tilt_deg": round4(st.upright_deg),
+                }),
+            );
+        }
+
+        let events_compact: Vec<Value> = summary
+            .event_timeline
+            .iter()
+            .take(max_events)
+            .map(|ev| match ev {
+                PhysicalEvent::ContactStart {
+                    t_s,
+                    pair,
+                    normal_n,
+                } => json!({
+                    "t": round4(*t_s),
+                    "type": "contact_start",
+                    "pair": pair,
+                    "fn_N": round4(*normal_n),
+                }),
+                PhysicalEvent::ContactLost { t_s, pair } => json!({
+                    "t": round4(*t_s),
+                    "type": "contact_lost",
+                    "pair": pair,
+                }),
+                PhysicalEvent::Impact {
+                    t_s,
+                    pair,
+                    peak_force_n,
+                    impulse_ns,
+                    bounces,
+                } => json!({
+                    "t": round4(*t_s),
+                    "type": "impact",
+                    "pair": pair,
+                    "peak_N": round4(*peak_force_n),
+                    "imp_Ns": round4(*impulse_ns),
+                    "bounces": bounces,
+                }),
+            })
+            .collect();
+
+        let peak_force = summary.max_contact_force_n.as_ref().map(|p| {
+            json!({
+                "N": round4(p.value),
+                "t": round4(p.t_s),
+                "pair": p.pair,
+            })
+        });
+
+        let mut payload = match detail {
+            "state" => {
+                let kernel = self.kernels.get(&branch).ok_or(ToolError::NoScene)?;
+                json!({
+                    "branch": branch,
+                    "node_id": summary.node_id,
+                    "sim_time_s": round4(kernel.sim_time()),
+                    "bodies": kernel.body_states(),
+                    "contacts": kernel.contacts(),
+                })
+            }
+            "events" => json!({
+                "branch": branch,
+                "node_id": summary.node_id,
+                "window_s": [round4(summary.window_s[0]), round4(summary.window_s[1])],
+                "event_timeline": events_compact,
+            }),
+            "metrics" => json!({
+                "branch": branch,
+                "node_id": summary.node_id,
+                "goals": goals,
+                "max_contact_force": peak_force,
+                "settling_s": summary.settling_time_s.map(round4),
+                "energy": {
+                    "e0_J": round4(summary.energy_and_health.e_initial_j),
+                    "ef_J": round4(summary.energy_and_health.e_final_j),
+                    "diss_J": round4(summary.energy_and_health.dissipated_j),
+                    "max_pen_mm": round4(summary.energy_and_health.max_penetration_mm),
+                },
+                "ab_diff": ab_diff,
+            }),
+            _ => {
+                let mut obj = serde_json::Map::new();
+                obj.insert("branch".into(), json!(branch));
+                obj.insert("node_id".into(), json!(summary.node_id));
+                obj.insert(
+                    "window_s".into(),
+                    json!([round3(summary.window_s[0]), round3(summary.window_s[1])]),
+                );
+                obj.insert("goals".into(), json!(goals));
+                obj.insert("events".into(), json!(events_compact));
+                obj.insert("peak_contact".into(), json!(peak_force));
+                obj.insert(
+                    "energy".into(),
+                    json!({
+                        "e0_J": round3(summary.energy_and_health.e_initial_j),
+                        "ef_J": round3(summary.energy_and_health.e_final_j),
+                        "diss_J": round3(summary.energy_and_health.dissipated_j),
+                        "pen_mm": round3(summary.energy_and_health.max_penetration_mm),
+                        "iters": summary.energy_and_health.solver_iters_max,
+                    }),
+                );
+                obj.insert(
+                    "settling_s".into(),
+                    json!(summary.settling_time_s.map(round3)),
+                );
+                obj.insert("final_states".into(), json!(final_states));
+                if let Some(diff) = ab_diff {
+                    obj.insert("ab_diff".into(), diff);
+                }
+                Value::Object(obj)
+            }
+        };
+
+        let mut images_base64 = Vec::new();
+        if let Some(render_obj) = args.get("render").and_then(Value::as_object) {
+            let scene = self.branch_scene.get(&branch).ok_or(ToolError::NoScene)?;
+            let kernel = self.kernels.get(&branch).ok_or(ToolError::NoScene)?;
+            let bodies = kernel.body_states();
+            let contacts = kernel.contacts();
+            let inline = render_obj
+                .get("inline")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let out_dir_opt = render_obj.get("out_dir").and_then(Value::as_str);
+
+            let requested_views: Vec<String> = render_obj
+                .get("views")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| s.to_ascii_lowercase())
+                        .collect()
+                })
+                .unwrap_or_else(|| vec!["4view".to_string()]);
+
+            let mut saved_files = Vec::new();
+            for vname in &requested_views {
+                let img = match vname.as_str() {
+                    "iso" => render_view(scene, &bodies, &contacts, DebugView::Iso, 240, 180),
+                    "top" => render_view(scene, &bodies, &contacts, DebugView::Top, 240, 180),
+                    "front" => render_view(scene, &bodies, &contacts, DebugView::Front, 240, 180),
+                    "side" => render_view(scene, &bodies, &contacts, DebugView::Side, 240, 180),
+                    _ => render_four_view_sheet(scene, &bodies, &contacts, 200, 150),
+                };
+                if inline {
+                    images_base64.push(img.to_png_base64());
+                }
+                if let Some(out_dir) = out_dir_opt {
+                    let rel = format!("{out_dir}/{branch}_{vname}.png");
+                    let dest = self.sandbox.resolve_write(&rel)?;
+                    if let Some(parent) = dest.parent() {
+                        fs::create_dir_all(parent)
+                            .map_err(|e| ToolError::Runtime(e.to_string()))?;
+                    }
+                    fs::write(&dest, img.to_png())
+                        .map_err(|e| ToolError::Runtime(e.to_string()))?;
+                    saved_files.push(dest.display().to_string());
+                }
+            }
+            if !saved_files.is_empty() {
+                if let Some(map) = payload.as_object_mut() {
+                    map.insert("rendered_files".to_string(), json!(saved_files));
+                }
+            }
+        }
+
+        Ok(ToolOutput {
+            json: payload,
+            images_base64,
+            is_error: false,
+        })
+    }
+
+    fn tool_intervene(&mut self, args: &Value) -> Result<ToolOutput, ToolError> {
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ToolError::InvalidArgs("intervene requires `action`".into()))?;
+        let branch = args
+            .get("branch")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| self.store.active_branch.clone());
+
+        match action {
+            "fork" => {
+                let target = args
+                    .get("target_branch")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        ToolError::InvalidArgs("fork requires `target_branch`".into())
+                    })?;
+                let src_head_id = *self.store.branches.get(&branch).ok_or(ToolError::NoScene)?;
+                let src_head_step = self.store.nodes[&src_head_id].step;
+                let requested_step = args
+                    .get("at_step")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(src_head_step)
+                    .min(src_head_step);
+
+                let scene = self
+                    .branch_scene
+                    .get(&branch)
+                    .cloned()
+                    .ok_or(ToolError::NoScene)?;
+                let dsl = self
+                    .branch_dsl
+                    .get(&branch)
+                    .cloned()
+                    .ok_or(ToolError::NoScene)?;
+
+                // Find exact node at requested_step or reconstruct deterministically from root!
+                let lineage = self
+                    .store
+                    .lineage(src_head_id)
+                    .map_err(|e| ToolError::Runtime(e.to_string()))?;
+                let exact_node = lineage
+                    .iter()
+                    .find(|n| n.step == requested_step)
+                    .map(|n| n.id);
+
+                let (node_id, new_kernel) = if let Some(exact_id) = exact_node {
+                    let nid = self
+                        .store
+                        .fork_branch(&branch, Some(exact_id), target, None)
+                        .map_err(|e| ToolError::Runtime(e.to_string()))?;
+                    let mut k = MuJoCoKernel::from_scene(&scene)
+                        .map_err(|e| ToolError::Runtime(e.to_string()))?;
+                    if let Some(snap) = self.store.keyframe_cache.get(&(nid, requested_step)) {
+                        k.restore_state(&actua_kernel::SimStateBlob {
+                            bytes: snap.kernel_state_blob.to_vec(),
+                        })
+                        .map_err(|e| ToolError::Runtime(e.to_string()))?;
+                    } else {
+                        // Cache miss: replay deterministically from CompiledRoot up to requested_step
+                        let root_hash = self.store.nodes[&nid].root_hash;
+                        let seed = self.store.nodes[&nid].seed;
+                        let root = self.store.roots[&root_hash].clone();
+                        let evs = self
+                            .store
+                            .branch_events(target)
+                            .map_err(|e| ToolError::Runtime(e.to_string()))?;
+                        let rep = replay_from_root(
+                            target,
+                            nid,
+                            &root,
+                            seed,
+                            requested_step,
+                            &evs,
+                            &mut k,
+                        )
+                        .map_err(|e| ToolError::Runtime(e.to_string()))?;
+                        k.restore_state(&rep.final_state)
+                            .map_err(|e| ToolError::Runtime(e.to_string()))?;
+                    }
+                    (nid, k)
+                } else {
+                    // Fork at an intermediate step between stored nodes: replay deterministically from root
+                    let root_hash = self.store.nodes[&src_head_id].root_hash;
+                    let seed = self.store.nodes[&src_head_id].seed;
+                    let root = self.store.roots[&root_hash].clone();
+                    let evs: Vec<InterventionEvent> = self
+                        .store
+                        .branch_events(&branch)
+                        .map_err(|e| ToolError::Runtime(e.to_string()))?
+                        .into_iter()
+                        .filter(|e| e.step < requested_step)
+                        .collect();
+                    let mut k = MuJoCoKernel::from_scene(&scene)
+                        .map_err(|e| ToolError::Runtime(e.to_string()))?;
+                    let prev_active = self.store.active_branch.clone();
+                    self.store
+                        .init_branch(target, root, seed, &mut k)
+                        .map_err(|e| ToolError::Runtime(e.to_string()))?;
+                    let nid = if requested_step > 0 {
+                        self.store
+                            .advance_branch(target, requested_step, evs, &mut k)
+                            .map_err(|e| ToolError::Runtime(e.to_string()))?
+                    } else {
+                        self.store.branches[target]
+                    };
+                    let _ = self.store.checkout_branch(&prev_active);
+                    (nid, k)
+                };
+
+                self.kernels.insert(target.to_string(), new_kernel);
+                self.branch_scene.insert(target.to_string(), scene);
+                self.branch_dsl.insert(target.to_string(), dsl);
+                self.branch_goals
+                    .insert(target.to_string(), BranchGoalState::default());
+
+                Ok(ToolOutput {
+                    json: json!({
+                        "action": "fork",
+                        "source_branch": branch,
+                        "target_branch": target,
+                        "at_step": requested_step,
+                        "node_id": format!("n_{node_id:04}"),
+                    }),
+                    images_base64: Vec::new(),
+                    is_error: false,
+                })
+            }
+            "checkout" => {
+                let node_id = self
+                    .store
+                    .checkout_branch(&branch)
+                    .map_err(|e| ToolError::Runtime(e.to_string()))?;
+                Ok(ToolOutput {
+                    json: json!({
+                        "action": "checkout",
+                        "active_branch": branch,
+                        "node_id": format!("n_{node_id:04}"),
+                    }),
+                    images_base64: Vec::new(),
+                    is_error: false,
+                })
+            }
+            "apply_impulse" | "set_pose" | "set_param" => {
+                let entity = args
+                    .get("entity")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ToolError::InvalidArgs(format!("{action} requires `entity`")))?;
+                let params = args.get("params").and_then(Value::as_object);
+                let head_id = *self.store.branches.get(&branch).ok_or(ToolError::NoScene)?;
+                let cur_step = self.store.nodes[&head_id].step;
+                let step = args
+                    .get("at_step")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(cur_step);
+
+                let (kind, payload) = match action {
+                    "apply_impulse" => {
+                        let f = parse_vec3_opt(params.and_then(|m| m.get("force")))
+                            .or_else(|| parse_vec3_opt(params.and_then(|m| m.get("impulse"))))
+                            .unwrap_or([1.0, 0.0, 0.0]);
+                        let t = parse_vec3_opt(params.and_then(|m| m.get("torque")))
+                            .unwrap_or([0.0; 3]);
+                        let dur = params
+                            .and_then(|m| m.get("duration_steps"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(1);
+                        (
+                            InterventionKind::ApplyImpulse,
+                            InterventionPayload::ApplyWrench {
+                                force: f,
+                                torque: t,
+                                duration_steps: dur,
+                            },
+                        )
+                    }
+                    "set_pose" => {
+                        let pos = parse_vec3_opt(params.and_then(|m| m.get("pos")))
+                            .unwrap_or([0.0, 0.0, 0.5]);
+                        if !pos.iter().all(|c| c.is_finite()) {
+                            return Err(ToolError::InvalidArgs(
+                                "set_pose `pos` contains non-finite values".into(),
+                            ));
+                        }
+                        let raw_quat = if let Some(qval) = params.and_then(|m| m.get("quat")) {
+                            let arr = qval.as_array().ok_or_else(|| {
+                                ToolError::InvalidArgs(
+                                    "set_pose `quat` must be a 4-element numeric array".into(),
+                                )
+                            })?;
+                            if arr.len() != 4 {
+                                return Err(ToolError::InvalidArgs(
+                                    "set_pose `quat` must have exactly 4 elements".into(),
+                                ));
+                            }
+                            let mut q = [0.0f64; 4];
+                            for (idx, item) in arr.iter().enumerate() {
+                                q[idx] = item.as_f64().ok_or_else(|| {
+                                    ToolError::InvalidArgs(
+                                        "set_pose `quat` elements must be finite numbers".into(),
+                                    )
+                                })?;
+                            }
+                            q
+                        } else {
+                            [1.0, 0.0, 0.0, 0.0]
+                        };
+                        let quat = validate_and_normalize_quat(raw_quat)
+                            .map_err(ToolError::InvalidArgs)?;
+                        (
+                            InterventionKind::SetPose,
+                            InterventionPayload::SetPose { pos, quat },
+                        )
+                    }
+                    _ => {
+                        if let Some(mu) = params.and_then(|m| m.get("mu")).and_then(Value::as_f64) {
+                            (
+                                InterventionKind::SetParam,
+                                InterventionPayload::SetFriction {
+                                    friction: [mu, 0.005, 0.0001],
+                                },
+                            )
+                        } else if let Some(mass) =
+                            params.and_then(|m| m.get("mass")).and_then(Value::as_f64)
+                        {
+                            (
+                                InterventionKind::SetParam,
+                                InterventionPayload::SetMass { mass_kg: mass },
+                            )
+                        } else {
+                            return Err(ToolError::InvalidArgs(
+                                "set_param requires `params.mu` or `params.mass`".into(),
+                            ));
+                        }
+                    }
+                };
+
+                let ev = InterventionEvent {
+                    event_id: 0,
+                    step,
+                    actor: ActorKind::Agent,
+                    kind,
+                    entity: Some(entity.to_string()),
+                    payload,
+                };
+                let mut kernel = self.kernels.remove(&branch).ok_or(ToolError::NoScene)?;
+                let res = self.store.advance_branch(&branch, 1, vec![ev], &mut kernel);
+                self.kernels.insert(branch.clone(), kernel);
+                let node_id: NodeId = res.map_err(|e| ToolError::Runtime(e.to_string()))?;
+
+                Ok(ToolOutput {
+                    json: json!({
+                        "action": action,
+                        "branch": branch,
+                        "entity": entity,
+                        "step": step,
+                        "node_id": format!("n_{node_id:04}"),
+                    }),
+                    images_base64: Vec::new(),
+                    is_error: false,
+                })
+            }
+            "poll_human" => {
+                let since_id = args
+                    .get("since_event_id")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.trim_start_matches("evt_").parse::<u64>().ok())
+                    .unwrap_or(0);
+                let events = self
+                    .store
+                    .branch_events(&branch)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|e| {
+                        matches!(e.actor, ActorKind::HumanViewport | ActorKind::HumanTeleop)
+                            && e.event_id > since_id
+                    })
+                    .map(|e| {
+                        json!({
+                            "event_id": format!("evt_{:04}", e.event_id),
+                            "kind": e.kind,
+                            "actor": e.actor,
+                            "step": e.step,
+                            "entity": e.entity,
+                            "payload": e.payload,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                Ok(ToolOutput {
+                    json: json!({
+                        "branch": branch,
+                        "human_interventions": events,
+                    }),
+                    images_base64: Vec::new(),
+                    is_error: false,
+                })
+            }
+            "cherry_pick" => {
+                let target = args
+                    .get("target_branch")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        ToolError::InvalidArgs("cherry_pick requires `target_branch`".into())
+                    })?;
+                let start = args
+                    .get("params")
+                    .and_then(|p| p.get("start_step"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let end = args
+                    .get("params")
+                    .and_then(|p| p.get("end_step"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(u64::MAX);
+                let new_branch = args
+                    .get("params")
+                    .and_then(|p| p.get("new_branch"))
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| format!("{target}_cp"));
+
+                let node_id = self
+                    .store
+                    .cherry_pick(
+                        &branch,
+                        start..end,
+                        target,
+                        &new_branch,
+                        MuJoCoKernel::from_scene,
+                    )
+                    .map_err(|e| ToolError::Runtime(e.to_string()))?;
+
+                // Register live kernel, scene, and DSL for `new_branch` so subsequent simulate/observe/export work!
+                let scene = self
+                    .branch_scene
+                    .get(target)
+                    .cloned()
+                    .ok_or(ToolError::NoScene)?;
+                let dsl = self
+                    .branch_dsl
+                    .get(target)
+                    .cloned()
+                    .ok_or(ToolError::NoScene)?;
+                let mut cp_kernel = MuJoCoKernel::from_scene(&scene)
+                    .map_err(|e| ToolError::Runtime(e.to_string()))?;
+                let replay = self
+                    .store
+                    .replay_branch(&new_branch, MuJoCoKernel::from_scene)
+                    .map_err(|e| ToolError::Runtime(e.to_string()))?;
+                cp_kernel
+                    .restore_state(&replay.final_state)
+                    .map_err(|e| ToolError::Runtime(e.to_string()))?;
+
+                self.kernels.insert(new_branch.clone(), cp_kernel);
+                self.branch_scene.insert(new_branch.clone(), scene);
+                self.branch_dsl.insert(new_branch.clone(), dsl);
+                self.branch_goals
+                    .insert(new_branch.clone(), BranchGoalState::default());
+
+                Ok(ToolOutput {
+                    json: json!({
+                        "action": "cherry_pick",
+                        "source_branch": branch,
+                        "target_branch": target,
+                        "new_branch": new_branch,
+                        "node_id": format!("n_{node_id:04}"),
+                    }),
+                    images_base64: Vec::new(),
+                    is_error: false,
+                })
+            }
+            other => Err(ToolError::InvalidArgs(format!(
+                "unknown intervene action '{other}'"
+            ))),
+        }
+    }
+
+    fn tool_export(&mut self, args: &Value) -> Result<ToolOutput, ToolError> {
+        let format = args
+            .get("format")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ToolError::InvalidArgs("export requires `format`".into()))?;
+        let out_raw = args
+            .get("out")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ToolError::InvalidArgs("export requires `out`".into()))?;
+        let branch = args
+            .get("branch")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| self.store.active_branch.clone());
+
+        let dest = self.sandbox.resolve_write(out_raw)?;
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).map_err(|e| ToolError::Runtime(e.to_string()))?;
+        }
+
+        let bytes_written = match format {
+            "actua" => {
+                let dsl = self.branch_dsl.get(&branch).ok_or(ToolError::NoScene)?;
+                fs::write(&dest, dsl).map_err(|e| ToolError::Runtime(e.to_string()))?;
+                dsl.len()
+            }
+            "mjcf" => {
+                let kernel = self.kernels.get(&branch).ok_or(ToolError::NoScene)?;
+                let xml = kernel
+                    .to_mjcf_xml()
+                    .map_err(|e| ToolError::Runtime(e.to_string()))?;
+                fs::write(&dest, &xml).map_err(|e| ToolError::Runtime(e.to_string()))?;
+                xml.len()
+            }
+            "csv" => {
+                let kernel = self.kernels.get(&branch).ok_or(ToolError::NoScene)?;
+                let mut csv = String::from("entity,x,y,z,vx,vy,vz,mass_kg\n");
+                for b in kernel.body_states() {
+                    csv.push_str(&format!(
+                        "{},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6}\n",
+                        b.name,
+                        b.pos[0],
+                        b.pos[1],
+                        b.pos[2],
+                        b.lin_vel[0],
+                        b.lin_vel[1],
+                        b.lin_vel[2],
+                        b.mass_kg
+                    ));
+                }
+                fs::write(&dest, &csv).map_err(|e| ToolError::Runtime(e.to_string()))?;
+                csv.len()
+            }
+            "json" => {
+                let summary = self
+                    .store
+                    .observe_summary(&branch, 100)
+                    .map_err(|e| ToolError::Runtime(e.to_string()))?;
+                let bytes = serde_json::to_vec_pretty(&summary)
+                    .map_err(|e| ToolError::Runtime(e.to_string()))?;
+                fs::write(&dest, &bytes).map_err(|e| ToolError::Runtime(e.to_string()))?;
+                bytes.len()
+            }
+            "png" => {
+                let scene = self.branch_scene.get(&branch).ok_or(ToolError::NoScene)?;
+                let kernel = self.kernels.get(&branch).ok_or(ToolError::NoScene)?;
+                let sheet = render_four_view_sheet(
+                    scene,
+                    &kernel.body_states(),
+                    &kernel.contacts(),
+                    240,
+                    180,
+                );
+                let png = sheet.to_png();
+                fs::write(&dest, &png).map_err(|e| ToolError::Runtime(e.to_string()))?;
+                png.len()
+            }
+            "actuabundle" => {
+                let dsl = self.branch_dsl.get(&branch).ok_or(ToolError::NoScene)?;
+                let kernel = self.kernels.get(&branch).ok_or(ToolError::NoScene)?;
+                let events = self
+                    .store
+                    .branch_events(&branch)
+                    .map_err(|e| ToolError::Runtime(e.to_string()))?;
+                let summary = self
+                    .store
+                    .observe_summary(&branch, 100)
+                    .map_err(|e| ToolError::Runtime(e.to_string()))?;
+                let head_id = self.store.branches[&branch];
+                let head = &self.store.nodes[&head_id];
+                let bundle = json!({
+                    "format": "actuabundle/v1",
+                    "branch": branch,
+                    "provenance": kernel.provenance(),
+                    "seed": head.seed,
+                    "step": head.step,
+                    "state_sha256": hex::encode(head.state_hash),
+                    "dsl_source": dsl,
+                    "interventions": events,
+                    "observe_summary": summary,
+                });
+                let bytes = serde_json::to_vec_pretty(&bundle)
+                    .map_err(|e| ToolError::Runtime(e.to_string()))?;
+                fs::write(&dest, &bytes).map_err(|e| ToolError::Runtime(e.to_string()))?;
+                bytes.len()
+            }
+            other => {
+                return Err(ToolError::InvalidArgs(format!(
+                    "unsupported export format '{other}'"
+                )))
+            }
+        };
+
+        Ok(ToolOutput {
+            json: json!({
+                "exported": true,
+                "format": format,
+                "branch": branch,
+                "path": dest.display().to_string(),
+                "bytes": bytes_written,
+            }),
+            images_base64: Vec::new(),
+            is_error: false,
+        })
+    }
+}
+
+fn parse_vec3_opt(v: Option<&Value>) -> Option<[f64; 3]> {
+    let arr = v?.as_array()?;
+    if arr.len() != 3 {
+        return None;
+    }
+    Some([arr[0].as_f64()?, arr[1].as_f64()?, arr[2].as_f64()?])
+}
+
+#[inline]
+fn round4(v: f64) -> f64 {
+    (v * 10_000.0).round() / 10_000.0
+}
+
+#[inline]
+fn round3(v: f64) -> f64 {
+    (v * 1_000.0).round() / 1_000.0
+}
