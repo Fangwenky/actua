@@ -1,6 +1,6 @@
 # Actua Studio (`apps/studio`)
 
-Lightweight **Vite + TypeScript + Three.js** Web 3D physics viewport, Event-Sourced branching timeline, live telemetry panel, and dual data-source studio implementing Actua Phase 1 (M1) — *Precision Kinetic Instrument*.
+Lightweight **Vite + TypeScript + Three.js** Web 3D physics viewport, Event-Sourced branching timeline, live telemetry panel, Mode C embodied Robot Camera PiP & Joint/Grasp Telemetry, and dual data-source studio implementing Actua Phase 1–2 (M1–M2) — *Precision Kinetic Instrument*.
 
 ## Quick Start
 
@@ -32,6 +32,8 @@ You can also click **Viewer** in the top bar to preview Zero-Chrome mode or **Ex
 
 ## Live WebSocket Protocol (for `actua-server` / SimCore Alignment)
 
-- Protocol types & codec: `apps/studio/src/protocol/types.ts`
+- Protocol types & codec: `apps/studio/src/protocol/types.ts` (M1 8 server + 4 client messages, plus M2 optional `camera_pip_frame`, `joint_telemetry_frame`, and `policy_status`)
 - `200ms` (`100–500ms`) authority/takeover handoff blender: `apps/studio/src/protocol/handoff.ts`
-- Live WebSocket client with reconnect & offline downgrade: `apps/studio/src/protocol/wsClient.ts`
+- Live WebSocket client with reconnect, strict runtime validation, & offline downgrade: `apps/studio/src/protocol/wsClient.ts`
+- Mode C Robot Camera PiP (Wrist / 3rd View / Turbo & Viridis Depth): `apps/studio/src/viewport/cameraPip.ts`
+- Mode C Joint & Grasp Telemetry (limits, torque saturation `>=85%` Amber / `>=100%` Crimson, EE error mm, Grasp Slip): `apps/studio/src/telemetry/jointTelemetry.ts`

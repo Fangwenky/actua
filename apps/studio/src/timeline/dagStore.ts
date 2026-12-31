@@ -95,6 +95,7 @@ export class TimelineDAGStore {
   }
 
   setCurrentTime(t_s: number): void {
+    if (!Number.isFinite(t_s)) return;
     const clamped = Math.max(0, Math.min(this.state.duration_s, t_s));
     this.state = {
       ...this.state,
@@ -103,6 +104,7 @@ export class TimelineDAGStore {
   }
 
   stepBy(deltaSteps: number): number {
+    if (!Number.isFinite(deltaSteps)) return this.state.current_time_s;
     const nextT = Math.max(
       0,
       Math.min(this.state.duration_s, this.state.current_time_s + deltaSteps * this.state.dt_s)
@@ -161,8 +163,16 @@ export class TimelineDAGStore {
       fork_time_s: t_s,
       origin: options.origin ?? 'human',
       params: { ...parent.params },
-      perturbations: parent.perturbations.map((p) => ({ ...p })),
-      takeover_spans: parent.takeover_spans.map((s) => ({ ...s })),
+      perturbations: parent.perturbations
+        .filter((p) => p.step <= step)
+        .map((p) => ({
+          ...p,
+          delta_pos: p.delta_pos ? ([...p.delta_pos] as Vec3) : undefined,
+          impulse_ns: p.impulse_ns ? ([...p.impulse_ns] as Vec3) : undefined,
+        })),
+      takeover_spans: parent.takeover_spans
+        .filter((s) => s.start_step <= step)
+        .map((s) => ({ ...s })),
       markers: options.markerKind
         ? [
             {
@@ -177,12 +187,23 @@ export class TimelineDAGStore {
     };
 
     const nextBranches = [...this.state.branches, forked];
-    // Keep DAG visually clean (max 5 lanes; never evict main)
+    // Keep DAG visually clean (max 5 lanes): never evict main, forked, compare target,
+    // or any branch still referenced as parent_id by another surviving branch.
     while (nextBranches.length > 5) {
+      const referencedParents = new Set<string>();
+      for (const br of nextBranches) {
+        if (br.parent_id !== null) {
+          referencedParents.add(br.parent_id);
+        }
+      }
       const evictIdx = nextBranches.findIndex(
-        (b) => b.id !== 'main' && b.id !== forked.id && b.id !== this.state.compare_branch_id
+        (b) =>
+          b.id !== 'main' &&
+          b.id !== forked.id &&
+          b.id !== this.state.compare_branch_id &&
+          !referencedParents.has(b.id)
       );
-      if (evictIdx > 0) nextBranches.splice(evictIdx, 1);
+      if (evictIdx >= 0) nextBranches.splice(evictIdx, 1);
       else break;
     }
 

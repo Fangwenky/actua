@@ -162,18 +162,49 @@ describe('P1-1: ParamSliderPanel In-Place Updates During Active Drag', () => {
     expect(store.getActiveBranch().id).not.toBe('main');
     expect(store.getActiveBranch().markers.some((m) => m.kind === 'param')).toBe(true);
   });
+
+  it('P2-4: syncs bound.startVal on external sync() so subsequent keyboard nudge commits accurate fromVal', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+    const commits: Array<{ key: string; from: number; to: number }> = [];
+
+    const panel = new ParamSliderPanel(container as unknown as HTMLElement, {
+      onPreview: () => {},
+      onCommit: (key, from, to) => {
+        commits.push({ key, from, to });
+      },
+      onReset: () => {},
+    });
+
+    // Initial render at friction = 0.25
+    panel.sync(SCENE_A_INCLINED_PLANE.params, { friction: 0.25 }, true);
+    const input = container.findInput('friction')!;
+
+    // External sync (e.g. branch switch or server timeline_sync) updates friction to 0.55
+    panel.sync(SCENE_A_INCLINED_PLANE.params, { friction: 0.55 }, false);
+    expect(input.value).toBe('0.55');
+
+    // Keyboard nudge fires input + change WITHOUT pointerdown
+    input.value = '0.56';
+    input.dispatch('input');
+    input.dispatch('change');
+
+    expect(commits).toEqual([{ key: 'friction', from: 0.55, to: 0.56 }]);
+  });
 });
 
-describe('P1-2: Responsive Workspace Viewport Net Area >= 60%', () => {
-  it('guarantees central 3D viewport area >= 60% at 1440x900, 1280x800, and 1920x1080', () => {
-    const l1440 = computeResponsiveWorkspaceLayout(1440, 900);
-    expect(l1440.viewportAreaRatio).toBeGreaterThanOrEqual(0.6);
+describe('P1-2 & M2: Responsive Workspace Viewport Net Area >= 60%', () => {
+  it('guarantees central 3D viewport area >= 60% at 1440x900, 1280x800, and 1920x1080 across Modes A, B, and C', () => {
+    for (const mode of ['A', 'B', 'C'] as const) {
+      const l1440 = computeResponsiveWorkspaceLayout(1440, 900, mode);
+      expect(l1440.viewportAreaRatio).toBeGreaterThanOrEqual(0.6);
 
-    const l1280 = computeResponsiveWorkspaceLayout(1280, 800);
-    expect(l1280.viewportAreaRatio).toBeGreaterThanOrEqual(0.6);
+      const l1280 = computeResponsiveWorkspaceLayout(1280, 800, mode);
+      expect(l1280.viewportAreaRatio).toBeGreaterThanOrEqual(0.6);
 
-    const l1920 = computeResponsiveWorkspaceLayout(1920, 1080);
-    expect(l1920.viewportAreaRatio).toBeGreaterThanOrEqual(0.6);
+      const l1920 = computeResponsiveWorkspaceLayout(1920, 1080, mode);
+      expect(l1920.viewportAreaRatio).toBeGreaterThanOrEqual(0.6);
+    }
   });
 });
 

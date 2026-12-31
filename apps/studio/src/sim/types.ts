@@ -1,6 +1,9 @@
 import {
   ContactForceSample,
+  ControlState,
   GoalStatus,
+  JointTelemetryFrameMsg,
+  PolicyStatusMsg,
   RigidBodyPose,
   SceneId,
   SimEventRecord,
@@ -93,9 +96,12 @@ export interface SimFrame {
   contacts: ContactForceSample[];
   telemetry: TelemetrySnapshot;
   goals: Record<string, GoalStatus>;
-  /** Mode C auxiliary kinematics */
+  /** Mode C auxiliary kinematics & embodied telemetry */
   eePos?: Vec3;
   gripperOpen?: number;
+  replayControlState?: ControlState;
+  jointTelemetry?: JointTelemetryFrameMsg;
+  policyStatus?: PolicyStatusMsg;
 }
 
 export interface BranchDiffSummary {

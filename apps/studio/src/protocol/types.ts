@@ -1,16 +1,20 @@
 /**
- * Actua Web Studio <-> actua-server WebSocket Protocol Definitions (Phase 1 / M1)
+ * Actua Web Studio <-> actua-server WebSocket Protocol Definitions (Phase 1 & Phase 2 / M1–M2)
  *
  * Strictly aligned with:
  * - docs/prd/actua-v1-prd-and-protocols.md (Sections 3, 4, 5)
  * - docs/alignment.md (Dual WASM preview / Native authority & 200ms HANDOFF_BLENDING)
- * - docs/design/actua-ui-ux-spec.md (Semantic actors, TimelineDAG, Diff cards)
+ * - docs/design/actua-ui-ux-spec.md (Semantic actors, TimelineDAG, Diff cards, Mode C PiP & Telemetry)
  */
 
-export const STUDIO_PROTOCOL_VERSION = '0.1.0';
+export const STUDIO_PROTOCOL_VERSION = '0.2.0';
 export const DEFAULT_HANDOFF_BLEND_MS = 200;
 export const MIN_HANDOFF_BLEND_MS = 100;
 export const MAX_HANDOFF_BLEND_MS = 500;
+
+export const MAX_CAMERA_PIP_DIMENSION = 4096;
+export const MAX_CAMERA_PIP_B64_LENGTH = 4 * 1024 * 1024; // ~3 MiB decoded ceiling
+export const MAX_JOINT_TELEMETRY_COUNT = 128;
 
 export type Vec3 = [number, number, number];
 /** Unit quaternion [x, y, z, w] */
@@ -274,6 +278,82 @@ export interface PongMsg {
   server_ts_ms: number;
 }
 
+/* =========================================================
+ * PHASE 2 (M2) EMBODIED SERVER -> STUDIO MESSAGES (OPTIONAL)
+ * ========================================================= */
+
+export type WellKnownCameraId = 'wrist' | 'third_person';
+export type CameraPipEncoding = 'rgb8_png_b64' | 'depth16_png_b64' | 'jpeg_b64';
+export type CameraPipChannel = 'color' | 'depth';
+export type PolicyClockMode = 'lockstep' | 'paced';
+
+/**
+ * Resolves the logical PiP stream channel ('color' vs 'depth') from frame encoding.
+ */
+export function getCameraPipChannel(encoding: CameraPipEncoding): CameraPipChannel {
+  return encoding === 'depth16_png_b64' ? 'depth' : 'color';
+}
+
+/**
+ * Builds the composite cache key `${cameraId}:${channel}` so RGB and Depth streams
+ * from the same camera_id (e.g. 'wrist') coexist without overwriting each other.
+ */
+export function makeCameraPipChannelKey(
+  cameraId: string,
+  channelOrEncoding: CameraPipChannel | CameraPipEncoding
+): string {
+  const channel: CameraPipChannel =
+    channelOrEncoding === 'color' || channelOrEncoding === 'depth'
+      ? channelOrEncoding
+      : getCameraPipChannel(channelOrEncoding);
+  return `${cameraId}:${channel}`;
+}
+
+export interface CameraPipFrameMsg {
+  type: 'camera_pip_frame';
+  camera_id: WellKnownCameraId | (string & {});
+  encoding: CameraPipEncoding;
+  width: number;
+  height: number;
+  sim_step: number;
+  sim_time_ns: number;
+  data_b64: string;
+  depth_min_m?: number;
+  depth_max_m?: number;
+}
+
+export interface JointTelemetrySample {
+  name: string;
+  pos_rad: number;
+  vel_rad_s: number;
+  torque_nm: number;
+  torque_limit_nm: number;
+  limit_min_rad: number;
+  limit_max_rad: number;
+}
+
+export interface JointTelemetryFrameMsg {
+  type: 'joint_telemetry_frame';
+  sim_step: number;
+  sim_time_ns: number;
+  joints: JointTelemetrySample[];
+  ee_pos_err_m: number;
+  grasp_slip_detected: boolean;
+  stage_progress: number;
+}
+
+export interface PolicyStatusMsg {
+  type: 'policy_status';
+  policy_name: string;
+  connected: boolean;
+  control_hz: number;
+  p99_latency_ms: number;
+  clock_mode: PolicyClockMode;
+  action_chunk_len: number;
+  action_chunk_idx: number;
+  reset_action_chunk_count: number;
+}
+
 export type ServerToClientMessage =
   | SessionHelloMsg
   | PoseFrameMsg
@@ -282,7 +362,10 @@ export type ServerToClientMessage =
   | AuthorityHandoffMsg
   | EventAppendedMsg
   | LintDiagnosticsMsg
-  | PongMsg;
+  | PongMsg
+  | CameraPipFrameMsg
+  | JointTelemetryFrameMsg
+  | PolicyStatusMsg;
 
 /* =========================================================
  * STUDIO -> SERVER MESSAGES
@@ -373,6 +456,14 @@ const VALID_MARKER_KINDS = new Set<TimelineMarkerKind>([
   'alert',
   'ok',
 ]);
+const VALID_CAMERA_ENCODINGS = new Set<CameraPipEncoding>([
+  'rgb8_png_b64',
+  'depth16_png_b64',
+  'jpeg_b64',
+]);
+const VALID_POLICY_CLOCK_MODES = new Set<PolicyClockMode>(['lockstep', 'paced']);
+const SAFE_CAMERA_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/;
+const STRICT_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -380,6 +471,49 @@ function isRecord(v: unknown): v is Record<string, unknown> {
 
 function isFiniteNum(v: unknown): v is number {
   return typeof v === 'number' && Number.isFinite(v);
+}
+
+function isNonNegativeInt(v: unknown): v is number {
+  return typeof v === 'number' && Number.isInteger(v) && v >= 0;
+}
+
+function isPositiveInt(v: unknown): v is number {
+  return typeof v === 'number' && Number.isInteger(v) && v > 0;
+}
+
+function isNonNegativeFinite(v: unknown): v is number {
+  return isFiniteNum(v) && v >= 0;
+}
+
+function isSafeCameraId(v: unknown): v is string {
+  return typeof v === 'string' && SAFE_CAMERA_ID_RE.test(v);
+}
+
+function isValidBase64Payload(v: unknown): v is string {
+  if (typeof v !== 'string') return false;
+  const len = v.length;
+  if (len === 0 || len > MAX_CAMERA_PIP_B64_LENGTH || len % 4 !== 0) return false;
+  return STRICT_BASE64_RE.test(v);
+}
+
+function isValidJointTelemetrySample(v: unknown): v is JointTelemetrySample {
+  if (!isRecord(v)) return false;
+  if (typeof v.name !== 'string' || v.name.trim().length === 0 || v.name.length > 64) {
+    return false;
+  }
+  if (
+    !isFiniteNum(v.pos_rad) ||
+    !isFiniteNum(v.vel_rad_s) ||
+    !isFiniteNum(v.torque_nm) ||
+    !isFiniteNum(v.torque_limit_nm) ||
+    v.torque_limit_nm <= 0 ||
+    !isFiniteNum(v.limit_min_rad) ||
+    !isFiniteNum(v.limit_max_rad) ||
+    v.limit_max_rad <= v.limit_min_rad
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function isNonEmptyString(v: unknown): v is string {
@@ -625,6 +759,69 @@ export function decodeServerMessage(raw: string): ServerToClientMessage | null {
           return null;
         }
         return parsed as unknown as PongMsg;
+      }
+      case 'camera_pip_frame': {
+        if (
+          !isSafeCameraId(parsed.camera_id) ||
+          typeof parsed.encoding !== 'string' ||
+          !VALID_CAMERA_ENCODINGS.has(parsed.encoding as CameraPipEncoding) ||
+          !isPositiveInt(parsed.width) ||
+          parsed.width > MAX_CAMERA_PIP_DIMENSION ||
+          !isPositiveInt(parsed.height) ||
+          parsed.height > MAX_CAMERA_PIP_DIMENSION ||
+          !isNonNegativeInt(parsed.sim_step) ||
+          !isNonNegativeFinite(parsed.sim_time_ns) ||
+          !isValidBase64Payload(parsed.data_b64)
+        ) {
+          return null;
+        }
+        const hasMin = parsed.depth_min_m !== undefined;
+        const hasMax = parsed.depth_max_m !== undefined;
+        if (hasMin && !isNonNegativeFinite(parsed.depth_min_m)) {
+          return null;
+        }
+        if (hasMax && (!isFiniteNum(parsed.depth_max_m) || parsed.depth_max_m <= 0)) {
+          return null;
+        }
+        if (hasMin && hasMax && (parsed.depth_max_m as number) <= (parsed.depth_min_m as number)) {
+          return null;
+        }
+        return parsed as unknown as CameraPipFrameMsg;
+      }
+      case 'joint_telemetry_frame': {
+        if (
+          !isNonNegativeInt(parsed.sim_step) ||
+          !isNonNegativeFinite(parsed.sim_time_ns) ||
+          !Array.isArray(parsed.joints) ||
+          parsed.joints.length > MAX_JOINT_TELEMETRY_COUNT ||
+          !parsed.joints.every(isValidJointTelemetrySample) ||
+          !isNonNegativeFinite(parsed.ee_pos_err_m) ||
+          typeof parsed.grasp_slip_detected !== 'boolean' ||
+          !isFiniteNum(parsed.stage_progress) ||
+          parsed.stage_progress < 0 ||
+          parsed.stage_progress > 1
+        ) {
+          return null;
+        }
+        return parsed as unknown as JointTelemetryFrameMsg;
+      }
+      case 'policy_status': {
+        if (
+          typeof parsed.policy_name !== 'string' ||
+          parsed.policy_name.trim().length === 0 ||
+          parsed.policy_name.length > 128 ||
+          typeof parsed.connected !== 'boolean' ||
+          !isNonNegativeFinite(parsed.control_hz) ||
+          !isNonNegativeFinite(parsed.p99_latency_ms) ||
+          typeof parsed.clock_mode !== 'string' ||
+          !VALID_POLICY_CLOCK_MODES.has(parsed.clock_mode as PolicyClockMode) ||
+          !isPositiveInt(parsed.action_chunk_len) ||
+          !isNonNegativeInt(parsed.action_chunk_idx) ||
+          !isNonNegativeInt(parsed.reset_action_chunk_count)
+        ) {
+          return null;
+        }
+        return parsed as unknown as PolicyStatusMsg;
       }
       default:
         return null;

@@ -2,17 +2,22 @@ import { HandoffBlender, HandoffState } from './handoff';
 import {
   ActorKind,
   AuthoritySource,
+  CameraPipChannel,
+  CameraPipFrameMsg,
   ClientInterveneAction,
   ClientToServerMessage,
   ControlState,
   DEFAULT_HANDOFF_BLEND_MS,
+  JointTelemetryFrameMsg,
   PlaybackAction,
+  PolicyStatusMsg,
   PoseFrameMsg,
   RigidBodyPose,
   STUDIO_PROTOCOL_VERSION,
   ServerToClientMessage,
   decodeServerMessage,
   encodeClientMessage,
+  makeCameraPipChannelKey,
 } from './types';
 
 export type WsConnectionStatus =
@@ -49,6 +54,9 @@ export interface WsClientListeners {
   onStatusChange?: (snapshot: WsClientSnapshot) => void;
   onMessage?: (msg: ServerToClientMessage) => void;
   onPoseFrame?: (frame: PoseFrameMsg) => void;
+  onCameraPipFrame?: (frame: CameraPipFrameMsg) => void;
+  onJointTelemetryFrame?: (frame: JointTelemetryFrameMsg) => void;
+  onPolicyStatus?: (status: PolicyStatusMsg) => void;
 }
 
 export interface ActuaWsClientOptions {
@@ -61,6 +69,7 @@ export interface ActuaWsClientOptions {
 }
 
 const WS_OPEN = 1;
+const MAX_CACHED_CAMERA_CHANNELS = 32;
 
 /**
  * Risk R1 provenance enforcement:
@@ -106,6 +115,9 @@ export class ActuaWsClient {
   private lastError: string | null = null;
   private droppedMessages = 0;
   private latestBodies: RigidBodyPose[] = [];
+  private latestCameraPipFrames = new Map<string, CameraPipFrameMsg>();
+  private latestJointTelemetry: JointTelemetryFrameMsg | null = null;
+  private latestPolicyStatus: PolicyStatusMsg | null = null;
   private listeners: WsClientListeners = {};
   private wsFactory: WebSocketFactory;
   private now: () => number;
@@ -137,6 +149,39 @@ export class ActuaWsClient {
 
   getDroppedMessageCount(): number {
     return this.droppedMessages;
+  }
+
+  getLatestCameraPipFrame(
+    cameraId: string,
+    channel?: CameraPipChannel
+  ): CameraPipFrameMsg | null {
+    if (channel) {
+      return this.latestCameraPipFrames.get(makeCameraPipChannelKey(cameraId, channel)) ?? null;
+    }
+    return (
+      this.latestCameraPipFrames.get(makeCameraPipChannelKey(cameraId, 'color')) ??
+      this.latestCameraPipFrames.get(makeCameraPipChannelKey(cameraId, 'depth')) ??
+      this.latestCameraPipFrames.get(cameraId) ??
+      null
+    );
+  }
+
+  getLatestCameraPipFrames(): ReadonlyMap<string, CameraPipFrameMsg> {
+    return this.latestCameraPipFrames;
+  }
+
+  getLatestJointTelemetry(): JointTelemetryFrameMsg | null {
+    return this.latestJointTelemetry;
+  }
+
+  getLatestPolicyStatus(): PolicyStatusMsg | null {
+    return this.latestPolicyStatus;
+  }
+
+  private clearLiveEmbodiedState(): void {
+    this.latestCameraPipFrames.clear();
+    this.latestJointTelemetry = null;
+    this.latestPolicyStatus = null;
   }
 
   getSnapshot(): WsClientSnapshot {
@@ -229,6 +274,7 @@ export class ActuaWsClient {
     this.clearReconnectTimer();
     this.detachAndCloseSocket(1000, 'Switching WebSocket connection');
     this.cancelActiveHandoff();
+    this.clearLiveEmbodiedState();
     this.manualDisconnect = false;
     this.reconnectAttempt = 0;
     this.lastError = null;
@@ -240,6 +286,7 @@ export class ActuaWsClient {
     this.clearReconnectTimer();
     this.detachAndCloseSocket(1000, 'Switched to offline demo');
     this.cancelActiveHandoff();
+    this.clearLiveEmbodiedState();
     this.status = 'offline_demo';
     this.authority = 'preview';
     this.platformTag = null;
@@ -501,6 +548,31 @@ export class ActuaWsClient {
         });
         break;
       }
+      case 'camera_pip_frame': {
+        const channelKey = makeCameraPipChannelKey(msg.camera_id, msg.encoding);
+        if (
+          !this.latestCameraPipFrames.has(channelKey) &&
+          this.latestCameraPipFrames.size >= MAX_CACHED_CAMERA_CHANNELS
+        ) {
+          const oldestKey = this.latestCameraPipFrames.keys().next().value;
+          if (oldestKey !== undefined) {
+            this.latestCameraPipFrames.delete(oldestKey);
+          }
+        }
+        this.latestCameraPipFrames.set(channelKey, msg);
+        this.listeners.onCameraPipFrame?.(msg);
+        break;
+      }
+      case 'joint_telemetry_frame': {
+        this.latestJointTelemetry = msg;
+        this.listeners.onJointTelemetryFrame?.(msg);
+        break;
+      }
+      case 'policy_status': {
+        this.latestPolicyStatus = msg;
+        this.listeners.onPolicyStatus?.(msg);
+        break;
+      }
       default:
         break;
     }
@@ -523,6 +595,7 @@ export class ActuaWsClient {
       }, delay);
     } else {
       // Graceful downgrade to offline demo replay (strictly preview authority)
+      this.clearLiveEmbodiedState();
       this.status = 'offline_demo';
       this.authority = 'preview';
       this.platformTag = null;

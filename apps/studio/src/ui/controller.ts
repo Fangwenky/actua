@@ -1,4 +1,5 @@
 import {
+  ControlState,
   DEFAULT_HANDOFF_BLEND_MS,
   PoseFrameMsg,
   RigidBodyPose,
@@ -11,12 +12,13 @@ import { ActuaWsClient, WsClientSnapshot } from '../protocol/wsClient';
 import { OfflineReplayEngine } from '../sim/replayEngine';
 import { SCENE_LIST, getSceneById, getSceneForMode } from '../sim/scenes';
 import { EntityGroupName, SceneDefinition, SimFrame } from '../sim/types';
+import { JointTelemetryPanel } from '../telemetry/jointTelemetry';
 import { renderSparkline } from '../telemetry/sparklines';
 import { TimelineDAGStore } from '../timeline/dagStore';
 import { clientXToTimelineTime, renderTimelineDAGCanvas } from '../timeline/timelineCanvas';
 import { downloadHtmlSnapshot, generateStandaloneHtmlSnapshot } from '../viewer/exporter';
 import { ParsedViewerConfig, buildViewerShareUrl } from '../viewer/viewerMode';
-import { PipCameraView, renderRobotCameraPiP } from '../viewport/cameraPip';
+import { RobotCameraPipController } from '../viewport/cameraPip';
 import {
   CameraPreset,
   PhysicsOverlayFlags,
@@ -69,6 +71,8 @@ export class StudioController {
   private dagStore: TimelineDAGStore;
   private viewport!: ThreeViewport;
   private paramPanel!: ParamSliderPanel;
+  private pipController!: RobotCameraPipController;
+  private jointTelemetryPanel!: JointTelemetryPanel;
 
   private currentScene: SceneDefinition;
   private currentMode: StudioMode;
@@ -80,7 +84,6 @@ export class StudioController {
   private overlays: PhysicsOverlayFlags;
   private selectedEntityId: string;
   private hiddenEntities = new Set<string>();
-  private pipCam: PipCameraView = 'wrist';
   private takeoverStartS: number | null = null;
   private takeoverElapsedS = 0;
   private hoverSparkTimeS: number | null = null;
@@ -133,6 +136,7 @@ export class StudioController {
     this.applyDocumentAttributes();
     this.applyResponsiveRailDefaults();
     this.initParamPanel();
+    this.initEmbodiedPanels();
     this.initViewport();
     this.bindEvents();
     this.setupSubscriptions();
@@ -283,12 +287,12 @@ export class StudioController {
               <div class="pip-header" id="pipDragHandle">
                 <div class="pip-status">
                   <span class="pip-status-dot"></span>
-                  <span>π0-fast</span>
-                  <span class="pip-metrics" id="pipPolicyHz">20Hz · 18ms</span>
+                  <span class="pip-policy-name" id="pipPolicyName">π0-fast</span>
+                  <span class="pip-metrics" id="pipPolicyHz">20 Hz · 18.0 ms</span>
                 </div>
                 <div class="pip-actions">
                   <button class="takeover-mini-btn" id="btnPipTakeover" title="Human Takeover (T)">Takeover</button>
-                  <button class="icon-btn-xs" id="btnPipCollapse" title="Collapse PiP">▾</button>
+                  <button class="icon-btn-xs" id="btnPipCollapse" aria-expanded="true" title="Collapse/expand PiP">▾</button>
                 </div>
               </div>
               <div class="pip-body">
@@ -296,10 +300,21 @@ export class StudioController {
                   <button class="pip-tab active" data-pip-cam="wrist">Wrist RGB</button>
                   <button class="pip-tab" data-pip-cam="third">3rd View</button>
                   <button class="pip-tab" data-pip-cam="depth">Depth</button>
+                  <button class="pip-colormap-btn" id="btnPipColormap" title="Switch Turbo / Viridis depth colormap">Turbo</button>
                 </div>
                 <div class="pip-canvas-wrap">
-                  <canvas id="pipCanvas" width="264" height="132"></canvas>
-                  <div class="pip-overlay-tag" id="pipCamTag">CAM_WRIST · 224×224 · ACTION CHUNK ON</div>
+                  <canvas id="pipCanvas" width="282" height="132"></canvas>
+                  <div class="pip-overlay-tag" id="pipCamTag">CAM_WRIST · 224×224 · ACTION CHUNK</div>
+                </div>
+                <div class="pip-footer-badges">
+                  <div class="pip-badge-group">
+                    <span class="pip-chip" id="pipChunkBadge">Chunk 00/16</span>
+                    <span class="pip-chip" id="pipClockBadge">LOCKSTEP</span>
+                  </div>
+                  <div class="pip-badge-group">
+                    <span class="pip-chip state" id="pipStateBadge">AUTONOMOUS</span>
+                    <span class="pip-chip provenance" id="pipProvenanceBadge">Preview</span>
+                  </div>
                 </div>
               </div>
             </div>
@@ -422,6 +437,14 @@ export class StudioController {
               </div>
             </div>
 
+            <div class="panel-section mode-c-only" id="jointTelemetrySection">
+              <div class="section-header">
+                <span class="micro-label">Joint &amp; Grasp Telemetry</span>
+                <span class="mono" style="font-size:9.5px;color:var(--text-muted);" id="jointSourceTag">6-DoF · SO-ARM100</span>
+              </div>
+              <div class="joint-telemetry-body" id="jointTelemetryBody"></div>
+            </div>
+
             <div class="panel-section grow">
               <div class="section-header">
                 <span class="micro-label">Events &amp; Intervention Diff</span>
@@ -506,9 +529,33 @@ export class StudioController {
   }
 
   private applyResponsiveRailDefaults(): void {
-    const layout = computeResponsiveWorkspaceLayout(window.innerWidth, window.innerHeight);
+    const layout = computeResponsiveWorkspaceLayout(
+      window.innerWidth,
+      window.innerHeight,
+      this.currentMode
+    );
     this.setRailCollapsed('left', layout.defaultLeftCollapsed, false);
     this.setRailCollapsed('right', layout.defaultRightCollapsed, false);
+  }
+
+  private initEmbodiedPanels(): void {
+    this.pipController = new RobotCameraPipController({
+      pipWindow: this.q('#pipWindow'),
+      dragHandle: this.q('#pipDragHandle'),
+      viewportWrap: this.q('#viewportWrap'),
+      canvas: this.q<HTMLCanvasElement>('#pipCanvas'),
+      tagEl: this.q('#pipCamTag'),
+      collapseBtn: this.q<HTMLButtonElement>('#btnPipCollapse'),
+      colormapBtn: this.q<HTMLButtonElement>('#btnPipColormap'),
+      policyNameEl: this.q('#pipPolicyName'),
+      policyMetricsEl: this.q('#pipPolicyHz'),
+      chunkBadgeEl: this.q('#pipChunkBadge'),
+      clockBadgeEl: this.q('#pipClockBadge'),
+      stateBadgeEl: this.q('#pipStateBadge'),
+      provenanceBadgeEl: this.q('#pipProvenanceBadge'),
+      viewTabs: this.root.querySelectorAll<HTMLButtonElement>('[data-pip-cam]'),
+    });
+    this.jointTelemetryPanel = new JointTelemetryPanel(this.q('#jointTelemetryBody'));
   }
 
   private setRailCollapsed(side: 'left' | 'right', collapsed: boolean, triggerResize = true): void {
@@ -650,6 +697,12 @@ export class StudioController {
         this.q<HTMLElement>('#viewportWrap').dataset.controlState = frame.control_state;
         this.renderAuthorityBadge(this.wsClient.getSnapshot());
       },
+      onJointTelemetryFrame: (jointFrame) => {
+        if (this.currentMode === 'C' && this.viewMode === 'workspace') {
+          this.jointTelemetryPanel.update(jointFrame);
+          this.q('#jointSourceTag').textContent = `${jointFrame.joints.length}-DoF · LIVE WS`;
+        }
+      },
       onMessage: (msg) => {
         if (msg.type === 'timeline_sync') {
           this.dagStore.syncFromServer(msg);
@@ -702,7 +755,7 @@ export class StudioController {
     const btnPip = this.q<HTMLButtonElement>('#btnPipTakeover');
     btnPip.classList.remove('active');
     btnPip.textContent = 'Takeover';
-    this.q('#pipPolicyHz').textContent = '20Hz · 18ms';
+    this.q('#pipPolicyHz').textContent = '20 Hz · 18.0 ms';
   }
 
   private switchScene(sceneId: SceneId, syncMode = true): void {
@@ -717,13 +770,16 @@ export class StudioController {
     this.hiddenEntities.clear();
     this.selectedEntityId = this.currentScene.defaultSelectedEntity;
     this.livePoseFrame = null;
+    this.pipController.clearDecodedFrames();
     this.dagStore.loadScene(this.currentScene);
     const active = this.dagStore.getActiveBranch();
     this.viewport.loadScene(this.currentScene, active.params.slope_deg ?? 25);
     this.viewport.setTool(this.tool);
     this.viewport.setOverlays(this.overlays);
     this.applyDocumentAttributes();
+    this.applyResponsiveRailDefaults();
     this.syncAllStaticUi();
+    this.viewport.resize();
   }
 
   private switchMode(mode: StudioMode): void {
@@ -736,9 +792,11 @@ export class StudioController {
       this.switchScene(targetScene.id, false);
     } else {
       this.applyDocumentAttributes();
+      this.applyResponsiveRailDefaults();
       this.viewport.setTool(this.tool);
       this.viewport.setOverlays(this.overlays);
       this.syncAllStaticUi();
+      this.viewport.resize();
     }
     this.showToast(
       `Mode ${mode}: ${mode === 'A' ? 'Physics Lab' : mode === 'B' ? 'Structure Inspect' : 'Embodied Loop'}`
@@ -809,7 +867,8 @@ export class StudioController {
       btnPip.textContent = 'Takeover';
       bannerTitle.textContent = 'HANDOFF_BLENDING · 200ms (reset_action_chunk=true)';
       handBackBtn.style.display = 'none';
-      this.q<HTMLElement>('#pipPolicyHz').textContent = '20Hz · 18ms';
+      this.takeoverStartS = null;
+      this.takeoverElapsedS = 0;
       this.playing = true;
       this.syncPlayButtons();
       this.showToast('200ms HANDOFF_BLENDING active · Action chunk reset & Diff generated', '--sem-agent');
@@ -833,11 +892,12 @@ export class StudioController {
   }
 
   private exportStandaloneHtml(): void {
+    const dag = this.dagStore.getState();
     const activeBranch = this.dagStore.getActiveBranch();
     const baseBranch = this.dagStore.getBaselineBranch();
-    const activeFrames = this.replayEngine.getTrajectory(this.currentScene, activeBranch);
-    const baselineFrames = this.replayEngine.getTrajectory(this.currentScene, baseBranch);
-    const diff = this.replayEngine.computeBranchDiff(this.currentScene, activeBranch, baseBranch);
+    const activeFrames = this.replayEngine.getTrajectory(this.currentScene, activeBranch, dag.branches);
+    const baselineFrames = this.replayEngine.getTrajectory(this.currentScene, baseBranch, dag.branches);
+    const diff = this.replayEngine.computeBranchDiff(this.currentScene, activeBranch, baseBranch, dag.branches);
     const snap = this.wsClient.getSnapshot();
 
     const html = generateStandaloneHtmlSnapshot({
@@ -1154,19 +1214,6 @@ export class StudioController {
 
     this.q('#btnPipTakeover').addEventListener('click', () => this.toggleTakeover());
     this.q('#btnHandBack').addEventListener('click', () => this.toggleTakeover(false));
-    this.q('#btnPipCollapse').addEventListener('click', () => {
-      const win = this.q('#pipWindow');
-      win.classList.toggle('collapsed');
-      this.q('#btnPipCollapse').textContent = win.classList.contains('collapsed') ? '▸' : '▾';
-    });
-    this.root.querySelectorAll<HTMLButtonElement>('[data-pip-cam]').forEach((tab) => {
-      tab.addEventListener('click', () => {
-        this.root.querySelectorAll('[data-pip-cam]').forEach((t) => t.classList.remove('active'));
-        tab.classList.add('active');
-        this.pipCam = tab.dataset.pipCam as PipCameraView;
-      });
-    });
-    this.bindPipDrag();
 
     const wsPopover = this.q('#wsPopover');
     this.q('#btnAuthority').addEventListener('click', () => {
@@ -1183,6 +1230,7 @@ export class StudioController {
     });
     this.q('#btnWsOffline').addEventListener('click', () => {
       this.livePoseFrame = null;
+      this.pipController.clearDecodedFrames();
       this.wsClient.disconnectToOfflineDemo();
       this.showToast('Switched to Offline Demo Replay (Preview)');
     });
@@ -1196,42 +1244,6 @@ export class StudioController {
     });
 
     window.addEventListener('keydown', this.boundKeyDown);
-  }
-
-  private bindPipDrag(): void {
-    const pipWin = this.q('#pipWindow');
-    const handle = this.q('#pipDragHandle');
-    const wrap = this.q('#viewportWrap');
-    let drag: { ox: number; oy: number; pw: number; ph: number; pl: number; pt: number; w: number; h: number } | null = null;
-
-    handle.addEventListener('pointerdown', (e) => {
-      if ((e.target as HTMLElement).closest('button')) return;
-      const rect = pipWin.getBoundingClientRect();
-      const parent = wrap.getBoundingClientRect();
-      drag = {
-        ox: e.clientX - rect.left,
-        oy: e.clientY - rect.top,
-        pw: parent.width,
-        ph: parent.height,
-        pl: parent.left,
-        pt: parent.top,
-        w: rect.width,
-        h: rect.height,
-      };
-      handle.setPointerCapture(e.pointerId);
-    });
-    handle.addEventListener('pointermove', (e) => {
-      if (!drag) return;
-      const nx = Math.max(8, Math.min(drag.pw - drag.w - 8, e.clientX - drag.pl - drag.ox));
-      const ny = Math.max(8, Math.min(drag.ph - drag.h - 8, e.clientY - drag.pt - drag.oy));
-      pipWin.style.left = `${nx}px`;
-      pipWin.style.top = `${ny}px`;
-      pipWin.style.right = 'auto';
-      pipWin.style.bottom = 'auto';
-    });
-    handle.addEventListener('pointerup', () => {
-      drag = null;
-    });
   }
 
   private toggleOverlay(key: keyof PhysicsOverlayFlags): void {
@@ -1567,7 +1579,12 @@ export class StudioController {
     listEl.textContent = '';
 
     if (active.id !== baseline.id) {
-      const diff = this.replayEngine.computeBranchDiff(this.currentScene, active, baseline);
+      const diff = this.replayEngine.computeBranchDiff(
+        this.currentScene,
+        active,
+        baseline,
+        dag.branches
+      );
       this.q('#expDrift').textContent = `+${diff.maxDisplacementCm.toFixed(1)} cm`;
       this.q('#expForce').textContent = `${diff.peakContactBranchN.toFixed(1)} N`;
       this.q('#expDiffSummary').textContent = diff.summary;
@@ -1732,7 +1749,8 @@ export class StudioController {
     return this.replayEngine.sampleAt(
       this.currentScene,
       this.dagStore.getActiveBranch(),
-      dag.current_time_s
+      dag.current_time_s,
+      dag.branches
     );
   }
 
@@ -1740,7 +1758,7 @@ export class StudioController {
     const dag = this.dagStore.getState();
     const branch = dag.branches.find((b) => b.id === branchId);
     if (!branch) return [];
-    const frames = this.replayEngine.getTrajectory(this.currentScene, branch);
+    const frames = this.replayEngine.getTrajectory(this.currentScene, branch, dag.branches);
     const pts: Vec3[] = [];
     const stride = Math.max(1, Math.floor(frames.length / 48));
     for (let i = 0; i < frames.length; i += stride) {
@@ -1761,9 +1779,19 @@ export class StudioController {
     const dag = this.dagStore.getState();
     const showBaseline = this.overlays.ghost && activeBranch.id !== baselineBranch.id;
 
-    const activeSeries = this.replayEngine.sampleTelemetrySeries(this.currentScene, activeBranch, 72);
+    const activeSeries = this.replayEngine.sampleTelemetrySeries(
+      this.currentScene,
+      activeBranch,
+      72,
+      dag.branches
+    );
     const baseSeries = showBaseline
-      ? this.replayEngine.sampleTelemetrySeries(this.currentScene, baselineBranch, 72)
+      ? this.replayEngine.sampleTelemetrySeries(
+          this.currentScene,
+          baselineBranch,
+          72,
+          dag.branches
+        )
       : null;
 
     const [m1, m2, m3] = this.currentScene.metrics;
@@ -1806,11 +1834,24 @@ export class StudioController {
 
     const m3Delta = this.q('#m3Delta');
     if (activeFrame.telemetry.slip_detected) {
-      m3Delta.textContent = this.currentScene.id === 'scene_b_bracket_drop' ? 'TILT ⚠' : 'PEAK ⚠';
+      m3Delta.textContent = this.currentScene.id === 'scene_b_bracket_drop' ? 'TILT ⚠' : 'SLIP ⚠';
       m3Delta.className = 'spark-delta alert';
     } else {
       m3Delta.textContent = 'NOMINAL';
       m3Delta.className = 'spark-delta ok';
+    }
+
+    if (this.currentMode === 'C') {
+      const liveJoint = this.wsClient.isLiveConnected()
+        ? this.wsClient.getLatestJointTelemetry()
+        : null;
+      const jointFrame = liveJoint ?? activeFrame.jointTelemetry ?? null;
+      if (jointFrame) {
+        this.jointTelemetryPanel.update(jointFrame);
+        this.q('#jointSourceTag').textContent = liveJoint
+          ? `${jointFrame.joints.length}-DoF · LIVE WS`
+          : `${jointFrame.joints.length}-DoF · SO-ARM100`;
+      }
     }
   }
 
@@ -1850,12 +1891,41 @@ export class StudioController {
 
       const activeBranch = this.dagStore.getActiveBranch();
       const baselineBranch = this.dagStore.getBaselineBranch();
+      const updatedTimeS = this.dagStore.getState().current_time_s;
       const activeFrame = this.getCurrentActiveFrame();
       const baselineFrame = this.replayEngine.sampleAt(
         this.currentScene,
         baselineBranch,
-        this.dagStore.getState().current_time_s
+        updatedTimeS,
+        this.dagStore.getState().branches
       );
+
+      // P2-2: Sync Mode C offline replay takeover_spans control cue when not in manual takeover
+      const isLive = this.wsClient.isLiveConnected();
+      const effectiveControlState: ControlState =
+        isLive || isTakeover || wsSnap.handoff.active || wsSnap.controlState === 'FAULT_ESTOP' || wsSnap.controlState === 'POLICY_UNDER_PERTURBATION'
+          ? wsSnap.controlState
+          : this.currentMode === 'C' && activeFrame.replayControlState
+            ? activeFrame.replayControlState
+            : wsSnap.controlState;
+
+      const viewportWrap = this.q<HTMLElement>('#viewportWrap');
+      if (viewportWrap.dataset.controlState !== effectiveControlState) {
+        viewportWrap.dataset.controlState = effectiveControlState;
+        if (!isLive && !isTakeover && !wsSnap.handoff.active) {
+          if (effectiveControlState === 'HUMAN_TAKEOVER') {
+            this.q('#takeoverBannerTitle').textContent = 'REPLAY · HUMAN TAKEOVER SPAN';
+            this.q('#takeoverBannerTimer').textContent = `${updatedTimeS.toFixed(2)}s`;
+            this.q<HTMLButtonElement>('#btnHandBack').style.display = 'none';
+          } else if (effectiveControlState === 'HANDOFF_BLENDING') {
+            this.q('#takeoverBannerTitle').textContent = 'REPLAY · HANDOFF_BLENDING (200ms)';
+            this.q('#takeoverBannerTimer').textContent = 'reset_chunk=true';
+            this.q<HTMLButtonElement>('#btnHandBack').style.display = 'none';
+          }
+        }
+      } else if (!isLive && !isTakeover && !wsSnap.handoff.active && effectiveControlState === 'HUMAN_TAKEOVER') {
+        this.q('#takeoverBannerTimer').textContent = `${updatedTimeS.toFixed(2)}s`;
+      }
 
       const blendedBodies: RigidBodyPose[] = this.wsClient.blendBodies(activeFrame.bodies);
       this.wsClient.setPreviewBodies(blendedBodies);
@@ -1867,18 +1937,21 @@ export class StudioController {
         showGhostDiff: activeBranch.id !== baselineBranch.id,
         activeTrail: this.getTrailPoints(activeBranch.id),
         baselineTrail: this.getTrailPoints(baselineBranch.id),
-        takeoverActive: isTakeover,
+        takeoverActive: effectiveControlState === 'HUMAN_TAKEOVER',
         nowMs,
       });
 
       if (this.currentMode === 'C') {
-        renderRobotCameraPiP(
-          this.q<HTMLCanvasElement>('#pipCanvas'),
-          this.q('#pipCamTag'),
-          activeFrame,
-          this.pipCam,
-          wsSnap.controlState
-        );
+        const livePolicy = isLive ? this.wsClient.getLatestPolicyStatus() : null;
+        this.pipController.render({
+          frame: activeFrame,
+          controlState: effectiveControlState,
+          authority: wsSnap.authority,
+          platformTag: wsSnap.platformTag,
+          isLiveConnected: isLive,
+          liveFrames: isLive ? this.wsClient.getLatestCameraPipFrames() : undefined,
+          policyStatus: livePolicy ?? activeFrame.policyStatus ?? null,
+        });
       }
 
       const updatedDag = this.dagStore.getState();
@@ -1944,6 +2017,7 @@ export class StudioController {
     this.unsubscribeTheme = null;
     this.wsClient.clearListeners();
     this.wsClient.disconnectToOfflineDemo();
+    this.pipController.dispose();
     this.viewport.dispose();
   }
 }
