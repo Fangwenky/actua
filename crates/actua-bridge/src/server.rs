@@ -15,10 +15,16 @@ use crate::rollout::{
     compute_trajectory_sha256, save_rollout_log, RobotActuatorMap, RolloutEvent, RolloutLog,
     StepDigest,
 };
-use actua_kernel::{SceneSpec, SimKernel};
-use actua_mj::MuJoCoKernel;
+use actua_kernel::{
+    blend_handoff_action, compute_spring_damper_force, HandoffBlendCurve, Perturbation, SceneSpec,
+    SimKernel, SpringDamperParams,
+};
+use actua_mj::{DragIkConfig, DragIkTarget, MuJoCoKernel};
 use actua_render::{RgbdCamera, RgbdFrame, RgbdRenderer};
-use actua_timeline::{ActorKind, TimelineStore};
+use actua_timeline::{
+    ActorKind, ArbiterState, InterventionEvent, InterventionKind, InterventionPayload,
+    TimelineStore, DEFAULT_HANDOFF_BLENDING_MS,
+};
 use futures_util::{SinkExt, StreamExt};
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
@@ -42,6 +48,110 @@ const SYNC_SOCKET_READ_TIMEOUT: Duration = Duration::from_millis(100);
 const STATS_PUBLISH_INTERVAL: Duration = Duration::from_millis(200);
 const LATENCY_WINDOW_CAP: usize = 256;
 
+/// Real-time external arbitration command injected into a live `PolicyBridgeServer`.
+#[derive(Debug, Clone)]
+pub enum BridgeArbiterCommand {
+    /// Engage `HUMAN_TAKEOVER`, flushing policy action chunks & entering Shadow Observe.
+    StartTakeover { reason: Option<String> },
+    /// Command explicit joint targets during `HUMAN_TAKEOVER`.
+    SetHumanJointTarget { q_target: Vec<f64>, gripper: f64 },
+    /// Solve 6-DoF DLS Drag-IK live during `HUMAN_TAKEOVER`.
+    SetHumanDragIk {
+        site_name: String,
+        target_pos: [f64; 3],
+        target_quat_wxyz: Option<[f64; 4]>,
+        gripper: f64,
+    },
+    /// Apply a deterministic virtual spring-damper perturbation on an environment body.
+    ApplySpringDrag {
+        entity: String,
+        target_pos: [f64; 3],
+        kp: f64,
+        kd: f64,
+        max_force_n: f64,
+        duration_steps: u64,
+    },
+    /// Transition `HUMAN_TAKEOVER -> HANDOFF_BLENDING` (clamped 100..=500ms, default 200ms)
+    /// with mandatory `reset_action_chunk = true` broadcast to connected policy clients.
+    StartHandoff { blend_duration_ms: f64 },
+    /// Emergency stop (`FAULT_ESTOP`).
+    FaultEstop { reason: String },
+    /// Clear `FAULT_ESTOP` back to `POLICY_AUTONOMOUS`.
+    ClearEstop,
+}
+
+/// Thread-safe handle allowing Studio / tests to drive 7-state arbitration on a live Policy Bridge.
+#[derive(Debug, Clone, Default)]
+pub struct BridgeArbiterHandle {
+    queue: Arc<Mutex<VecDeque<BridgeArbiterCommand>>>,
+}
+
+impl BridgeArbiterHandle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&self, cmd: BridgeArbiterCommand) {
+        if let Ok(mut q) = self.queue.lock() {
+            q.push_back(cmd);
+        }
+    }
+
+    pub fn start_takeover(&self, reason: Option<String>) {
+        self.push(BridgeArbiterCommand::StartTakeover { reason });
+    }
+
+    pub fn set_human_joint_target(&self, q_target: Vec<f64>, gripper: f64) {
+        self.push(BridgeArbiterCommand::SetHumanJointTarget { q_target, gripper });
+    }
+
+    pub fn set_human_drag_ik(
+        &self,
+        site_name: impl Into<String>,
+        target_pos: [f64; 3],
+        target_quat_wxyz: Option<[f64; 4]>,
+        gripper: f64,
+    ) {
+        self.push(BridgeArbiterCommand::SetHumanDragIk {
+            site_name: site_name.into(),
+            target_pos,
+            target_quat_wxyz,
+            gripper,
+        });
+    }
+
+    pub fn apply_spring_drag(
+        &self,
+        entity: impl Into<String>,
+        target_pos: [f64; 3],
+        kp: f64,
+        kd: f64,
+        max_force_n: f64,
+        duration_steps: u64,
+    ) {
+        self.push(BridgeArbiterCommand::ApplySpringDrag {
+            entity: entity.into(),
+            target_pos,
+            kp,
+            kd,
+            max_force_n,
+            duration_steps,
+        });
+    }
+
+    pub fn start_handoff(&self, blend_duration_ms: f64) {
+        self.push(BridgeArbiterCommand::StartHandoff { blend_duration_ms });
+    }
+
+    fn drain(&self) -> Vec<BridgeArbiterCommand> {
+        if let Ok(mut q) = self.queue.lock() {
+            q.drain(..).collect()
+        } else {
+            Vec::new()
+        }
+    }
+}
+
 /// Runtime configuration for `PolicyBridgeServer`.
 #[derive(Debug, Clone)]
 pub struct BridgeConfig {
@@ -56,6 +166,8 @@ pub struct BridgeConfig {
     pub record_log_path: Option<PathBuf>,
     /// Optional maximum number of connections before exiting cleanly (`None` = serve until stopped).
     pub max_connections: Option<usize>,
+    /// Shared arbiter command queue enabling live human takeover / Shadow Observe / handoff blending.
+    pub arbiter: BridgeArbiterHandle,
 }
 
 impl BridgeConfig {
@@ -70,6 +182,7 @@ impl BridgeConfig {
             obs_dof: 7,
             record_log_path: None,
             max_connections: None,
+            arbiter: BridgeArbiterHandle::new(),
         }
     }
 }
@@ -82,9 +195,11 @@ pub struct BridgeStats {
     pub control_hz: f64,
     pub p99_latency_ms: f64,
     pub clock_mode: String,
+    pub control_state: String,
     pub action_chunk_len: usize,
     pub action_chunk_idx: usize,
     pub reset_action_chunk_count: u64,
+    pub shadowed_action_count: u64,
     pub total_steps: u64,
 }
 
@@ -93,6 +208,7 @@ pub struct RunningBridgeServer {
     pub endpoint: String,
     pub transport: String,
     pub stats: Arc<Mutex<BridgeStats>>,
+    pub arbiter: BridgeArbiterHandle,
     stop_flag: Arc<AtomicBool>,
     finished_flag: Arc<AtomicBool>,
     join_handle: Option<thread::JoinHandle<()>>,
@@ -163,6 +279,7 @@ pub fn spawn_tcp_bridge(
     let stop_bg = Arc::clone(&stop_flag);
     let finished_bg = Arc::clone(&finished_flag);
     let stats_bg = Arc::clone(&stats);
+    let arbiter_ret = config.arbiter.clone();
     let cfg = Arc::new(config);
 
     let handle = thread::spawn(move || {
@@ -197,6 +314,7 @@ pub fn spawn_tcp_bridge(
         endpoint: local_addr.to_string(),
         transport: "tcp".to_string(),
         stats,
+        arbiter: arbiter_ret,
         stop_flag,
         finished_flag,
         join_handle: Some(handle),
@@ -250,6 +368,7 @@ pub fn spawn_uds_bridge(
     let stop_bg = Arc::clone(&stop_flag);
     let finished_bg = Arc::clone(&finished_flag);
     let stats_bg = Arc::clone(&stats);
+    let arbiter_ret = config.arbiter.clone();
     let cfg = Arc::new(config);
 
     let handle = thread::spawn(move || {
@@ -283,6 +402,7 @@ pub fn spawn_uds_bridge(
         endpoint,
         transport: "uds".to_string(),
         stats,
+        arbiter: arbiter_ret,
         stop_flag,
         finished_flag,
         join_handle: Some(handle),
@@ -411,8 +531,17 @@ struct BridgeConnectionState {
     active_chunk_len: usize,
     active_chunk_idx: usize,
     reset_action_chunk_count: u64,
+    shadowed_action_count: u64,
     control_step: u64,
     sim_step: u64,
+    arbiter_state: ArbiterState,
+    human_override: Option<(Vec<f64>, f64)>,
+    handoff_start_qpos: Vec<f64>,
+    handoff_start_gripper: f64,
+    handoff_elapsed_ms: f64,
+    handoff_total_ms: f64,
+    active_spring_drag: Option<(String, SpringDamperParams, u64)>,
+    outbound_ctrl_events: VecDeque<CtrlEventPayload>,
 }
 
 impl BridgeConnectionState {
@@ -475,8 +604,17 @@ impl BridgeConnectionState {
             active_chunk_len: 1,
             active_chunk_idx: 0,
             reset_action_chunk_count: 0,
+            shadowed_action_count: 0,
             control_step: 0,
             sim_step: 0,
+            arbiter_state: ArbiterState::PolicyAutonomous,
+            human_override: None,
+            handoff_start_qpos: vec![0.0; obs_dof],
+            handoff_start_gripper: 1.0,
+            handoff_elapsed_ms: 0.0,
+            handoff_total_ms: DEFAULT_HANDOFF_BLENDING_MS,
+            active_spring_drag: None,
+            outbound_ctrl_events: VecDeque::new(),
         })
     }
 
@@ -516,6 +654,165 @@ impl BridgeConnectionState {
         }
     }
 
+    fn control_state_code(&self) -> ControlStateCode {
+        match self.arbiter_state {
+            ArbiterState::Idle => ControlStateCode::Idle,
+            ArbiterState::PolicyAutonomous => ControlStateCode::PolicyAutonomous,
+            ArbiterState::PolicyUnderPerturbation => ControlStateCode::PolicyUnderPerturbation,
+            ArbiterState::HumanPausedEdit => ControlStateCode::HumanPausedEdit,
+            ArbiterState::HumanTakeover => ControlStateCode::HumanTakeover,
+            ArbiterState::HandoffBlending { .. } => ControlStateCode::HandoffBlending,
+            ArbiterState::FaultEstop => ControlStateCode::FaultEstop,
+        }
+    }
+
+    fn drain_external_arbiter_commands(&mut self, handle: &BridgeArbiterHandle) {
+        let cmds = handle.drain();
+        if cmds.is_empty() {
+            return;
+        }
+        let (_, cur_grip) = self.act_map.read_proprio_fast_into(
+            &self.kernel,
+            &mut self.qpos_scratch,
+            &mut self.qvel_scratch,
+            &mut self.qfrc_scratch,
+        );
+        for cmd in cmds {
+            match cmd {
+                BridgeArbiterCommand::StartTakeover { reason } => {
+                    if let Ok(next) = self
+                        .arbiter_state
+                        .transition(ArbiterState::HumanTakeover, true)
+                    {
+                        self.arbiter_state = next;
+                        self.clear_action_chunk();
+                        self.human_override = Some((self.qpos_scratch.clone(), cur_grip));
+                        self.outbound_ctrl_events.push_back(CtrlEventPayload {
+                            event_kind: "control_state_change".to_string(),
+                            new_state: Some("HUMAN_TAKEOVER".to_string()),
+                            reason: reason.or_else(|| Some("human_takeover_engaged".to_string())),
+                            reset_action_chunk: true,
+                            sim_step: self.sim_step,
+                        });
+                    }
+                }
+                BridgeArbiterCommand::SetHumanJointTarget { q_target, gripper } => {
+                    let g = if gripper.is_finite() {
+                        gripper.clamp(0.0, 1.0)
+                    } else {
+                        cur_grip
+                    };
+                    self.human_override = Some((q_target, g));
+                }
+                BridgeArbiterCommand::SetHumanDragIk {
+                    site_name,
+                    target_pos,
+                    target_quat_wxyz,
+                    gripper,
+                } => {
+                    let target = DragIkTarget {
+                        site_name,
+                        target_pos,
+                        target_quat_wxyz,
+                        arm_joints: self.act_map.arm_joint_names.clone(),
+                    };
+                    let dt_s = (self.dt_ns as f64) * 1e-9 * (self.control_period_steps as f64);
+                    let cfg = DragIkConfig {
+                        step_dt_s: Some(dt_s.max(0.002)),
+                        max_iterations: 4,
+                        ..DragIkConfig::default()
+                    };
+                    if let Ok(sol) = self.kernel.solve_drag_ik(&target, &cfg) {
+                        let mut q_full = self.qpos_scratch.clone();
+                        for (i, &v) in sol.q_target.iter().enumerate() {
+                            if i < q_full.len() {
+                                q_full[i] = v;
+                            }
+                        }
+                        let g = if gripper.is_finite() {
+                            gripper.clamp(0.0, 1.0)
+                        } else {
+                            cur_grip
+                        };
+                        self.human_override = Some((q_full, g));
+                    }
+                }
+                BridgeArbiterCommand::ApplySpringDrag {
+                    entity,
+                    target_pos,
+                    kp,
+                    kd,
+                    max_force_n,
+                    duration_steps,
+                } => {
+                    if let Ok(params) = SpringDamperParams::new(target_pos, kp, kd, max_force_n) {
+                        let clear_step = self.sim_step.saturating_add(duration_steps.max(1));
+                        self.active_spring_drag = Some((entity, params, clear_step));
+                        if self.arbiter_state == ArbiterState::PolicyAutonomous {
+                            self.arbiter_state = ArbiterState::PolicyUnderPerturbation;
+                            self.outbound_ctrl_events.push_back(CtrlEventPayload {
+                                event_kind: "control_state_change".to_string(),
+                                new_state: Some("POLICY_UNDER_PERTURBATION".to_string()),
+                                reason: Some("human_spring_drag".to_string()),
+                                reset_action_chunk: false,
+                                sim_step: self.sim_step,
+                            });
+                        }
+                    }
+                }
+                BridgeArbiterCommand::StartHandoff { blend_duration_ms } => {
+                    let target_state = ArbiterState::handoff_blending(blend_duration_ms);
+                    if let Ok(next) = self.arbiter_state.transition(target_state, true) {
+                        let total_ms = match next {
+                            ArbiterState::HandoffBlending { total_ms, .. } => total_ms,
+                            _ => DEFAULT_HANDOFF_BLENDING_MS,
+                        };
+                        self.arbiter_state = next;
+                        self.clear_action_chunk();
+                        let (start_q, start_g) = self
+                            .human_override
+                            .clone()
+                            .unwrap_or_else(|| (self.qpos_scratch.clone(), cur_grip));
+                        self.handoff_start_qpos = start_q;
+                        self.handoff_start_gripper = start_g;
+                        self.handoff_elapsed_ms = 0.0;
+                        self.handoff_total_ms = total_ms;
+                        self.outbound_ctrl_events.push_back(CtrlEventPayload {
+                            event_kind: "handoff_ready".to_string(),
+                            new_state: Some("HANDOFF_BLENDING".to_string()),
+                            reason: Some(format!("handoff_blending_{:.0}ms", total_ms)),
+                            reset_action_chunk: true,
+                            sim_step: self.sim_step,
+                        });
+                    }
+                }
+                BridgeArbiterCommand::FaultEstop { reason } => {
+                    self.arbiter_state = ArbiterState::FaultEstop;
+                    self.clear_action_chunk();
+                    self.outbound_ctrl_events.push_back(CtrlEventPayload {
+                        event_kind: "control_state_change".to_string(),
+                        new_state: Some("FAULT_ESTOP".to_string()),
+                        reason: Some(reason),
+                        reset_action_chunk: true,
+                        sim_step: self.sim_step,
+                    });
+                }
+                BridgeArbiterCommand::ClearEstop => {
+                    if self.arbiter_state == ArbiterState::FaultEstop {
+                        self.arbiter_state = ArbiterState::PolicyAutonomous;
+                        self.outbound_ctrl_events.push_back(CtrlEventPayload {
+                            event_kind: "control_state_change".to_string(),
+                            new_state: Some("POLICY_AUTONOMOUS".to_string()),
+                            reason: Some("estop_cleared".to_string()),
+                            reset_action_chunk: true,
+                            sim_step: self.sim_step,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     fn encode_current_obs(&mut self) {
         let sim_step = self.sim_step;
         let sim_time_ns = sim_step * self.dt_ns;
@@ -542,11 +839,12 @@ impl BridgeConnectionState {
             }
         }
 
+        let wire_state = self.control_state_code();
         encode_obs_frame_into(
             &mut self.tx_buf,
             sim_step,
             sim_time_ns,
-            ControlStateCode::PolicyAutonomous,
+            wire_state,
             &self.qpos_scratch,
             &self.qvel_scratch,
             &self.qfrc_scratch,
@@ -571,18 +869,64 @@ impl BridgeConnectionState {
         self.reset_action_chunk_count += 1;
     }
 
-    fn step_with_action(&mut self, q_target: &[f64], grip: f64) -> Result<(), ProtocolError> {
+    fn step_with_action(
+        &mut self,
+        q_target: &[f64],
+        grip: f64,
+        actor_kind: ActorKind,
+        actor_label: &str,
+    ) -> Result<(), ProtocolError> {
         let sim_step_before = self.sim_step;
+        let state_str = self.control_state_code().as_str().to_string();
+        let is_human_intervention = matches!(
+            self.arbiter_state,
+            ArbiterState::HumanTakeover | ArbiterState::PolicyUnderPerturbation
+        ) || matches!(
+            actor_kind,
+            ActorKind::HumanTeleop | ActorKind::HumanViewport
+        );
+
+        let active_drag_snapshot = self.active_spring_drag.clone();
+
         if self.record_events.is_some() {
-            let tl_events = self.act_map.build_timeline_events(
+            let mut tl_events = self.act_map.build_timeline_events(
                 sim_step_before,
-                ActorKind::Policy,
+                actor_kind,
                 q_target,
                 grip,
                 None,
                 None,
                 self.control_period_steps,
             );
+            let mut drag_ent_out = None;
+            let mut drag_tgt_out = None;
+            let mut drag_kp_out = None;
+            let mut drag_kd_out = None;
+            let mut drag_mf_out = None;
+            if let Some((ref ent, params, clear_step)) = active_drag_snapshot {
+                if sim_step_before < clear_step {
+                    let rem = (clear_step - sim_step_before).min(self.control_period_steps);
+                    tl_events.push(InterventionEvent {
+                        event_id: 0,
+                        step: sim_step_before,
+                        actor: ActorKind::HumanViewport,
+                        kind: InterventionKind::DragForce,
+                        entity: Some(ent.clone()),
+                        payload: InterventionPayload::DragForce {
+                            target_pos: params.target_pos,
+                            kp: params.kp,
+                            kd: params.kd,
+                            max_force_n: params.max_force_n,
+                            duration_steps: rem.max(1),
+                        },
+                    });
+                    drag_ent_out = Some(ent.clone());
+                    drag_tgt_out = Some(params.target_pos);
+                    drag_kp_out = Some(params.kp);
+                    drag_kd_out = Some(params.kd);
+                    drag_mf_out = Some(params.max_force_n);
+                }
+            }
             self.store
                 .advance_branch(
                     "main",
@@ -603,18 +947,23 @@ impl BridgeConnectionState {
                 evs.push(RolloutEvent {
                     control_step: self.control_step,
                     sim_step_before,
-                    actor: "policy:bridge".to_string(),
-                    control_state: "POLICY_AUTONOMOUS".to_string(),
+                    actor: actor_label.to_string(),
+                    control_state: state_str.clone(),
+                    is_human_intervention,
                     q_target: q_target.to_vec(),
                     gripper_target: grip,
-                    human_drag_entity: None,
+                    human_drag_entity: drag_ent_out,
                     human_drag_force: None,
+                    human_spring_target_pos: drag_tgt_out,
+                    human_spring_kp: drag_kp_out,
+                    human_spring_kd: drag_kd_out,
+                    human_spring_max_force_n: drag_mf_out,
                 });
             }
             if let Some(ref mut digs) = self.record_digests {
                 digs.push(StepDigest {
                     sim_step: self.sim_step,
-                    control_state: "POLICY_AUTONOMOUS".to_string(),
+                    control_state: state_str,
                     state_sha256: sha,
                 });
             }
@@ -622,13 +971,59 @@ impl BridgeConnectionState {
             // Ultra-low-latency direct stepping path (zero TimelineStore heap allocations per step)
             self.act_map
                 .apply_controls_direct(&mut self.kernel, q_target, grip);
-            for _ in 0..self.control_period_steps {
+            for sub in 0..self.control_period_steps {
+                let cur_s = sim_step_before + sub;
+                if let Some((ref ent, params, clear_step)) = active_drag_snapshot {
+                    if let Some(body) = self.kernel.resolve_body(ent) {
+                        if cur_s < clear_step {
+                            if let Some(bs) = self.kernel.body_state(ent) {
+                                if let Ok(f) =
+                                    compute_spring_damper_force(bs.pos, bs.lin_vel, params)
+                                {
+                                    let _ = self.kernel.apply_perturbation(
+                                        &Perturbation::ApplyWrench {
+                                            body,
+                                            force: f,
+                                            torque: [0.0; 3],
+                                        },
+                                    );
+                                }
+                            }
+                        } else {
+                            let _ = self
+                                .kernel
+                                .apply_perturbation(&Perturbation::ClearWrench { body });
+                        }
+                    }
+                }
                 self.kernel
                     .step()
                     .map_err(|e| ProtocolError::MalformedPayload(e.to_string()))?;
             }
             self.sim_step += self.control_period_steps;
         }
+
+        // Clear expired spring drag & recover PolicyUnderPerturbation -> PolicyAutonomous
+        if let Some((ref ent, _, clear_step)) = self.active_spring_drag {
+            if self.sim_step >= clear_step {
+                if let Some(body) = self.kernel.resolve_body(ent) {
+                    let _ = self
+                        .kernel
+                        .apply_perturbation(&Perturbation::ClearWrench { body });
+                }
+                self.active_spring_drag = None;
+                if self.arbiter_state.recover_from_perturbation() {
+                    self.outbound_ctrl_events.push_back(CtrlEventPayload {
+                        event_kind: "control_state_change".to_string(),
+                        new_state: Some("POLICY_AUTONOMOUS".to_string()),
+                        reason: Some("perturbation_recovered".to_string()),
+                        reset_action_chunk: false,
+                        sim_step: self.sim_step,
+                    });
+                }
+            }
+        }
+
         self.control_step += 1;
         Ok(())
     }
@@ -636,52 +1031,91 @@ impl BridgeConnectionState {
     fn apply_action_and_step(&mut self, payload: &[u8]) -> Result<(usize, usize), ProtocolError> {
         let cmd = decode_action_cmd(payload)?;
 
-        if cmd.chunk_len == 0 {
-            // Continue executing the next queued step from a multi-step Action Chunk.
-            if let Some((q_target, grip)) = self.pending_action_chunk.pop_front() {
-                self.step_with_action(&q_target, grip)?;
-                self.last_action.0.clear();
-                self.last_action.0.extend_from_slice(&q_target);
-                self.last_action.1 = grip;
-                self.active_chunk_idx = (self.active_chunk_idx + 1).min(self.active_chunk_len);
-            } else {
-                // Queue exhausted or cleared (e.g. after reset_action_chunk): hold last target.
-                let q_hold = self.last_action.0.clone();
-                let g_hold = self.last_action.1;
-                self.step_with_action(&q_hold, g_hold)?;
-            }
-            return Ok((self.active_chunk_len, self.active_chunk_idx));
-        }
-
-        // Non-empty ACTION_CMD replaces any remaining queued chunk (receding horizon).
-        self.pending_action_chunk.clear();
-
-        if cmd.actions.len() == 1 {
-            // Zero-alloc single-step fast path
-            let q_target = cmd.actions[0].as_slice();
-            let grip = cmd.grippers.first().copied().unwrap_or(1.0);
-            self.step_with_action(q_target, grip)?;
-            self.last_action.0.clear();
-            self.last_action.0.extend_from_slice(q_target);
-            self.last_action.1 = grip;
+        // Shadow Observe during HUMAN_TAKEOVER: accept & shadow policy ACTION_CMD without
+        // disconnecting, keep pending_action_chunk empty, and execute human Drag-IK/override target.
+        if self.arbiter_state == ArbiterState::HumanTakeover {
+            self.shadowed_action_count += 1;
+            self.pending_action_chunk.clear();
+            let (q_human, g_human) = self
+                .human_override
+                .clone()
+                .unwrap_or_else(|| self.last_action.clone());
+            self.step_with_action(&q_human, g_human, ActorKind::HumanTeleop, "human:teleop_ik")?;
+            self.last_action = (q_human, g_human);
             self.active_chunk_len = 1;
             self.active_chunk_idx = 0;
             return Ok((1, 0));
         }
 
-        // Multi-step Action Chunk: apply step 0 now and buffer actions[1..chunk_len] in order.
-        let mut iter = cmd.actions.into_iter().zip(cmd.grippers);
-        if let Some((q0, g0)) = iter.next() {
-            self.step_with_action(&q0, g0)?;
-            self.last_action.0.clear();
-            self.last_action.0.extend_from_slice(&q0);
-            self.last_action.1 = g0;
+        // Resolve the raw incoming policy action (supports single-step, multi-step chunk, or continue tick)
+        let (q_policy, grip_policy) = if cmd.chunk_len == 0 {
+            if let Some((q_target, grip)) = self.pending_action_chunk.pop_front() {
+                self.active_chunk_idx = (self.active_chunk_idx + 1).min(self.active_chunk_len);
+                (q_target, grip)
+            } else {
+                self.last_action.clone()
+            }
+        } else {
+            self.pending_action_chunk.clear();
+            if cmd.actions.len() == 1 {
+                self.active_chunk_len = 1;
+                self.active_chunk_idx = 0;
+                (
+                    cmd.actions[0].clone(),
+                    cmd.grippers.first().copied().unwrap_or(1.0),
+                )
+            } else {
+                let mut iter = cmd.actions.into_iter().zip(cmd.grippers);
+                let first = iter
+                    .next()
+                    .unwrap_or_else(|| (self.last_action.0.clone(), self.last_action.1));
+                for (q_i, g_i) in iter {
+                    self.pending_action_chunk.push_back((q_i, g_i));
+                }
+                self.active_chunk_len = (cmd.chunk_len as usize).max(1);
+                self.active_chunk_idx = 1;
+                first
+            }
+        };
+
+        // Smooth C1 HANDOFF_BLENDING (default 200ms smoothstep 3t^2 - 2t^3) -> POLICY_AUTONOMOUS
+        if let ArbiterState::HandoffBlending { total_ms, .. } = self.arbiter_state {
+            let period_ms = (self.dt_ns as f64) * 1e-6 * (self.control_period_steps as f64);
+            self.handoff_elapsed_ms += period_ms;
+            let t = (self.handoff_elapsed_ms / total_ms.max(1.0)).clamp(0.0, 1.0);
+            let (q_blend, g_blend) = blend_handoff_action(
+                &self.handoff_start_qpos,
+                self.handoff_start_gripper,
+                &q_policy,
+                grip_policy,
+                t,
+                HandoffBlendCurve::Smoothstep,
+            );
+            self.step_with_action(
+                &q_blend,
+                g_blend,
+                ActorKind::Policy,
+                "arbiter:handoff_blend",
+            )?;
+            self.last_action = (q_blend, g_blend);
+
+            self.arbiter_state.step_countdown(period_ms);
+            if self.arbiter_state == ArbiterState::PolicyAutonomous {
+                self.human_override = None;
+                self.outbound_ctrl_events.push_back(CtrlEventPayload {
+                    event_kind: "control_state_change".to_string(),
+                    new_state: Some("POLICY_AUTONOMOUS".to_string()),
+                    reason: Some("handoff_blend_completed".to_string()),
+                    reset_action_chunk: false,
+                    sim_step: self.sim_step,
+                });
+            }
+            return Ok((self.active_chunk_len, self.active_chunk_idx));
         }
-        for (q_i, g_i) in iter {
-            self.pending_action_chunk.push_back((q_i, g_i));
-        }
-        self.active_chunk_len = (cmd.chunk_len as usize).max(1);
-        self.active_chunk_idx = 1;
+
+        // Standard POLICY_AUTONOMOUS / POLICY_UNDER_PERTURBATION execution
+        self.step_with_action(&q_policy, grip_policy, ActorKind::Policy, "policy:bridge")?;
+        self.last_action = (q_policy, grip_policy);
         Ok((self.active_chunk_len, self.active_chunk_idx))
     }
 
@@ -712,6 +1146,10 @@ impl BridgeConnectionState {
         self.seed = seed;
         self.control_step = 0;
         self.sim_step = 0;
+        self.arbiter_state = ArbiterState::PolicyAutonomous;
+        self.human_override = None;
+        self.active_spring_drag = None;
+        self.outbound_ctrl_events.clear();
         self.pending_action_chunk.clear();
         self.active_chunk_len = 1;
         self.active_chunk_idx = 0;
@@ -870,6 +1308,11 @@ fn handle_sync_connection<S: Read + Write>(
 
     while !stop_flag.load(Ordering::SeqCst) {
         let step_t0 = Instant::now();
+        conn.drain_external_arbiter_commands(&config.arbiter);
+        while let Some(evt) = conn.outbound_ctrl_events.pop_front() {
+            let evt_bytes = serde_json::to_vec(&evt)?;
+            write_frame(&mut stream, MSG_CTRL_EVENT, 0, &evt_bytes)?;
+        }
         conn.encode_current_obs();
         stream.write_all(&conn.tx_buf)?;
 
@@ -995,6 +1438,20 @@ async fn handle_ws_connection(
     }
 
     loop {
+        conn.drain_external_arbiter_commands(&config.arbiter);
+        while let Some(evt) = conn.outbound_ctrl_events.pop_front() {
+            let evt_bytes = serde_json::to_vec(&evt)?;
+            let mut framed = Vec::with_capacity(ACTB_HEADER_SIZE + evt_bytes.len());
+            framed.extend_from_slice(&crate::protocol::pack_header(
+                MSG_CTRL_EVENT,
+                0,
+                evt_bytes.len() as u32,
+            ));
+            framed.extend_from_slice(&evt_bytes);
+            if ws.send(WsMessage::Binary(framed)).await.is_err() {
+                break;
+            }
+        }
         conn.encode_current_obs();
         if ws
             .send(WsMessage::Binary(conn.tx_buf.clone()))
@@ -1073,9 +1530,11 @@ fn update_shared_stats(
     if let Ok(mut st) = stats.lock() {
         st.control_hz = hz;
         st.p99_latency_ms = p99;
+        st.control_state = conn.control_state_code().as_str().to_string();
         st.action_chunk_len = chunk_len.max(1);
         st.action_chunk_idx = chunk_idx;
         st.reset_action_chunk_count = conn.reset_action_chunk_count;
+        st.shadowed_action_count = conn.shadowed_action_count;
         st.total_steps = conn.control_step;
     }
 }

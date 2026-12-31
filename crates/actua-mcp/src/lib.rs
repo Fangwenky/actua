@@ -659,4 +659,113 @@ f 3 1 4
         assert!(fs_map.contains_key("cup"));
         assert!(!fs_map.contains_key("arm.upper_arm_link"));
     }
+
+    #[test]
+    fn m3_mcp_drag_perturb_poll_human_cursor_and_actuabundle_export() {
+        let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let examples_dir = repo_root.join("examples");
+        let sc_src = std::fs::read_to_string(examples_dir.join("scenario_c_grasp.actua")).unwrap();
+        let out_dir =
+            std::env::temp_dir().join(format!("actua-mcp-m3-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out_dir);
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let sb = Sandbox::new(vec![examples_dir, out_dir.clone()]).unwrap();
+        let mut session = McpSession::new(sb);
+
+        let def = session
+            .dispatch_tool("define", &json!({ "code": sc_src, "strict": true }))
+            .unwrap();
+        assert_eq!(def.json["committed"], true);
+
+        session
+            .dispatch_tool("simulate", &json!({ "steps": 60 }))
+            .unwrap();
+
+        // 1. Apply deterministic virtual spring-damper drag on `cup`
+        let drag = session
+            .dispatch_tool(
+                "intervene",
+                &json!({
+                    "action": "drag_perturb",
+                    "entity": "cup",
+                    "params": {
+                        "target_pos": [0.20, 0.01, 0.82],
+                        "kp": 180.0,
+                        "kd": 18.0,
+                        "max_force": 15.0,
+                        "duration_steps": 25,
+                        "actor": "human:web_viewport"
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(drag.json["action"], "drag_perturb");
+
+        // 2. First poll_human returns compact structured semantic causal diff (< 300 tokens)
+        let poll1 = session
+            .dispatch_tool("intervene", &json!({ "action": "poll_human" }))
+            .unwrap();
+        assert_eq!(poll1.json["count"], 1);
+        let entries = poll1.json["human_interventions"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["kind"], "drag_perturb");
+        assert_eq!(entries[0]["entity"], "cup");
+        assert!(
+            entries[0]["delta"]["peak_applied_force_N"]
+                .as_f64()
+                .unwrap()
+                > 0.0
+        );
+        assert!(entries[0]["causal_impact"]["status"].is_string());
+        assert!(
+            serde_json::to_string(&poll1.json).unwrap().len() < 700,
+            "poll_human payload must stay compact: {}",
+            poll1.json
+        );
+
+        // 3. Second poll_human advances cursor cleanly -> count == 0
+        let poll2 = session
+            .dispatch_tool("intervene", &json!({ "action": "poll_human" }))
+            .unwrap();
+        assert_eq!(poll2.json["count"], 0);
+        assert!(poll2.json["human_interventions"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+
+        // 4. Export deterministic ZIP `.actuabundle` strictly inside --root sandbox
+        let bundle_file = out_dir.join("mcp_m3_drag.actuabundle");
+        let exp = session
+            .dispatch_tool(
+                "export",
+                &json!({
+                    "format": "actuabundle",
+                    "out": bundle_file.to_str().unwrap()
+                }),
+            )
+            .unwrap();
+        assert_eq!(exp.json["format"], "actuabundle");
+        assert!(bundle_file.exists());
+        let loaded = actua_timeline::ActuaBundle::load_from_path(&bundle_file).unwrap();
+        assert!(!loaded.intervention_log.is_empty());
+        assert_eq!(
+            loaded.trajectory_sha256,
+            exp.json["trajectory_sha256"].as_str().unwrap()
+        );
+
+        // 5. Path traversal outside --root must be rejected by sandbox
+        let bad_exp = session.dispatch_tool(
+            "export",
+            &json!({ "format": "actuabundle", "out": "/tmp/actua_escape_evil.actuabundle" }),
+        );
+        assert!(bad_exp.is_err(), "export outside --root must be rejected");
+
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
 }

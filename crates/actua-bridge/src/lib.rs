@@ -24,7 +24,8 @@ pub use rollout::{
 #[cfg(unix)]
 pub use server::spawn_uds_bridge;
 pub use server::{
-    spawn_tcp_bridge, spawn_ws_bridge, BridgeConfig, BridgeStats, RunningBridgeServer,
+    spawn_tcp_bridge, spawn_ws_bridge, BridgeArbiterCommand, BridgeArbiterHandle, BridgeConfig,
+    BridgeStats, RunningBridgeServer,
 };
 pub use vla::{
     ActionChunkQueue, VlaActionChunk, VlaError, VlaHealth, VlaHttpClient, VlaObservationRequest,

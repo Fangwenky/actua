@@ -7,15 +7,18 @@
 use crate::sandbox::{Sandbox, SandboxError};
 use actua_dsl::{compile_dsl, patch_dsl, CompileOptions};
 use actua_kernel::{
-    canonical_pair, compute_embodied_metrics, evaluate_goal_expression, lint_scene_static,
-    lint_zero_step_kernel, validate_and_normalize_quat, Diagnostic, GeometryPrimitive,
-    GoalEvalContext, LintConfig, LintSeverity, SceneSpec, SimKernel,
+    canonical_pair, compute_embodied_metrics, compute_spring_damper_force,
+    evaluate_goal_expression, lint_scene_static, lint_zero_step_kernel,
+    validate_and_normalize_quat, Diagnostic, GeometryPrimitive, GoalEvalContext, LintConfig,
+    LintSeverity, SceneSpec, SimKernel, SpringDamperParams, DEFAULT_SPRING_KD, DEFAULT_SPRING_KP,
+    DEFAULT_SPRING_MAX_FORCE_N,
 };
 use actua_mj::MuJoCoKernel;
 use actua_render::{render_four_view_sheet, render_view, DebugView};
 use actua_timeline::{
-    replay_from_root, ActorKind, InterventionEvent, InterventionKind, InterventionPayload, NodeId,
-    PhysicalEvent, TimelineStore,
+    collect_dsl_vfs_assets, record_actuabundle, replay_from_root, ActorKind, CausalMetricSnapshot,
+    HumanCausalDiffTracker, HumanInterventionRecord, InterventionEvent, InterventionKind,
+    InterventionPayload, NodeId, PhysicalEvent, TimelineStore,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -59,6 +62,7 @@ pub struct McpSession {
     branch_dsl: HashMap<String, String>,
     branch_scene: HashMap<String, SceneSpec>,
     branch_goals: HashMap<String, BranchGoalState>,
+    human_diff: HumanCausalDiffTracker,
     lint_config: LintConfig,
 }
 
@@ -75,8 +79,15 @@ impl McpSession {
             branch_dsl: HashMap::new(),
             branch_scene: HashMap::new(),
             branch_goals: HashMap::new(),
+            human_diff: HumanCausalDiffTracker::new(),
             lint_config,
         }
+    }
+
+    /// Record an external human intervention (e.g., Studio takeover or Drag-IK span) into
+    /// the session's structured causal diff tracker so `intervene(action="poll_human")` reports it.
+    pub fn record_human_intervention(&mut self, rec: HumanInterventionRecord) -> u64 {
+        self.human_diff.record(rec)
     }
 
     pub fn dispatch_tool(&mut self, name: &str, args: &Value) -> Result<ToolOutput, ToolError> {
@@ -1119,7 +1130,7 @@ impl McpSession {
                     is_error: false,
                 })
             }
-            "apply_impulse" | "set_pose" | "set_param" => {
+            "apply_impulse" | "drag_perturb" | "set_pose" | "set_param" => {
                 let entity = args
                     .get("entity")
                     .and_then(Value::as_str)
@@ -1132,22 +1143,114 @@ impl McpSession {
                     .and_then(Value::as_u64)
                     .unwrap_or(cur_step);
 
+                let actor_str = params
+                    .and_then(|m| m.get("actor"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(if action == "drag_perturb" {
+                        "human:web_viewport"
+                    } else {
+                        "agent"
+                    });
+                let actor_kind = match actor_str {
+                    "human:web_viewport" => ActorKind::HumanViewport,
+                    "human:teleop_ik" | "human:teleop" => ActorKind::HumanTeleop,
+                    "policy" => ActorKind::Policy,
+                    _ if actor_str.starts_with("human") => ActorKind::HumanViewport,
+                    _ => ActorKind::Agent,
+                };
+                let is_human = matches!(
+                    actor_kind,
+                    ActorKind::HumanViewport | ActorKind::HumanTeleop
+                );
+
+                let before_snap = self.capture_causal_snapshot(&branch, Some(entity));
+                let dt_s = self.kernels.get(&branch).map(|k| k.dt()).unwrap_or(0.002);
+
+                let mut steps_to_advance: u64 = 1;
+                let mut peak_force_n: Option<f64> = None;
+                let mut impulse_ns_opt: Option<[f64; 3]> = None;
+                let mut param_delta_opt: Option<String> = None;
+
                 let (kind, payload) = match action {
                     "apply_impulse" => {
                         let f = parse_vec3_opt(params.and_then(|m| m.get("force")))
                             .or_else(|| parse_vec3_opt(params.and_then(|m| m.get("impulse"))))
                             .unwrap_or([1.0, 0.0, 0.0]);
+                        if !f.iter().all(|c| c.is_finite()) {
+                            return Err(ToolError::InvalidArgs(
+                                "apply_impulse `force` contains non-finite values".into(),
+                            ));
+                        }
                         let t = parse_vec3_opt(params.and_then(|m| m.get("torque")))
                             .unwrap_or([0.0; 3]);
                         let dur = params
                             .and_then(|m| m.get("duration_steps"))
                             .and_then(Value::as_u64)
-                            .unwrap_or(1);
+                            .unwrap_or(1)
+                            .max(1);
+                        let dur_s = (dur as f64) * dt_s;
+                        peak_force_n = Some((f[0] * f[0] + f[1] * f[1] + f[2] * f[2]).sqrt());
+                        impulse_ns_opt = Some([f[0] * dur_s, f[1] * dur_s, f[2] * dur_s]);
+                        steps_to_advance = dur.min(50);
                         (
                             InterventionKind::ApplyImpulse,
                             InterventionPayload::ApplyWrench {
                                 force: f,
                                 torque: t,
+                                duration_steps: dur,
+                            },
+                        )
+                    }
+                    "drag_perturb" => {
+                        let cur_body = self.kernels.get(&branch).and_then(|k| k.body_state(entity));
+                        let target_pos = if let Some(tp) =
+                            parse_vec3_opt(params.and_then(|m| m.get("target_pos")))
+                        {
+                            tp
+                        } else if let (Some(dp), Some(bs)) = (
+                            parse_vec3_opt(params.and_then(|m| m.get("delta_pos"))),
+                            cur_body.as_ref(),
+                        ) {
+                            [bs.pos[0] + dp[0], bs.pos[1] + dp[1], bs.pos[2] + dp[2]]
+                        } else {
+                            return Err(ToolError::InvalidArgs(
+                                "drag_perturb requires finite `params.target_pos` or `params.delta_pos`"
+                                    .into(),
+                            ));
+                        };
+                        let kp = params
+                            .and_then(|m| m.get("kp"))
+                            .and_then(Value::as_f64)
+                            .unwrap_or(DEFAULT_SPRING_KP);
+                        let kd = params
+                            .and_then(|m| m.get("kd"))
+                            .and_then(Value::as_f64)
+                            .unwrap_or(DEFAULT_SPRING_KD);
+                        let max_force_n = params
+                            .and_then(|m| m.get("max_force_n").or_else(|| m.get("max_force")))
+                            .and_then(Value::as_f64)
+                            .unwrap_or(DEFAULT_SPRING_MAX_FORCE_N);
+                        let dur = params
+                            .and_then(|m| m.get("duration_steps"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(10)
+                            .max(1);
+                        let sp = SpringDamperParams::new(target_pos, kp, kd, max_force_n)
+                            .map_err(ToolError::InvalidArgs)?;
+                        if let Some(ref bs) = cur_body {
+                            if let Ok(f0) = compute_spring_damper_force(bs.pos, bs.lin_vel, sp) {
+                                peak_force_n =
+                                    Some((f0[0] * f0[0] + f0[1] * f0[1] + f0[2] * f0[2]).sqrt());
+                            }
+                        }
+                        steps_to_advance = dur.min(200);
+                        (
+                            InterventionKind::DragForce,
+                            InterventionPayload::DragForce {
+                                target_pos: sp.target_pos,
+                                kp: sp.kp,
+                                kd: sp.kd,
+                                max_force_n: sp.max_force_n,
                                 duration_steps: dur,
                             },
                         )
@@ -1192,6 +1295,12 @@ impl McpSession {
                     }
                     _ => {
                         if let Some(mu) = params.and_then(|m| m.get("mu")).and_then(Value::as_f64) {
+                            if !mu.is_finite() || mu <= 0.0 {
+                                return Err(ToolError::InvalidArgs(
+                                    "set_param `mu` must be finite > 0".into(),
+                                ));
+                            }
+                            param_delta_opt = Some(format!("mu={mu:.2}"));
                             (
                                 InterventionKind::SetParam,
                                 InterventionPayload::SetFriction {
@@ -1201,6 +1310,12 @@ impl McpSession {
                         } else if let Some(mass) =
                             params.and_then(|m| m.get("mass")).and_then(Value::as_f64)
                         {
+                            if !mass.is_finite() || mass <= 0.0 {
+                                return Err(ToolError::InvalidArgs(
+                                    "set_param `mass` must be finite > 0".into(),
+                                ));
+                            }
+                            param_delta_opt = Some(format!("mass={mass:.2}kg"));
                             (
                                 InterventionKind::SetParam,
                                 InterventionPayload::SetMass { mass_kg: mass },
@@ -1216,15 +1331,39 @@ impl McpSession {
                 let ev = InterventionEvent {
                     event_id: 0,
                     step,
-                    actor: ActorKind::Agent,
+                    actor: actor_kind,
                     kind,
                     entity: Some(entity.to_string()),
                     payload,
                 };
                 let mut kernel = self.kernels.remove(&branch).ok_or(ToolError::NoScene)?;
-                let res = self.store.advance_branch(&branch, 1, vec![ev], &mut kernel);
+                let res =
+                    self.store
+                        .advance_branch(&branch, steps_to_advance, vec![ev], &mut kernel);
                 self.kernels.insert(branch.clone(), kernel);
                 let node_id: NodeId = res.map_err(|e| ToolError::Runtime(e.to_string()))?;
+
+                if is_human {
+                    let after_snap = self.capture_causal_snapshot(&branch, Some(entity));
+                    let end_step = step + steps_to_advance;
+                    self.human_diff.record(HumanInterventionRecord {
+                        event_id: 0,
+                        branch: branch.clone(),
+                        kind: action.to_string(),
+                        actor: actor_str.to_string(),
+                        entity: entity.to_string(),
+                        start_step: step,
+                        end_step,
+                        start_time_s: (step as f64) * dt_s,
+                        end_time_s: (end_step as f64) * dt_s,
+                        peak_force_n,
+                        impulse_ns: impulse_ns_opt,
+                        param_delta: param_delta_opt,
+                        handoff_ms: None,
+                        before: before_snap,
+                        after: after_snap,
+                    });
+                }
 
                 Ok(ToolOutput {
                     json: json!({
@@ -1232,6 +1371,7 @@ impl McpSession {
                         "branch": branch,
                         "entity": entity,
                         "step": step,
+                        "steps_executed": steps_to_advance,
                         "node_id": format!("n_{node_id:04}"),
                     }),
                     images_base64: Vec::new(),
@@ -1242,33 +1382,12 @@ impl McpSession {
                 let since_id = args
                     .get("since_event_id")
                     .and_then(Value::as_str)
-                    .and_then(|s| s.trim_start_matches("evt_").parse::<u64>().ok())
-                    .unwrap_or(0);
-                let events = self
-                    .store
-                    .branch_events(&branch)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|e| {
-                        matches!(e.actor, ActorKind::HumanViewport | ActorKind::HumanTeleop)
-                            && e.event_id > since_id
-                    })
-                    .map(|e| {
-                        json!({
-                            "event_id": format!("evt_{:04}", e.event_id),
-                            "kind": e.kind,
-                            "actor": e.actor,
-                            "step": e.step,
-                            "entity": e.entity,
-                            "payload": e.payload,
-                        })
-                    })
-                    .collect::<Vec<_>>();
+                    .and_then(|s| s.trim_start_matches("evt_").parse::<u64>().ok());
+                let diff = self.human_diff.poll(&branch, since_id);
+                let val =
+                    serde_json::to_value(&diff).map_err(|e| ToolError::Runtime(e.to_string()))?;
                 Ok(ToolOutput {
-                    json: json!({
-                        "branch": branch,
-                        "human_interventions": events,
-                    }),
+                    json: val,
                     images_base64: Vec::new(),
                     is_error: false,
                 })
@@ -1431,33 +1550,56 @@ impl McpSession {
                 png.len()
             }
             "actuabundle" => {
-                let dsl = self.branch_dsl.get(&branch).ok_or(ToolError::NoScene)?;
-                let kernel = self.kernels.get(&branch).ok_or(ToolError::NoScene)?;
+                let dsl = self
+                    .branch_dsl
+                    .get(&branch)
+                    .ok_or(ToolError::NoScene)?
+                    .clone();
+                let scene = self
+                    .branch_scene
+                    .get(&branch)
+                    .ok_or(ToolError::NoScene)?
+                    .clone();
                 let events = self
                     .store
                     .branch_events(&branch)
                     .map_err(|e| ToolError::Runtime(e.to_string()))?;
-                let summary = self
-                    .store
-                    .observe_summary(&branch, 100)
-                    .map_err(|e| ToolError::Runtime(e.to_string()))?;
+                let summary = self.store.observe_summary(&branch, 100).ok();
                 let head_id = self.store.branches[&branch];
                 let head = &self.store.nodes[&head_id];
-                let bundle = json!({
-                    "format": "actuabundle/v1",
-                    "branch": branch,
-                    "provenance": kernel.provenance(),
-                    "seed": head.seed,
-                    "step": head.step,
-                    "state_sha256": hex::encode(head.state_hash),
-                    "dsl_source": dsl,
-                    "interventions": events,
-                    "observe_summary": summary,
-                });
-                let bytes = serde_json::to_vec_pretty(&bundle)
+                let vfs_assets = collect_dsl_vfs_assets(&dsl, self.sandbox.roots())
                     .map_err(|e| ToolError::Runtime(e.to_string()))?;
-                fs::write(&dest, &bytes).map_err(|e| ToolError::Runtime(e.to_string()))?;
-                bytes.len()
+                let mut replay_kernel = MuJoCoKernel::from_scene(&scene)
+                    .map_err(|e| ToolError::Runtime(e.to_string()))?;
+                let bundle = record_actuabundle(
+                    branch.clone(),
+                    branch.clone(),
+                    dsl,
+                    &scene,
+                    vfs_assets,
+                    head.seed,
+                    head.step,
+                    &events,
+                    &mut replay_kernel,
+                    summary,
+                )
+                .map_err(|e| ToolError::Runtime(e.to_string()))?;
+                let bytes = bundle
+                    .save_to_path(&dest)
+                    .map_err(|e| ToolError::Runtime(e.to_string()))?;
+                return Ok(ToolOutput {
+                    json: json!({
+                        "exported": true,
+                        "format": format,
+                        "branch": branch,
+                        "path": dest.display().to_string(),
+                        "bytes": bytes,
+                        "state_sha256": bundle.state_sha256,
+                        "trajectory_sha256": bundle.trajectory_sha256,
+                    }),
+                    images_base64: Vec::new(),
+                    is_error: false,
+                });
             }
             other => {
                 return Err(ToolError::InvalidArgs(format!(
@@ -1477,6 +1619,74 @@ impl McpSession {
             images_base64: Vec::new(),
             is_error: false,
         })
+    }
+
+    fn capture_causal_snapshot(
+        &mut self,
+        branch: &str,
+        entity: Option<&str>,
+    ) -> CausalMetricSnapshot {
+        let goals = self.update_and_evaluate_branch_goals(branch, 0.0);
+        let stage = if goals.get("placed").copied().unwrap_or(false) {
+            "placed".to_string()
+        } else if goals.get("lifted").copied().unwrap_or(false) {
+            "lifted".to_string()
+        } else if goals.get("grasped").copied().unwrap_or(false) {
+            "grasped".to_string()
+        } else if goals.values().any(|&v| v) {
+            goals
+                .iter()
+                .find(|(_, &v)| v)
+                .map(|(k, _)| k.clone())
+                .unwrap_or_else(|| "active".to_string())
+        } else if self
+            .branch_scene
+            .get(branch)
+            .is_some_and(|sc| sc.entities.iter().any(|e| e.robot.is_some()))
+        {
+            "reach".to_string()
+        } else {
+            "idle".to_string()
+        };
+
+        let (Some(sc), Some(k)) = (self.branch_scene.get(branch), self.kernels.get(branch)) else {
+            return CausalMetricSnapshot {
+                stage,
+                goals,
+                ee_pos_err_m: None,
+                ee_pos_m: None,
+                entity_pos_m: None,
+            };
+        };
+        let emb = compute_embodied_metrics(sc, k, &goals);
+        let ee_pos_err_m = if emb.has_robot && emb.ee_pos_err_m.is_finite() {
+            Some(emb.ee_pos_err_m)
+        } else {
+            None
+        };
+        let ee_pos_m = sc
+            .entities
+            .iter()
+            .find(|e| e.robot.is_some())
+            .and_then(|r| {
+                let sname = format!(
+                    "{}.{}",
+                    r.name,
+                    r.robot
+                        .as_ref()
+                        .and_then(|rs| rs.ee_site.as_deref())
+                        .unwrap_or("ee")
+                );
+                k.site_state(&sname).map(|s| s.pos)
+            });
+        let entity_pos_m = entity.and_then(|name| k.body_state(name)).map(|b| b.pos);
+        CausalMetricSnapshot {
+            stage,
+            goals,
+            ee_pos_err_m,
+            ee_pos_m,
+            entity_pos_m,
+        }
     }
 }
 

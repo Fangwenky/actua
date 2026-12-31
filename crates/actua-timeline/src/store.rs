@@ -6,13 +6,13 @@
 
 use crate::aggregator::{AggregatorState, ObserveSummary};
 use crate::model::{
-    ArbiterState, BranchName, CompiledRoot, InterventionEvent, InterventionPayload,
-    KeyframeSnapshot, MetricsDigest, NodeId, TimelineNode,
+    ActiveSpringDrag, ArbiterState, BranchName, CompiledRoot, InterventionEvent,
+    InterventionPayload, KeyframeSnapshot, MetricsDigest, NodeId, TimelineNode,
 };
 use actua_kernel::{
-    KernelError, KernelProvenance, Perturbation, SceneSpec, SimKernel, SimStateBlob,
+    compute_spring_damper_force, KernelError, KernelProvenance, Perturbation, SceneSpec, SimKernel,
+    SimStateBlob, SpringDamperParams,
 };
-use glam::DVec3;
 use lru::LruCache;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
@@ -44,6 +44,8 @@ pub enum TimelineError {
     },
     #[error("invalid arbiter state transition: {0}")]
     InvalidArbiterTransition(String),
+    #[error("invalid intervention payload: {0}")]
+    InvalidIntervention(String),
     #[error("kernel error: {0}")]
     Kernel(#[from] KernelError),
 }
@@ -196,6 +198,7 @@ impl TimelineStore {
             arbiter_state: ArbiterState::Idle,
             event_aggregator_state: agg,
             active_wrenches: BTreeMap::new(),
+            active_spring_drags: BTreeMap::new(),
             friction_overrides: BTreeMap::new(),
             mass_overrides: BTreeMap::new(),
         };
@@ -258,6 +261,7 @@ impl TimelineStore {
             mut arbiter,
             mut rng_state,
             mut active_wrenches,
+            mut active_spring_drags,
             mut friction_overrides,
             mut mass_overrides,
         ) = if let (Some(idx), Some(snap)) = (anchor_idx, anchor_snap) {
@@ -269,6 +273,7 @@ impl TimelineStore {
                 snap.arbiter_state,
                 snap.rng_state,
                 snap.active_wrenches,
+                snap.active_spring_drags,
                 snap.friction_overrides,
                 snap.mass_overrides,
             )
@@ -294,6 +299,7 @@ impl TimelineStore {
                 BTreeMap::new(),
                 BTreeMap::new(),
                 BTreeMap::new(),
+                BTreeMap::new(),
             )
         };
 
@@ -308,7 +314,13 @@ impl TimelineStore {
             let mut ev_cursor = 0usize;
 
             while cur_step < seg_node.step {
-                clear_expired_wrenches(cur_step, kernel, &mut active_wrenches, &mut arbiter)?;
+                clear_expired_forces(
+                    cur_step,
+                    kernel,
+                    &mut active_wrenches,
+                    &mut active_spring_drags,
+                    &mut arbiter,
+                )?;
 
                 while ev_cursor < seg_events.len() && seg_events[ev_cursor].step <= cur_step {
                     let ev = &seg_events[ev_cursor];
@@ -319,11 +331,14 @@ impl TimelineStore {
                             kernel,
                             &mut arbiter,
                             &mut active_wrenches,
+                            &mut active_spring_drags,
                             &mut friction_overrides,
                             &mut mass_overrides,
                         )?;
                     }
                 }
+
+                apply_active_spring_drags(kernel, &active_spring_drags)?;
 
                 rng_state = advance_rng_state(rng_state, cur_step);
                 kernel.step()?;
@@ -342,6 +357,7 @@ impl TimelineStore {
             arbiter_state: arbiter,
             event_aggregator_state: agg,
             active_wrenches,
+            active_spring_drags,
             friction_overrides,
             mass_overrides,
         };
@@ -396,6 +412,7 @@ impl TimelineStore {
         let mut arbiter = head_snap.arbiter_state;
         let mut rng_state = head_snap.rng_state;
         let mut active_wrenches = head_snap.active_wrenches;
+        let mut active_spring_drags = head_snap.active_spring_drags;
         let mut friction_overrides = head_snap.friction_overrides;
         let mut mass_overrides = head_snap.mass_overrides;
 
@@ -413,7 +430,13 @@ impl TimelineStore {
         let mut staged_keyframes: Vec<KeyframeSnapshot> = Vec::new();
 
         for cur_step in start_step..end_step {
-            clear_expired_wrenches(cur_step, kernel, &mut active_wrenches, &mut arbiter)?;
+            clear_expired_forces(
+                cur_step,
+                kernel,
+                &mut active_wrenches,
+                &mut active_spring_drags,
+                &mut arbiter,
+            )?;
 
             // Apply all interventions scheduled for `cur_step`
             while ev_cursor < interventions.len() && interventions[ev_cursor].step <= cur_step {
@@ -433,6 +456,7 @@ impl TimelineStore {
                             arbiter_state: arbiter,
                             event_aggregator_state: agg.clone(),
                             active_wrenches: active_wrenches.clone(),
+                            active_spring_drags: active_spring_drags.clone(),
                             friction_overrides: friction_overrides.clone(),
                             mass_overrides: mass_overrides.clone(),
                         });
@@ -442,11 +466,15 @@ impl TimelineStore {
                         kernel,
                         &mut arbiter,
                         &mut active_wrenches,
+                        &mut active_spring_drags,
                         &mut friction_overrides,
                         &mut mass_overrides,
                     )?;
                 }
             }
+
+            // Recompute & apply all active virtual spring-damper drags at this exact integer step
+            apply_active_spring_drags(kernel, &active_spring_drags)?;
 
             // Advance deterministic PRNG state tied to step
             rng_state = advance_rng_state(rng_state, cur_step);
@@ -467,6 +495,7 @@ impl TimelineStore {
                     arbiter_state: arbiter,
                     event_aggregator_state: agg.clone(),
                     active_wrenches: active_wrenches.clone(),
+                    active_spring_drags: active_spring_drags.clone(),
                     friction_overrides: friction_overrides.clone(),
                     mass_overrides: mass_overrides.clone(),
                 });
@@ -508,6 +537,7 @@ impl TimelineStore {
                 arbiter_state: arbiter,
                 event_aggregator_state: agg,
                 active_wrenches,
+                active_spring_drags,
                 friction_overrides,
                 mass_overrides,
             },
@@ -515,6 +545,25 @@ impl TimelineStore {
         self.nodes.insert(new_node_id, node);
         self.branches.insert(branch.to_string(), new_node_id);
         Ok(new_node_id)
+    }
+
+    /// Immediately cancel an active virtual spring-damper drag (or wrench) on `entity`
+    /// at the branch head snapshot (used when a user releases a viewport drag handle).
+    pub fn clear_active_spring_drag(&mut self, branch: &str, entity: &str) {
+        if let Some(&head_id) = self.branches.get(branch) {
+            if let Some(node) = self.nodes.get(&head_id) {
+                if let Some(snap) = self.keyframe_cache.get_mut(&(head_id, node.step)) {
+                    snap.active_spring_drags.remove(entity);
+                    snap.active_wrenches.remove(entity);
+                    if snap.active_spring_drags.is_empty()
+                        && snap.active_wrenches.is_empty()
+                        && snap.arbiter_state == ArbiterState::PolicyUnderPerturbation
+                    {
+                        snap.arbiter_state = ArbiterState::PolicyAutonomous;
+                    }
+                }
+            }
+        }
     }
 
     /// Fork a new branch from an existing branch head (or a specific ancestor `NodeId`).
@@ -903,28 +952,68 @@ fn restore_snapshot_into_kernel(
     Ok(())
 }
 
-fn clear_expired_wrenches(
+fn clear_expired_forces(
     cur_step: u64,
     kernel: &mut dyn SimKernel,
     active_wrenches: &mut BTreeMap<String, u64>,
+    active_spring_drags: &mut BTreeMap<String, ActiveSpringDrag>,
     arbiter: &mut ArbiterState,
 ) -> Result<(), TimelineError> {
-    let expired: Vec<String> = active_wrenches
+    let expired_wrenches: Vec<String> = active_wrenches
         .iter()
         .filter(|&(_, &clear_step)| cur_step >= clear_step)
         .map(|(name, _)| name.clone())
         .collect();
-    if expired.is_empty() {
+    let expired_springs: Vec<String> = active_spring_drags
+        .iter()
+        .filter(|&(_, drag)| cur_step >= drag.clear_step)
+        .map(|(name, _)| name.clone())
+        .collect();
+    if expired_wrenches.is_empty() && expired_springs.is_empty() {
         return Ok(());
     }
-    for name in expired {
+    for name in expired_wrenches {
         active_wrenches.remove(&name);
-        if let Some(body) = kernel.resolve_body(&name) {
-            kernel.apply_perturbation(&Perturbation::ClearWrench { body })?;
+        if !active_spring_drags.contains_key(&name) {
+            if let Some(body) = kernel.resolve_body(&name) {
+                kernel.apply_perturbation(&Perturbation::ClearWrench { body })?;
+            }
         }
     }
-    if active_wrenches.is_empty() {
+    for name in expired_springs {
+        active_spring_drags.remove(&name);
+        if !active_wrenches.contains_key(&name) {
+            if let Some(body) = kernel.resolve_body(&name) {
+                kernel.apply_perturbation(&Perturbation::ClearWrench { body })?;
+            }
+        }
+    }
+    if active_wrenches.is_empty() && active_spring_drags.is_empty() {
         arbiter.recover_from_perturbation();
+    }
+    Ok(())
+}
+
+fn apply_active_spring_drags(
+    kernel: &mut dyn SimKernel,
+    active_spring_drags: &BTreeMap<String, ActiveSpringDrag>,
+) -> Result<(), TimelineError> {
+    for (name, drag) in active_spring_drags {
+        let body = kernel
+            .resolve_body(name)
+            .ok_or_else(|| KernelError::InvalidHandle(name.clone()))?;
+        if let Some(st) = kernel.body_state(name) {
+            let params =
+                SpringDamperParams::new(drag.target_pos, drag.kp, drag.kd, drag.max_force_n)
+                    .map_err(TimelineError::InvalidIntervention)?;
+            let force = compute_spring_damper_force(st.pos, st.lin_vel, params)
+                .map_err(TimelineError::InvalidIntervention)?;
+            kernel.apply_perturbation(&Perturbation::ApplyWrench {
+                body,
+                force,
+                torque: [0.0; 3],
+            })?;
+        }
     }
     Ok(())
 }
@@ -947,6 +1036,7 @@ pub fn replay_from_root(
     let mut arbiter = ArbiterState::Idle;
     let mut rng_state = seed_to_rng_state(seed);
     let mut active_wrenches: BTreeMap<String, u64> = BTreeMap::new();
+    let mut active_spring_drags: BTreeMap<String, ActiveSpringDrag> = BTreeMap::new();
     let mut friction_overrides: BTreeMap<String, [f64; 3]> = BTreeMap::new();
     let mut mass_overrides: BTreeMap<String, f64> = BTreeMap::new();
     let mut sorted_events = events.to_vec();
@@ -955,7 +1045,13 @@ pub fn replay_from_root(
     let dt_s = kernel.dt();
 
     for cur_step in 0..total_steps {
-        clear_expired_wrenches(cur_step, kernel, &mut active_wrenches, &mut arbiter)?;
+        clear_expired_forces(
+            cur_step,
+            kernel,
+            &mut active_wrenches,
+            &mut active_spring_drags,
+            &mut arbiter,
+        )?;
 
         while ev_cursor < sorted_events.len() && sorted_events[ev_cursor].step <= cur_step {
             let ev = &sorted_events[ev_cursor];
@@ -966,11 +1062,14 @@ pub fn replay_from_root(
                     kernel,
                     &mut arbiter,
                     &mut active_wrenches,
+                    &mut active_spring_drags,
                     &mut friction_overrides,
                     &mut mass_overrides,
                 )?;
             }
         }
+
+        apply_active_spring_drags(kernel, &active_spring_drags)?;
 
         rng_state = advance_rng_state(rng_state, cur_step);
         let _ = rng_state;
@@ -1005,6 +1104,7 @@ fn apply_intervention_event(
     kernel: &mut dyn SimKernel,
     arbiter: &mut ArbiterState,
     active_wrenches: &mut BTreeMap<String, u64>,
+    active_spring_drags: &mut BTreeMap<String, ActiveSpringDrag>,
     friction_overrides: &mut BTreeMap<String, [f64; 3]>,
     mass_overrides: &mut BTreeMap<String, f64>,
 ) -> Result<(), TimelineError> {
@@ -1014,6 +1114,11 @@ fn apply_intervention_event(
             torque,
             duration_steps,
         } => {
+            if !force.iter().all(|c| c.is_finite()) || !torque.iter().all(|c| c.is_finite()) {
+                return Err(TimelineError::InvalidIntervention(
+                    "non-finite wrench force or torque".to_string(),
+                ));
+            }
             if let Some(ref name) = ev.entity {
                 let body = kernel
                     .resolve_body(name)
@@ -1034,29 +1139,28 @@ fn apply_intervention_event(
             kp,
             kd,
             max_force_n,
+            duration_steps,
         } => {
+            let params = SpringDamperParams::new(*target_pos, *kp, *kd, *max_force_n)
+                .map_err(TimelineError::InvalidIntervention)?;
             if let Some(ref name) = ev.entity {
-                let body = kernel
+                // Ensure body exists before registering active spring drag.
+                let _ = kernel
                     .resolve_body(name)
                     .ok_or_else(|| KernelError::InvalidHandle(name.clone()))?;
-                if let Some(st) = kernel.body_state(name) {
-                    let x = DVec3::from_array(st.pos);
-                    let v = DVec3::from_array(st.lin_vel);
-                    let tgt = DVec3::from_array(*target_pos);
-                    let mut f = *kp * (tgt - x) - *kd * v;
-                    let mag = f.length();
-                    if mag > *max_force_n && mag > 1e-12 {
-                        f *= *max_force_n / mag;
-                    }
-                    kernel.apply_perturbation(&Perturbation::ApplyWrench {
-                        body,
-                        force: f.to_array(),
-                        torque: [0.0; 3],
-                    })?;
-                    active_wrenches.insert(name.clone(), ev.step + 1);
-                    if *arbiter == ArbiterState::PolicyAutonomous {
-                        *arbiter = ArbiterState::PolicyUnderPerturbation;
-                    }
+                let dur = (*duration_steps).max(1);
+                active_spring_drags.insert(
+                    name.clone(),
+                    ActiveSpringDrag {
+                        target_pos: params.target_pos,
+                        kp: params.kp,
+                        kd: params.kd,
+                        max_force_n: params.max_force_n,
+                        clear_step: ev.step.saturating_add(dur),
+                    },
+                );
+                if *arbiter == ArbiterState::PolicyAutonomous {
+                    *arbiter = ArbiterState::PolicyUnderPerturbation;
                 }
             }
         }

@@ -527,6 +527,7 @@ fn p2_1_subcommand_help_exits_zero_and_bridge_max_connections_exits_cleanly() {
         "lint",
         "run",
         "replay",
+        "export",
         "serve",
         "mcp",
         "bridge",
@@ -596,4 +597,106 @@ fn p2_1_subcommand_help_exits_zero_and_bridge_max_connections_exits_cleanly() {
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+}
+
+#[test]
+fn cli_m3_export_actuabundle_isolated_offline_replay_and_takeover_trace() {
+    let root = workspace_root();
+    let sc = root.join("examples/scenario_c_grasp.actua");
+    let tmp = std::env::temp_dir().join(format!("actua-cli-m3-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let iso_dir = tmp.join("isolated_offline");
+    std::fs::create_dir_all(&iso_dir).unwrap();
+
+    // 1. Export deterministic ZIP `.actuabundle` with adversarial virtual spring drag
+    let bundle_orig = tmp.join("sc_drag.actuabundle");
+    let exp_out = Command::new(actua_bin())
+        .args([
+            "export",
+            sc.to_str().unwrap(),
+            "--steps",
+            "120",
+            "--adversarial-demo",
+            "--format",
+            "actuabundle",
+            "--out",
+            bundle_orig.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run actua export");
+    assert!(
+        exp_out.status.success(),
+        "actua export failed: stderr={}",
+        String::from_utf8_lossy(&exp_out.stderr)
+    );
+    let exp_json: Value = serde_json::from_slice(&exp_out.stdout).unwrap();
+    assert_eq!(exp_json["ok"], true);
+    assert_eq!(exp_json["interventions"], 1);
+    let exp_digests = exp_json["step_digests"]
+        .as_array()
+        .expect("actua export JSON must include non-empty step_digests");
+    assert!(
+        !exp_digests.is_empty(),
+        "actua export step_digests must not be empty"
+    );
+    let expected_state_sha = exp_json["state_sha256"].as_str().unwrap().to_string();
+    let expected_traj_sha = exp_json["trajectory_sha256"].as_str().unwrap().to_string();
+
+    // 2. Copy `.actuabundle` into an isolated empty directory (zero external URDF/OBJ files!)
+    //    and run offline `actua replay --bundle <isolated> --format json`
+    let bundle_iso = iso_dir.join("offline_copy.actuabundle");
+    std::fs::copy(&bundle_orig, &bundle_iso).unwrap();
+    let rep_out = Command::new(actua_bin())
+        .current_dir(&iso_dir)
+        .args([
+            "replay",
+            "--bundle",
+            bundle_iso.to_str().unwrap(),
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run actua replay --bundle");
+    assert!(
+        rep_out.status.success(),
+        "offline actua replay --bundle failed: stderr={}",
+        String::from_utf8_lossy(&rep_out.stderr)
+    );
+    let rep_json: Value = serde_json::from_slice(&rep_out.stdout).unwrap();
+    assert_eq!(rep_json["bit_exact"], true);
+    assert_eq!(rep_json["max_linf_error"], 0.0);
+    assert_eq!(rep_json["max_body_pos_error_m"], 0.0);
+    assert_eq!(rep_json["max_qpos_error"], 0.0);
+    assert_eq!(rep_json["state_sha256"], expected_state_sha);
+    assert_eq!(rep_json["trajectory_sha256"], expected_traj_sha);
+
+    // 3. Run `actua rollout --simulate-handoff --takeover-trace <path>` on Scenario C
+    let trace_path = tmp.join("takeover_trace.json");
+    let tr_out = Command::new(actua_bin())
+        .args([
+            "rollout",
+            sc.to_str().unwrap(),
+            "--simulate-handoff",
+            "--takeover-trace",
+            trace_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run actua rollout --takeover-trace");
+    assert!(
+        tr_out.status.success(),
+        "actua rollout --takeover-trace failed: stderr={}",
+        String::from_utf8_lossy(&tr_out.stderr)
+    );
+    let trace: Value =
+        serde_json::from_str(&std::fs::read_to_string(&trace_path).unwrap()).unwrap();
+    assert_eq!(trace["dof"], 6);
+    assert_eq!(trace["handoff_config"]["blend_duration_ms"], 200.0);
+    assert!(trace["ctrl_events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["new_state"] == "HANDOFF_BLENDING" && e["reset_action_chunk"] == true));
+    assert!(trace["steps"].as_array().unwrap().len() >= 600);
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

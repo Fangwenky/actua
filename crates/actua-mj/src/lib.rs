@@ -12,8 +12,11 @@
 //! - Full deterministic state capture & bit-exact restoration via
 //!   `mj_getState` / `mj_setState` (`mjSTATE_INTEGRATION`).
 
+pub mod ik;
 pub mod mjcf;
 pub mod robot;
+
+pub use ik::{DragIkConfig, DragIkSolution, DragIkTarget};
 
 use actua_kernel::{
     ActuatorState, BodyState, CameraExtrinsics, ContactRecord, EnergySnapshot, EntityHandle,

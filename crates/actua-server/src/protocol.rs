@@ -1,7 +1,7 @@
 // Copyright 2026 Actua Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Exact wire-compatible Rust mirror of `apps/studio/src/protocol/types.ts` (SimWeb PR #2 & PR #6, v0.2.0).
+//! Exact wire-compatible Rust mirror of `apps/studio/src/protocol/types.ts` (v0.1.0, v0.2.0, and M3 v0.3.0).
 //!
 //! Note on quaternion layout:
 //! - MuJoCo / `actua-kernel` uses `[w, x, y, z]`
@@ -12,7 +12,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const STUDIO_PROTOCOL_VERSION: &str = "0.2.0";
+pub const STUDIO_PROTOCOL_VERSION: &str = "0.3.0";
 pub const DEFAULT_HANDOFF_BLEND_MS: u64 = 200;
 pub const MIN_HANDOFF_BLEND_MS: u64 = 100;
 pub const MAX_HANDOFF_BLEND_MS: u64 = 500;
@@ -20,6 +20,10 @@ pub const MAX_HANDOFF_BLEND_MS: u64 = 500;
 pub const MAX_CAMERA_PIP_DIMENSION: u32 = 4096;
 pub const MAX_CAMERA_PIP_B64_LENGTH: usize = 4 * 1024 * 1024;
 pub const MAX_JOINT_TELEMETRY_COUNT: usize = 128;
+pub const MAX_HUMAN_DIFF_METRIC_KEYS: usize = 32;
+pub const MAX_HUMAN_DIFF_SUMMARY_LEN: usize = 2048;
+pub const MAX_EXPORT_PATH_LEN: usize = 1024;
+pub const MAX_DRAG_IK_LINEAR_VEL_M_S: f64 = 5.0;
 
 /// Validate `camera_id` matches Studio regex `/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/`.
 pub fn is_safe_camera_id(id: &str) -> bool {
@@ -33,6 +37,34 @@ pub fn is_safe_camera_id(id: &str) -> bool {
     bytes[1..]
         .iter()
         .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'.' | b'-'))
+}
+
+/// Validate `branch_id` matches Studio regex `/^[a-zA-Z0-9][a-zA-Z0-9_./@-]{0,127}$/` and contains no `".."`.
+pub fn is_safe_branch_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.is_empty() || bytes.len() > 128 || id.contains("..") {
+        return false;
+    }
+    if !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'.' | b'/' | b'@' | b'-'))
+}
+
+/// Validate `diff_id` matches Studio regex `/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/`.
+pub fn is_safe_diff_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.is_empty() || bytes.len() > 128 {
+        return false;
+    }
+    if !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'.' | b':' | b'-'))
 }
 
 /// Pure-Rust RFC 4648 standard Base64 encoder (strict `[A-Za-z0-9+/]+={0,2}` with len % 4 == 0).
@@ -244,6 +276,33 @@ pub enum PolicyClockMode {
     Paced,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DragIkSource {
+    #[default]
+    MouseGizmo,
+    Keyboard,
+    Gamepad,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DatasetExportFormat {
+    Lerobot,
+    Rlds,
+    Actuabundle,
+}
+
+impl DatasetExportFormat {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Lerobot => "lerobot",
+            Self::Rlds => "rlds",
+            Self::Actuabundle => "actuabundle",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JointTelemetrySample {
     pub name: String,
@@ -356,6 +415,28 @@ pub enum ServerToClientMessage {
         action_chunk_idx: u32,
         reset_action_chunk_count: u64,
     },
+    /// M3 v0.3.0: structured `< 300`-token semantic causal diff ready for Web Studio / MCP Agent.
+    HumanDiffReady {
+        diff_id: String,
+        intervention_kind: String,
+        entity: String,
+        step_range: [u64; 2],
+        delta_summary: String,
+        metric_deltas: BTreeMap<String, f64>,
+        token_estimate: u64,
+        cause_summary: String,
+    },
+    /// M3 v0.3.0: result of a sandboxed `export_dataset` request (`.actuabundle` / LeRobot / RLDS).
+    ExportResult {
+        format: DatasetExportFormat,
+        ok: bool,
+        output_path: String,
+        episode_steps: u64,
+        human_intervention_steps: u64,
+        sha256: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
 }
 
 // ---- STUDIO -> SERVER MESSAGES ----
@@ -365,6 +446,10 @@ pub struct ClientCapabilities {
     pub supports_handoff_blending: bool,
     pub default_handoff_blend_ms: u64,
     pub supports_human_perturb: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_drag_ik: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_dataset_export: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -425,4 +510,42 @@ pub enum ClientToServerMessage {
     Ping {
         client_ts_ms: u64,
     },
+    /// M3 v0.3.0: 6-DoF DLS Drag-IK target command from Web Studio teleoperation gizmo.
+    DragIkTarget {
+        target_pos: Vec3,
+        /// Studio unit quaternion `[x, y, z, w]` (translated to MuJoCo `[w, x, y, z]`).
+        #[serde(default = "default_studio_quat")]
+        target_quat: StudioQuat,
+        /// Gripper openness `[0.0 = closed, 1.0 = open]`.
+        #[serde(default = "default_gripper_open")]
+        gripper_open: f64,
+        /// Maximum end-effector linear velocity in m/s (`(0, 5.0]`).
+        #[serde(default = "default_drag_ik_linear_vel")]
+        max_linear_vel_m_s: f64,
+        #[serde(default)]
+        source: DragIkSource,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        steps: Option<u64>,
+    },
+    /// M3 v0.3.0: sandboxed dataset / `.actuabundle` export request.
+    ExportDataset {
+        format: DatasetExportFormat,
+        branch_id: String,
+        #[serde(default)]
+        include_cameras: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        out: Option<String>,
+    },
+}
+
+fn default_studio_quat() -> StudioQuat {
+    [0.0, 0.0, 0.0, 1.0]
+}
+
+fn default_gripper_open() -> f64 {
+    1.0
+}
+
+fn default_drag_ik_linear_vel() -> f64 {
+    0.5
 }
