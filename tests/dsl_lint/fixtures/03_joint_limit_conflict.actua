@@ -1,0 +1,24 @@
+# Negative Fixture 03: Joint Limit Conflict (PHY-E003)
+# Expected: ERROR PHY-E003 (joint_limit_conflict), strict rollback (committed=false, rolled_back=true)
+# joint 'elbow' has inverted limits limit_min=45deg >= limit_max=-30deg and q0=60deg out of bounds.
+
+world {
+  gravity: -9.81 m/s^2
+  dt: 2ms
+  integrator: "rk4"
+  seed: 42
+}
+
+floor = plane() | mat("concrete")
+
+base = box(0.30m, 0.30m, 0.10m)
+  | static
+  | mat("steel")
+  | on(floor.top, at=(0, 0))
+
+arm_link = box(0.08m, 0.08m, 0.40m)
+  | mat("aluminum")
+  | mass(1.2kg)
+  | on(base.top, at=(0, 0))
+
+joint elbow: hinge(base.top, arm_link.bottom, axis=(0, 1, 0), limit=(45deg, -30deg), q0=60deg)

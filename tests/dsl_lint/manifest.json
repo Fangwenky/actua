@@ -1,0 +1,192 @@
+{
+  "schema_version": "1.0.0",
+  "prd_reference": "docs/prd/actua-v1-prd-and-protocols.md#24-物理-lint-规则清单physics-lint-registry",
+  "diagnostic_contract": {
+    "required_fields": ["code", "severity", "category", "entity", "message", "hint"],
+    "optional_fields": ["related_entity", "span", "measured", "limit"],
+    "valid_severities": ["error", "warn"]
+  },
+  "physics_lint_registry": [
+    {
+      "code": "PHY-E001",
+      "severity": "error",
+      "category": "interpenetration",
+      "name": "Deep initial interpenetration",
+      "threshold": "penetration > 2mm (0.002m)"
+    },
+    {
+      "code": "PHY-E002",
+      "severity": "error",
+      "category": "invalid_mass_inertia",
+      "name": "Invalid mass or inertia tensor",
+      "threshold": "mass <= 0, NaN/Inf, non-PSD inertia, or Ix + Iy < Iz"
+    },
+    {
+      "code": "PHY-E003",
+      "severity": "error",
+      "category": "joint_limit_conflict",
+      "name": "Joint limit conflict",
+      "threshold": "limit_min >= limit_max or initial q0 outside [limit_min, limit_max]"
+    },
+    {
+      "code": "PHY-E004",
+      "severity": "error",
+      "category": "degenerate_geometry",
+      "name": "Degenerate or invalid geometry",
+      "threshold": "dimension <= 0, zero mesh volume, non-finite vertices, or invalid hull"
+    },
+    {
+      "code": "PHY-E005",
+      "severity": "error",
+      "category": "numerical_instability",
+      "name": "Oversized timestep or stiffness instability (CFL)",
+      "threshold": "omega_max * dt > 1.2 or zero-step solver divergence (NaN/Inf)"
+    },
+    {
+      "code": "PHY-E006",
+      "severity": "error",
+      "category": "dangling_reference",
+      "name": "Dangling reference or missing/out-of-sandbox asset",
+      "threshold": "unresolved mount/on/facing anchor, path outside --root, or parse error"
+    },
+    {
+      "code": "PHY-E007",
+      "severity": "error",
+      "category": "control_rate_mismatch",
+      "name": "Non-integer control_rate / dt ratio",
+      "threshold": "(1 / control_rate) % world.dt != 0"
+    },
+    {
+      "code": "PHY-W001",
+      "severity": "warn",
+      "category": "minor_interpenetration",
+      "name": "Minor initial contact / micro-penetration",
+      "threshold": "0.2mm < penetration <= 2mm"
+    },
+    {
+      "code": "PHY-W002",
+      "severity": "warn",
+      "category": "extreme_mass_ratio",
+      "name": "Extreme mass ratio between coupled dynamic bodies",
+      "threshold": "mass_ratio > 500:1"
+    },
+    {
+      "code": "PHY-W003",
+      "severity": "warn",
+      "category": "concave_hull_distortion",
+      "name": "Single convex hull distorts concave mesh",
+      "threshold": "collider(\"hull\") volume inflation > 25%"
+    },
+    {
+      "code": "PHY-W004",
+      "severity": "warn",
+      "category": "non_watertight_repaired",
+      "name": "Non-watertight mesh auto-repaired for inertia",
+      "threshold": "open boundary edges detected on STL/GLB"
+    },
+    {
+      "code": "PHY-W005",
+      "severity": "warn",
+      "category": "actuator_overgain",
+      "name": "Actuator gain underdamped",
+      "threshold": "damping ratio zeta < 0.2"
+    },
+    {
+      "code": "PHY-W006",
+      "severity": "warn",
+      "category": "camera_occlusion_or_clip",
+      "name": "Camera near-plane clipping or self-occlusion",
+      "threshold": "near > grasp distance or > 80% frame occluded by self links"
+    }
+  ],
+  "mandatory_m1_categories": [
+    "initial_penetration",
+    "negative_mass_or_invalid_inertia",
+    "joint_limit_conflict",
+    "oversized_timestep_instability"
+  ],
+  "fixtures": [
+    {
+      "id": "m1_neg_01_initial_penetration",
+      "file": "fixtures/01_initial_penetration.actua",
+      "mandatory_category": "initial_penetration",
+      "strict": true,
+      "expected_exit_nonzero": true,
+      "expected_committed": false,
+      "expected_rolled_back": true,
+      "expected_diagnostics": [
+        {
+          "code": "PHY-E001",
+          "severity": "error",
+          "category": "interpenetration",
+          "entity": "slider",
+          "related_entity": "table",
+          "expected_measured_keys": ["penetration_m"],
+          "expected_limit_keys": ["max_penetration_m"],
+          "hint_guidance": "Suggest raising offset.z or placing via on(table.top, ...)."
+        }
+      ]
+    },
+    {
+      "id": "m1_neg_02_negative_mass",
+      "file": "fixtures/02_negative_mass.actua",
+      "mandatory_category": "negative_mass_or_invalid_inertia",
+      "strict": true,
+      "expected_exit_nonzero": true,
+      "expected_committed": false,
+      "expected_rolled_back": true,
+      "expected_diagnostics": [
+        {
+          "code": "PHY-E002",
+          "severity": "error",
+          "category": "invalid_mass_inertia",
+          "entity": "bad_block",
+          "expected_measured_keys": ["mass_kg"],
+          "expected_limit_keys": ["min_mass_kg"],
+          "hint_guidance": "Point out entity and suggest positive mass or checking density/mesh."
+        }
+      ]
+    },
+    {
+      "id": "m1_neg_03_joint_limit_conflict",
+      "file": "fixtures/03_joint_limit_conflict.actua",
+      "mandatory_category": "joint_limit_conflict",
+      "strict": true,
+      "expected_exit_nonzero": true,
+      "expected_committed": false,
+      "expected_rolled_back": true,
+      "expected_diagnostics": [
+        {
+          "code": "PHY-E003",
+          "severity": "error",
+          "category": "joint_limit_conflict",
+          "entity": "elbow",
+          "expected_measured_keys": ["limit_min_deg", "limit_max_deg"],
+          "expected_limit_keys": [],
+          "hint_guidance": "Report offending joint name, current q0, and valid limit_min < limit_max range."
+        }
+      ]
+    },
+    {
+      "id": "m1_neg_04_oversized_timestep",
+      "file": "fixtures/04_oversized_timestep.actua",
+      "mandatory_category": "oversized_timestep_instability",
+      "strict": true,
+      "expected_exit_nonzero": true,
+      "expected_committed": false,
+      "expected_rolled_back": true,
+      "expected_diagnostics": [
+        {
+          "code": "PHY-E005",
+          "severity": "error",
+          "category": "numerical_instability",
+          "entity": "world",
+          "acceptable_entities": ["world", "stiff_pivot", "pendulum"],
+          "expected_measured_keys": ["dt_s"],
+          "expected_limit_keys": ["max_cfl"],
+          "hint_guidance": "Suggest reducing world.dt (e.g. <= 2ms) or lowering stiffness kp."
+        }
+      ]
+    }
+  ]
+}

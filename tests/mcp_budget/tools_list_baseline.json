@@ -1,0 +1,225 @@
+{
+  "tools": [
+    {
+      "name": "define",
+      "description": "Define or patch Actua DSL scene with Physics Lint and CoW rollback.",
+      "inputSchema": {
+        "type": "object",
+        "required": ["code"],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "Actua DSL source or patch."
+          },
+          "mode": {
+            "type": "string",
+            "enum": ["replace", "patch"],
+            "default": "replace"
+          },
+          "branch": {
+            "type": "string",
+            "description": "Target branch (default active)."
+          },
+          "from_node": {
+            "type": "string",
+            "description": "Node ID to fork from."
+          },
+          "strict": {
+            "type": "boolean",
+            "default": true,
+            "description": "Rollback on ERROR lint."
+          },
+          "seed": {
+            "type": "integer",
+            "description": "Override PRNG seed."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "simulate",
+      "description": "Advance deterministic simulation with goal breakpoints, policy bridge, or A/B sweep.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "branch": {
+            "type": "string",
+            "description": "Branch to advance."
+          },
+          "duration_s": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "description": "Max sim duration (s)."
+          },
+          "steps": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Step count alternative to duration_s."
+          },
+          "until": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Early-stop goal or event predicates."
+          },
+          "policy": {
+            "type": "object",
+            "description": "External Policy Bridge binding (Phase 2+).",
+            "properties": {
+              "endpoint": { "type": "string" },
+              "clock_mode": {
+                "type": "string",
+                "enum": ["lockstep", "paced"],
+                "default": "lockstep"
+              },
+              "timeout_ms": { "type": "integer", "default": 5000 }
+            }
+          },
+          "sweep": {
+            "type": "array",
+            "description": "Parallel A/B parameter sweep branches.",
+            "items": {
+              "type": "object",
+              "required": ["branch", "params"],
+              "properties": {
+                "branch": { "type": "string" },
+                "params": { "type": "object" },
+                "seed": { "type": "integer" }
+              }
+            }
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "observe",
+      "description": "Return low-token structured physics summary, A/B diff, or multi-view renders.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "branch": { "type": "string" },
+          "compare_branch": {
+            "type": "string",
+            "description": "Second branch for A/B delta."
+          },
+          "detail": {
+            "type": "string",
+            "enum": ["summary", "events", "metrics", "state"],
+            "default": "summary"
+          },
+          "window_s": {
+            "type": "array",
+            "items": { "type": "number" },
+            "minItems": 2,
+            "maxItems": 2
+          },
+          "entities": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Filter entity names."
+          },
+          "max_events": {
+            "type": "integer",
+            "default": 20,
+            "maximum": 100
+          },
+          "render": {
+            "type": "object",
+            "properties": {
+              "views": { "type": "array", "items": { "type": "string" } },
+              "at_s": { "type": "number" },
+              "channels": {
+                "type": "array",
+                "items": { "type": "string", "enum": ["rgb", "depth"] },
+                "default": ["rgb"]
+              },
+              "inline": { "type": "boolean", "default": true }
+            }
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "intervene",
+      "description": "Fork/checkout timeline branches, inject physical interventions, or poll human Diff.",
+      "inputSchema": {
+        "type": "object",
+        "required": ["action"],
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "fork",
+              "checkout",
+              "apply_impulse",
+              "set_pose",
+              "set_param",
+              "poll_human",
+              "cherry_pick"
+            ]
+          },
+          "branch": { "type": "string" },
+          "target_branch": {
+            "type": "string",
+            "description": "New branch name for fork."
+          },
+          "at_step": {
+            "type": "integer",
+            "description": "Target sim step."
+          },
+          "entity": { "type": "string" },
+          "params": {
+            "type": "object",
+            "description": "Action payload (impulse, pose, overrides)."
+          },
+          "since_event_id": {
+            "type": "string",
+            "description": "Cursor for poll_human."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "export",
+      "description": "Export scene, trajectory report, replay bundle, or embodied dataset within --root.",
+      "inputSchema": {
+        "type": "object",
+        "required": ["format", "out"],
+        "properties": {
+          "branch": { "type": "string" },
+          "format": {
+            "type": "string",
+            "enum": [
+              "actua",
+              "mjcf",
+              "glb",
+              "mp4",
+              "png",
+              "csv",
+              "parquet",
+              "actuabundle",
+              "lerobot",
+              "rlds"
+            ]
+          },
+          "out": {
+            "type": "string",
+            "description": "Output path within --root."
+          },
+          "window_s": {
+            "type": "array",
+            "items": { "type": "number" },
+            "minItems": 2,
+            "maxItems": 2
+          },
+          "views": { "type": "array", "items": { "type": "string" } },
+          "include_human_mask": { "type": "boolean", "default": true }
+        },
+        "additionalProperties": false
+      }
+    }
+  ]
+}
