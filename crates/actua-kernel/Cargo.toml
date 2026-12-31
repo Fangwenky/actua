@@ -1,0 +1,22 @@
+[package]
+name = "actua-kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Pluggable SimKernel trait, Physics Lint gate, and STL/OBJ/GLB asset & convex decomposition pipeline"
+
+[dependencies]
+glam.workspace = true
+gltf.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+stl_io.workspace = true
+thiserror.workspace = true
+tobj.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,27 @@
+[package]
+name = "actua-timeline"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Event-Sourced deterministic timeline DAG, keyframe snapshots, branch fork/A-B diff, and physical event summary aggregator"
+
+[dependencies]
+actua-kernel.workspace = true
+glam.workspace = true
+hex.workspace = true
+lru.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+actua-dsl.workspace = true
+actua-mj.workspace = true
+
+[lints]
+workspace = true
