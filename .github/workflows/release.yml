@@ -1,0 +1,659 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run_tag:
+        description: "Optional SemVer tag (e.g. v0.1.0) for tag validation and full build dry-run without publishing a GitHub Release"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify-release-gates:
+    name: Verify Release Gates
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version-parity.outputs.version }}
+      tag: ${{ steps.version-parity.outputs.tag }}
+      is_prerelease: ${{ steps.version-parity.outputs.is_prerelease }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install QA & release verification Python dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --upgrade pip
+          python3 -m pip install pyyaml tiktoken pytest pyarrow
+
+      - name: Validate workflow YAML files
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib
+          import yaml
+
+          for wf in (".github/workflows/ci.yml", ".github/workflows/release.yml"):
+              path = pathlib.Path(wf)
+              doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+              if not isinstance(doc, dict) or "jobs" not in doc:
+                  raise SystemExit(f"Invalid workflow structure in {wf}")
+              print(f"{wf}: YAML syntax valid ({len(doc['jobs'])} jobs)")
+          PY
+
+      - name: Verify manifest version parity and release tag
+        id: version-parity
+        shell: bash
+        env:
+          GITHUB_REF_FULL: ${{ github.ref }}
+          GITHUB_REF_SHORT: ${{ github.ref_name }}
+          DRY_RUN_TAG: ${{ inputs.dry_run_tag }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import re
+          import tomllib
+
+          SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$")
+          TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$")
+
+          cargo_toml = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          cargo_version = cargo_toml["workspace"]["package"]["version"]
+
+          py_toml = tomllib.loads(
+              pathlib.Path("packages/actua-py/pyproject.toml").read_text(encoding="utf-8")
+          )
+          py_version = py_toml["project"]["version"]
+
+          studio_pkg = json.loads(
+              pathlib.Path("apps/studio/package.json").read_text(encoding="utf-8")
+          )
+          studio_version = studio_pkg["version"]
+
+          versions = {
+              "Cargo.toml [workspace.package]": cargo_version,
+              "packages/actua-py/pyproject.toml [project]": py_version,
+              "apps/studio/package.json": studio_version,
+          }
+          for label, ver in versions.items():
+              print(f"Manifest version: {label} = {ver}")
+              if not isinstance(ver, str) or not SEMVER_RE.match(ver):
+                  raise SystemExit(f"ERROR: {label} version '{ver}' is not valid SemVer (X.Y.Z or X.Y.Z-rc.N)")
+
+          unique_versions = set(versions.values())
+          if len(unique_versions) != 1:
+              details = ", ".join(f"{k}={v}" for k, v in versions.items())
+              raise SystemExit(f"ERROR: Manifest version mismatch: {details}")
+
+          manifest_version = cargo_version
+
+          ref_full = os.environ.get("GITHUB_REF_FULL", "")
+          ref_short = os.environ.get("GITHUB_REF_SHORT", "")
+          dry_run_tag = os.environ.get("DRY_RUN_TAG", "").strip()
+
+          if ref_full.startswith("refs/tags/"):
+              effective_tag = ref_short
+              validate_tag = True
+          elif dry_run_tag:
+              effective_tag = dry_run_tag
+              validate_tag = True
+          else:
+              effective_tag = f"v{manifest_version}"
+              validate_tag = False
+
+          if validate_tag:
+              if not TAG_RE.match(effective_tag):
+                  raise SystemExit(
+                      f"ERROR: Tag '{effective_tag}' does not match ^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$"
+                  )
+              tag_version = effective_tag.removeprefix("v")
+              if tag_version != manifest_version:
+                  raise SystemExit(
+                      f"ERROR: Tag '{effective_tag}' (version '{tag_version}') does not match manifest version '{manifest_version}'"
+                  )
+
+          is_prerelease = "true" if "-" in effective_tag else "false"
+
+          print(f"Validated release parity: version={manifest_version}, tag={effective_tag}, is_prerelease={is_prerelease}")
+
+          github_output = os.environ.get("GITHUB_OUTPUT")
+          if github_output:
+              with open(github_output, "a", encoding="utf-8") as fh:
+                  fh.write(f"version={manifest_version}\n")
+                  fh.write(f"tag={effective_tag}\n")
+                  fh.write(f"is_prerelease={is_prerelease}\n")
+          PY
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/studio/package-lock.json
+
+      - name: Run Rust formatting, Clippy, and workspace tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+      - name: Run Web Studio type-check, tests, and build
+        working-directory: apps/studio
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci
+          npx tsc --noEmit
+          npm test
+          npm run build
+
+      - name: Install and test Python SDK (packages/actua-py)
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ steps.version-parity.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 -m pip install -e "packages/actua-py[dev]"
+          python3 - <<'PY'
+          import os
+          import actua
+          import actua_py
+
+          expected = os.environ["EXPECTED_VERSION"]
+          print(f"Imported actua {actua.__version__} from {actua.__file__}")
+          if actua.__version__ != expected or actua_py.__version__ != expected:
+              raise SystemExit(
+                  f"ERROR: Python runtime version mismatch: actua.__version__={actua.__version__}, "
+                  f"actua_py.__version__={actua_py.__version__}, expected={expected}"
+              )
+          PY
+          pytest -v packages/actua-py
+
+      - name: Run M1 QA Gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tests/dsl_lint/validate_lint_fixtures.py --auto-detect
+          python3 tests/mcp_budget/check_mcp_budget.py \
+            --input tests/mcp_budget/tools_list_baseline.json \
+            --limit 1000 \
+            --strict-tokenizer
+          python3 tests/determinism/verify_determinism.py --self-test --runs 100
+
+      - name: Run M2 QA Gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tests/embodied_bench/mock_vla_server.py --self-test
+          python3 tests/embodied_bench/verify_policy_bridge.py --self-test
+          python3 tests/embodied_bench/verify_depth_reprojection.py --self-test
+          python3 tests/embodied_bench/verify_rollout_replay.py --self-test
+
+      - name: Run M3 QA Gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tests/human_loop_bench/verify_adversarial_replay.py --self-test
+          python3 tests/human_loop_bench/verify_takeover_blending.py --self-test
+          python3 tests/human_loop_bench/verify_human_diff_budget.py --self-test --strict-tokenizer
+          python3 tests/human_loop_bench/verify_dataset_export.py --self-test
+
+  build-cli:
+    name: Build CLI (${{ matrix.target }})
+    needs: [verify-release-gates]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+            bin_name: actua
+            archive_ext: tar.gz
+          # Extend cleanly to macOS Apple Silicon and Windows x64 once cross-OS
+          # prebuilt MuJoCo static archives and smoke checks are validated:
+          # - os: macos-14
+          #   target: macos-arm64
+          #   bin_name: actua
+          #   archive_ext: tar.gz
+          # - os: windows-latest
+          #   target: windows-x86_64
+          #   bin_name: actua.exe
+          #   archive_ext: zip
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build actua CLI release binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release -p actua-cli
+
+      - name: Verify Linux release binary smoke and zero forbidden graphics/display linkage
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ needs.verify-release-gates.outputs.version }}
+        run: |
+          set -euo pipefail
+          BIN="target/release/actua"
+          test -x "$BIN"
+          VERSION_OUT="$("$BIN" --version)"
+          echo "Binary version output: $VERSION_OUT"
+          if [[ "$VERSION_OUT" != "actua ${EXPECTED_VERSION}" ]]; then
+            echo "ERROR: Expected 'actua ${EXPECTED_VERSION}', got '${VERSION_OUT}'" >&2
+            exit 1
+          fi
+          "$BIN" --help >/dev/null
+
+          echo "Dynamic linkage (ldd $BIN):"
+          LDD_OUT="$(ldd "$BIN")"
+          echo "$LDD_OUT"
+          if echo "$LDD_OUT" | grep -E '(libosmesa|libGL|libEGL|libvulkan|libX11|libwayland)'; then
+            echo "ERROR: Forbidden graphics/display shared library linked into actua release binary!" >&2
+            exit 1
+          fi
+          echo "Linkage verification passed: zero libosmesa/libGL/libEGL/libvulkan/libX11/libwayland dependencies."
+
+      - name: Stage, pack, and checksum CLI release archive
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.verify-release-gates.outputs.tag }}
+          TARGET_NAME: ${{ matrix.target }}
+          BIN_NAME: ${{ matrix.bin_name }}
+          ARCHIVE_EXT: ${{ matrix.archive_ext }}
+        run: |
+          set -euo pipefail
+          STEM="actua-${RELEASE_TAG}-${TARGET_NAME}"
+          STAGE_DIR="dist-cli-stage/${STEM}"
+          OUT_DIR="dist-cli-out"
+          rm -rf dist-cli-stage "$OUT_DIR"
+          mkdir -p "$STAGE_DIR" "$OUT_DIR"
+
+          cp "target/release/${BIN_NAME}" "${STAGE_DIR}/${BIN_NAME}"
+          chmod +x "${STAGE_DIR}/${BIN_NAME}"
+          cp LICENSE "${STAGE_DIR}/LICENSE"
+          if [[ -f "README.md" ]]; then
+            cp README.md "${STAGE_DIR}/README.md"
+          fi
+          if [[ -f "CHANGELOG.md" ]]; then
+            cp CHANGELOG.md "${STAGE_DIR}/CHANGELOG.md"
+          fi
+
+          ARCHIVE_NAME="${STEM}.${ARCHIVE_EXT}"
+          if [[ "${ARCHIVE_EXT}" == "tar.gz" ]]; then
+            tar -C dist-cli-stage -czf "${OUT_DIR}/${ARCHIVE_NAME}" "${STEM}"
+          else
+            (cd dist-cli-stage && zip -r "../${OUT_DIR}/${ARCHIVE_NAME}" "${STEM}")
+          fi
+
+          (
+            cd "$OUT_DIR"
+            sha256sum "${ARCHIVE_NAME}" > "${ARCHIVE_NAME}.sha256"
+            sha256sum -c "${ARCHIVE_NAME}.sha256"
+            ls -lh
+          )
+
+      - name: Upload CLI release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-cli-${{ matrix.target }}
+          path: dist-cli-out/*
+          if-no-files-found: error
+
+  build-packages:
+    name: Build Python SDK & Web Studio Bundles
+    needs: [verify-release-gates]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/studio/package-lock.json
+
+      - name: Build and verify Python SDK (sdist + wheel)
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ needs.verify-release-gates.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 -m pip install --upgrade pip build twine
+          rm -rf dist-release
+          mkdir -p dist-release/python dist-release/studio dist-packages-out
+
+          python3 -m build packages/actua-py --outdir dist-release/python
+          twine check --strict dist-release/python/*
+
+          # Smoke-test built wheel in an isolated virtual environment
+          rm -rf /tmp/actua-wheel-smoke
+          python3 -m venv /tmp/actua-wheel-smoke
+          /tmp/actua-wheel-smoke/bin/pip install --no-deps dist-release/python/*.whl
+          /tmp/actua-wheel-smoke/bin/python - <<'PY'
+          import os
+          import actua
+          import actua_py
+
+          expected = os.environ["EXPECTED_VERSION"]
+          assert actua.__version__ == expected, f"Expected {expected}, got {actua.__version__}"
+          assert actua_py.__version__ == expected, f"Expected {expected}, got {actua_py.__version__}"
+          print(f"Built wheel smoke check passed: actua {actua.__version__}")
+          PY
+
+      - name: Build and pack Web Studio bundle
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.verify-release-gates.outputs.tag }}
+        run: |
+          set -euo pipefail
+          (
+            cd apps/studio
+            npm ci
+            npm run build
+          )
+
+          STEM="actua-studio-${RELEASE_TAG}-web"
+          STAGE_DIR="dist-studio-stage/${STEM}"
+          rm -rf dist-studio-stage
+          mkdir -p "${STAGE_DIR}"
+          cp -R apps/studio/dist "${STAGE_DIR}/dist"
+          cp LICENSE "${STAGE_DIR}/LICENSE"
+          if [[ -f "apps/studio/README.md" ]]; then
+            cp apps/studio/README.md "${STAGE_DIR}/README.md"
+          fi
+
+          tar -C dist-studio-stage -czf "dist-release/studio/${STEM}.tar.gz" "${STEM}"
+          tar -tzf "dist-release/studio/${STEM}.tar.gz" | head -n 30
+
+      - name: Collect Python SDK & Studio release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp dist-release/python/* dist-packages-out/
+          cp dist-release/studio/* dist-packages-out/
+          ls -lh dist-packages-out/
+
+      - name: Upload Python SDK & Web Studio artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-packages
+          path: dist-packages-out/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [verify-release-gates, build-cli, build-packages]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: raw-artifacts
+
+      - name: Assemble release assets and verify consolidated SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf release-assets
+          mkdir -p release-assets
+
+          while IFS= read -r -d '' file; do
+            base="$(basename "$file")"
+            if [[ -e "release-assets/${base}" ]]; then
+              echo "ERROR: Duplicate release asset filename detected: ${base}" >&2
+              exit 1
+            fi
+            cp "$file" "release-assets/${base}"
+          done < <(find raw-artifacts -type f -print0)
+
+          (
+            cd release-assets
+            # Verify any per-artifact .sha256 sidecars first
+            shopt -s nullglob
+            for sidecar in *.sha256; do
+              sha256sum -c "$sidecar"
+            done
+
+            # Generate deterministic consolidated SHA256SUMS.txt over all distributable artifacts
+            mapfile -t ASSETS < <(find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' ! -name '*.sha256' -printf '%f\n' | LC_ALL=C sort)
+            if [[ "${#ASSETS[@]}" -eq 0 ]]; then
+              echo "ERROR: No release artifacts found to checksum!" >&2
+              exit 1
+            fi
+            sha256sum "${ASSETS[@]}" > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+            echo "Consolidated SHA256SUMS.txt:"
+            cat SHA256SUMS.txt
+          )
+
+      - name: Extract release notes from CHANGELOG.md
+        id: release-notes
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.verify-release-gates.outputs.version }}
+          RELEASE_TAG: ${{ needs.verify-release-gates.outputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+
+          version = os.environ["RELEASE_VERSION"]
+          tag = os.environ["RELEASE_TAG"]
+          changelog_path = pathlib.Path("CHANGELOG.md")
+          notes_out = pathlib.Path("/tmp/release_notes.md")
+
+          extracted = ""
+          if changelog_path.is_file():
+              lines = changelog_path.read_text(encoding="utf-8").splitlines()
+              heading_re = re.compile(
+                  rf"^##\s+(?:\[v?{re.escape(version)}\]|v?{re.escape(version)})(?:\s|$|\s[-–—(])"
+              )
+              next_heading_re = re.compile(r"^##\s+")
+              link_def_re = re.compile(r"^\[[^\]]+\]:\s+https?://")
+
+              in_section = False
+              collected: list[str] = []
+              for line in lines:
+                  if not in_section:
+                      if heading_re.match(line):
+                          in_section = True
+                      continue
+                  if next_heading_re.match(line):
+                      break
+                  collected.append(line)
+
+              # Trim trailing blank lines and Markdown reference link definitions
+              while collected and (not collected[-1].strip() or link_def_re.match(collected[-1])):
+                  collected.pop()
+              while collected and not collected[0].strip():
+                  collected.pop(0)
+              extracted = "\n".join(collected).strip()
+
+          if extracted:
+              notes_out.write_text(extracted + "\n", encoding="utf-8")
+              has_notes = "true"
+              print(f"Extracted release notes for {tag} from CHANGELOG.md ({len(extracted)} chars).")
+          else:
+              fallback = (
+                  f"## Actua {tag}\n\n"
+                  "Release artifacts include the Linux x86_64 `actua` CLI binary archive, "
+                  "`actua-py` Python SDK (sdist + wheel), `@actua/studio` Web Studio bundle, "
+                  "and verified `SHA256SUMS.txt` checksums.\n"
+              )
+              notes_out.write_text(fallback, encoding="utf-8")
+              has_notes = "false"
+              print(f"No matching section for {version} in CHANGELOG.md; using fallback summary + --generate-notes.")
+
+          github_output = os.environ.get("GITHUB_OUTPUT")
+          if github_output:
+              with open(github_output, "a", encoding="utf-8") as fh:
+                  fh.write(f"has_changelog_notes={has_notes}\n")
+          PY
+
+      - name: Create GitHub Release and attach assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.verify-release-gates.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.verify-release-gates.outputs.is_prerelease }}
+          HAS_CHANGELOG_NOTES: ${{ steps.release-notes.outputs.has_changelog_notes }}
+        run: |
+          set -euo pipefail
+          GH_ARGS=(
+            --title "Actua ${RELEASE_TAG}"
+            --notes-file /tmp/release_notes.md
+          )
+          if [[ "${HAS_CHANGELOG_NOTES}" != "true" ]]; then
+            GH_ARGS+=(--generate-notes)
+          fi
+          if [[ "${IS_PRERELEASE}" == "true" ]]; then
+            GH_ARGS+=(--prerelease)
+          fi
+          gh release create "${RELEASE_TAG}" "${GH_ARGS[@]}" release-assets/*
+
+  dry-run-summary:
+    name: Dry-Run Checksums & Summary
+    needs: [verify-release-gates, build-cli, build-packages]
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: raw-artifacts
+
+      - name: Assemble dry-run bundle and verify consolidated SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf release-assets
+          mkdir -p release-assets
+
+          while IFS= read -r -d '' file; do
+            base="$(basename "$file")"
+            if [[ -e "release-assets/${base}" ]]; then
+              echo "ERROR: Duplicate release asset filename detected: ${base}" >&2
+              exit 1
+            fi
+            cp "$file" "release-assets/${base}"
+          done < <(find raw-artifacts -type f -print0)
+
+          (
+            cd release-assets
+            shopt -s nullglob
+            for sidecar in *.sha256; do
+              sha256sum -c "$sidecar"
+            done
+
+            mapfile -t ASSETS < <(find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' ! -name '*.sha256' -printf '%f\n' | LC_ALL=C sort)
+            if [[ "${#ASSETS[@]}" -eq 0 ]]; then
+              echo "ERROR: No release artifacts found to checksum!" >&2
+              exit 1
+            fi
+            sha256sum "${ASSETS[@]}" > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+
+      - name: Upload consolidated dry-run bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dry-run-${{ needs.verify-release-gates.outputs.tag }}
+          path: release-assets/*
+          if-no-files-found: error
+
+      - name: Write dry-run summary to job summary
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.verify-release-gates.outputs.version }}
+          RELEASE_TAG: ${{ needs.verify-release-gates.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.verify-release-gates.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## Actua Release Dry-Run Summary (\`${RELEASE_TAG}\`)"
+            echo ""
+            echo "> **Dry-Run Mode (\`workflow_dispatch\`)**: **NO GitHub Release was published.** All release gates, builds, linkage checks, and SHA-256 checksums completed cleanly."
+            echo ""
+            echo "- **Manifest Version**: \`${RELEASE_VERSION}\`"
+            echo "- **Validated Tag**: \`${RELEASE_TAG}\`"
+            echo "- **Prerelease Flag**: \`${IS_PRERELEASE}\`"
+            echo ""
+            echo "### Verified Release Assets (\`SHA256SUMS.txt\`)"
+            echo ""
+            echo "| Artifact | Size (bytes) | SHA-256 |"
+            echo "| :--- | ---: | :--- |"
+            while read -r hash fname; do
+              size="$(stat -c%s "release-assets/${fname}")"
+              echo "| \`${fname}\` | \`${size}\` | \`${hash}\` |"
+            done < release-assets/SHA256SUMS.txt
+          } >> "$GITHUB_STEP_SUMMARY"
