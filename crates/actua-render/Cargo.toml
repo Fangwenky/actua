@@ -1,0 +1,15 @@
+[package]
+name = "actua-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Zero-GPU, pure-Rust CPU software rasterizer and minimal PNG encoder for Phase 1 4-view debug renders"
+
+[dependencies]
+actua-kernel.workspace = true
+glam.workspace = true
+
+[lints]
+workspace = true

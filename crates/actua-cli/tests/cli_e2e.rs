@@ -1,0 +1,199 @@
+// Copyright 2026 Actua Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! End-to-end integration tests for the `actua` CLI binary on Scenario A, Scenario B,
+//! negative lint fixtures, and full stdio MCP sessions.
+
+use serde_json::{json, Value};
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+fn workspace_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn actua_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_actua")
+}
+
+#[test]
+fn cli_eval_lint_and_run_on_scenarios_a_and_b() {
+    let root = workspace_root();
+    let scen_a = root.join("examples/scenario_a_ramp.actua");
+    let scen_b = root.join("examples/scenario_b_drop.actua");
+
+    let tmp = std::env::temp_dir().join(format!("actua-cli-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1. eval & lint on Scenario A
+    let eval_a = Command::new(actua_bin())
+        .args(["eval", scen_a.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(eval_a.status.success(), "eval A failed: {:?}", eval_a);
+    let eval_a_json: Value = serde_json::from_slice(&eval_a.stdout).unwrap();
+    assert_eq!(eval_a_json["entities"].as_array().unwrap().len(), 4);
+
+    let lint_a = Command::new(actua_bin())
+        .args(["lint", scen_a.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(lint_a.status.success(), "lint A failed: {:?}", lint_a);
+    let lint_a_json: Value = serde_json::from_slice(&lint_a.stdout).unwrap();
+    assert_eq!(lint_a_json["errors"], 0);
+
+    // 2. lint on Scenario B (with STL + CoACD)
+    let lint_b = Command::new(actua_bin())
+        .args(["lint", scen_b.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        lint_b.status.success(),
+        "lint B failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&lint_b.stdout),
+        String::from_utf8_lossy(&lint_b.stderr)
+    );
+    let lint_b_json: Value = serde_json::from_slice(&lint_b.stdout).unwrap();
+    assert_eq!(lint_b_json["errors"], 0);
+
+    // 3. run Scenario A with --summary --render --export --determinism-runs 3
+    let render_a = tmp.join("render_a");
+    let export_a = tmp.join("export_a.json");
+    let run_a = Command::new(actua_bin())
+        .args([
+            "run",
+            scen_a.to_str().unwrap(),
+            "--duration",
+            "0.8",
+            "--summary",
+            "--render",
+            render_a.to_str().unwrap(),
+            "--export",
+            export_a.to_str().unwrap(),
+            "--determinism-runs",
+            "3",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run_a.status.success(),
+        "run A failed: stderr={}",
+        String::from_utf8_lossy(&run_a.stderr)
+    );
+    let summary_a: Value = serde_json::from_slice(&run_a.stdout).unwrap();
+    assert!(summary_a["max_contact_force_n"].is_object());
+    assert!(render_a.join("4view.png").exists());
+    assert!(render_a.join("iso.png").exists());
+    assert!(render_a.join("top.png").exists());
+    assert!(render_a.join("front.png").exists());
+    assert!(render_a.join("side.png").exists());
+    assert!(export_a.exists());
+
+    // 4. run Scenario B with --summary --render
+    let render_b = tmp.join("render_b");
+    let run_b = Command::new(actua_bin())
+        .args([
+            "run",
+            scen_b.to_str().unwrap(),
+            "--duration",
+            "0.5",
+            "--summary",
+            "--render",
+            render_b.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run_b.status.success(),
+        "run B failed: stderr={}",
+        String::from_utf8_lossy(&run_b.stderr)
+    );
+    let summary_b: Value = serde_json::from_slice(&run_b.stdout).unwrap();
+    assert!(summary_b["max_contact_force_n"].is_object());
+    assert!(render_b.join("4view.png").exists());
+
+    // 5. Negative lint fixture must exit non-zero
+    let bad_file = tmp.join("bad_penetration.actua");
+    std::fs::write(
+        &bad_file,
+        r#"
+world { gravity: -9.81 m/s^2, dt: 2ms }
+floor = plane() | mat("concrete")
+box_bad = box(0.2m, 0.2m, 0.2m) | mass(-1.0kg) | at(0, 0, 0.02m)
+"#,
+    )
+    .unwrap();
+    let lint_bad = Command::new(actua_bin())
+        .args(["lint", bad_file.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(!lint_bad.status.success(), "bad fixture must fail lint");
+    let bad_json: Value = serde_json::from_slice(&lint_bad.stdout).unwrap();
+    assert!(bad_json["errors"].as_u64().unwrap() >= 1);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_mcp_stdio_subcommand_full_workflow() {
+    let root = workspace_root();
+    let examples_dir = root.join("examples");
+    let scen_a_src = std::fs::read_to_string(examples_dir.join("scenario_a_ramp.actua")).unwrap();
+    let tmp_out = std::env::temp_dir().join(format!("actua-cli-mcp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_out);
+    std::fs::create_dir_all(&tmp_out).unwrap();
+
+    let mut child = Command::new(actua_bin())
+        .args([
+            "mcp",
+            "--root",
+            tmp_out.to_str().unwrap(),
+            "--root",
+            examples_dir.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let reqs = vec![
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "define", "arguments": { "code": scen_a_src } } }),
+        json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": { "name": "simulate", "arguments": { "duration_s": 0.6 } } }),
+        json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": { "name": "observe", "arguments": { "detail": "summary" } } }),
+        json!({ "jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": { "name": "export", "arguments": { "format": "png", "out": "mcp_4view.png" } } }),
+    ];
+
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        for r in &reqs {
+            writeln!(stdin, "{}", serde_json::to_string(r).unwrap()).unwrap();
+        }
+    }
+
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "actua mcp failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let resps: Vec<Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(resps.len(), 6);
+    assert_eq!(resps[1]["result"]["tools"].as_array().unwrap().len(), 5);
+    assert!(tmp_out.join("mcp_4view.png").exists());
+
+    let _ = std::fs::remove_dir_all(&tmp_out);
+}
