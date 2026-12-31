@@ -7,9 +7,9 @@
 use crate::sandbox::{Sandbox, SandboxError};
 use actua_dsl::{compile_dsl, patch_dsl, CompileOptions};
 use actua_kernel::{
-    canonical_pair, evaluate_goal_expression, lint_scene_static, lint_zero_step_kernel,
-    validate_and_normalize_quat, Diagnostic, GeometryPrimitive, GoalEvalContext, LintConfig,
-    LintSeverity, SceneSpec, SimKernel,
+    canonical_pair, compute_embodied_metrics, evaluate_goal_expression, lint_scene_static,
+    lint_zero_step_kernel, validate_and_normalize_quat, Diagnostic, GeometryPrimitive,
+    GoalEvalContext, LintConfig, LintSeverity, SceneSpec, SimKernel,
 };
 use actua_mj::MuJoCoKernel;
 use actua_render::{render_four_view_sheet, render_view, DebugView};
@@ -724,19 +724,44 @@ impl McpSession {
             None
         };
 
+        let embodied = match (self.branch_scene.get(&branch), self.kernels.get(&branch)) {
+            (Some(sc), Some(k)) => {
+                let m = compute_embodied_metrics(sc, k, &goals);
+                if m.has_robot {
+                    Some(m)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        let robot_prefix = embodied
+            .as_ref()
+            .and_then(|e| e.robot_name.as_deref())
+            .map(|n| format!("{n}."));
+
         let mut final_states = serde_json::Map::new();
         for (name, st) in &summary.final_states {
             if let Some(ref flt) = entity_filter {
                 if !flt.iter().any(|x| x == name) {
                     continue;
                 }
-            } else if let Some(scene) = self.branch_scene.get(&branch) {
-                if scene
-                    .find_entity(name)
-                    .map(|e| e.is_static)
-                    .unwrap_or(false)
-                {
-                    continue;
+            } else {
+                if let Some(scene) = self.branch_scene.get(&branch) {
+                    if scene
+                        .find_entity(name)
+                        .map(|e| e.is_static)
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                }
+                if detail == "summary" {
+                    if let Some(ref pref) = robot_prefix {
+                        if name.starts_with(pref.as_str()) {
+                            continue;
+                        }
+                    }
                 }
             }
             final_states.insert(
@@ -795,6 +820,19 @@ impl McpSession {
             })
         });
 
+        let embodied_compact = embodied.as_ref().map(|m| {
+            json!({
+                "grasp_slip_detected": m.grasp_slip_detected,
+                "slip_mm": round3(m.max_slip_mm),
+                "ee_pos_err_m": round3(m.ee_pos_err_m),
+                "ee_rot_err_rad": round3(m.ee_rot_err_rad),
+                "torque_saturation_pct": round3(m.torque_saturation_pct),
+                "saturated_joints": m.saturated_joints,
+                "stage_progress": round3(m.stage_progress),
+                "stages": m.stages,
+            })
+        });
+
         let mut payload = match detail {
             "state" => {
                 let kernel = self.kernels.get(&branch).ok_or(ToolError::NoScene)?;
@@ -812,20 +850,28 @@ impl McpSession {
                 "window_s": [round4(summary.window_s[0]), round4(summary.window_s[1])],
                 "event_timeline": events_compact,
             }),
-            "metrics" => json!({
-                "branch": branch,
-                "node_id": summary.node_id,
-                "goals": goals,
-                "max_contact_force": peak_force,
-                "settling_s": summary.settling_time_s.map(round4),
-                "energy": {
-                    "e0_J": round4(summary.energy_and_health.e_initial_j),
-                    "ef_J": round4(summary.energy_and_health.e_final_j),
-                    "diss_J": round4(summary.energy_and_health.dissipated_j),
-                    "max_pen_mm": round4(summary.energy_and_health.max_penetration_mm),
-                },
-                "ab_diff": ab_diff,
-            }),
+            "metrics" => {
+                let mut m = json!({
+                    "branch": branch,
+                    "node_id": summary.node_id,
+                    "goals": goals,
+                    "max_contact_force": peak_force,
+                    "settling_s": summary.settling_time_s.map(round4),
+                    "energy": {
+                        "e0_J": round4(summary.energy_and_health.e_initial_j),
+                        "ef_J": round4(summary.energy_and_health.e_final_j),
+                        "diss_J": round4(summary.energy_and_health.dissipated_j),
+                        "max_pen_mm": round4(summary.energy_and_health.max_penetration_mm),
+                    },
+                    "ab_diff": ab_diff,
+                });
+                if let Some(ref emb) = embodied_compact {
+                    if let Some(obj) = m.as_object_mut() {
+                        obj.insert("embodied".into(), emb.clone());
+                    }
+                }
+                m
+            }
             _ => {
                 let mut obj = serde_json::Map::new();
                 obj.insert("branch".into(), json!(branch));
@@ -835,7 +881,12 @@ impl McpSession {
                     json!([round3(summary.window_s[0]), round3(summary.window_s[1])]),
                 );
                 obj.insert("goals".into(), json!(goals));
-                obj.insert("events".into(), json!(events_compact));
+                let summary_events: Vec<Value> = if embodied_compact.is_some() {
+                    events_compact.into_iter().take(2).collect()
+                } else {
+                    events_compact
+                };
+                obj.insert("events".into(), json!(summary_events));
                 obj.insert("peak_contact".into(), json!(peak_force));
                 obj.insert(
                     "energy".into(),
@@ -852,6 +903,9 @@ impl McpSession {
                     json!(summary.settling_time_s.map(round3)),
                 );
                 obj.insert("final_states".into(), json!(final_states));
+                if let Some(emb) = embodied_compact {
+                    obj.insert("embodied".into(), emb);
+                }
                 if let Some(diff) = ab_diff {
                     obj.insert("ab_diff".into(), diff);
                 }

@@ -119,6 +119,11 @@ pub async fn spawn_server(
                             if let Ok(text) = serde_json::to_string(&frame) {
                                 let _ = tick_tx.send(text);
                             }
+                            for emb_msg in sess.build_embodied_stream_frames() {
+                                if let Ok(text) = serde_json::to_string(&emb_msg) {
+                                    let _ = tick_tx.send(text);
+                                }
+                            }
                         }
                     }
                 }

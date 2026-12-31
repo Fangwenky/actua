@@ -1,16 +1,23 @@
 // Copyright 2026 Actua Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! `actua` CLI binary exposing `eval`, `lint`, `run`, `replay`, `serve`, and `mcp`.
+//! `actua` CLI binary exposing `eval`, `lint`, `run`, `replay`, `serve`, `mcp`, `bridge`, `rollout`, and `depth-fixture`.
 
+#[cfg(unix)]
+use actua_bridge::spawn_uds_bridge;
+use actua_bridge::{
+    load_rollout_log, record_rollout, replay_rollout_detached, save_rollout_log, spawn_tcp_bridge,
+    BridgeConfig, ClockMode, DepthWireFormat,
+};
 use actua_dsl::{compile_dsl, CompileOptions};
 use actua_kernel::{
-    lint_scene_static, lint_zero_step_kernel, LintConfig, LintSeverity, SceneSpec, SimKernel,
+    lint_scene_static, lint_zero_step_kernel, LintConfig, LintSeverity, RenderGeomPrimitive,
+    SceneSpec, SimKernel,
 };
 use actua_mcp::{run_stdio_server, Sandbox};
 use actua_mj::MuJoCoKernel;
-use actua_render::{render_four_view_sheet, render_four_views};
-use actua_server::{spawn_server, StudioSession};
+use actua_render::{render_four_view_sheet, render_four_views, RgbdCamera, RgbdRenderer};
+use actua_server::{encode_base64, spawn_server, StudioSession};
 use actua_timeline::{InterventionEvent, TimelineStore};
 use serde_json::{json, Value};
 use std::env;
@@ -38,6 +45,9 @@ fn main() -> ExitCode {
         "replay" => cmd_run_or_replay("replay", &args[1..]),
         "serve" => cmd_serve(&args[1..]),
         "mcp" => cmd_mcp(&args[1..]),
+        "bridge" => cmd_bridge(&args[1..]),
+        "rollout" => cmd_rollout(&args[1..]),
+        "depth-fixture" => cmd_depth_fixture(&args[1..]),
         "--version" | "-V" => {
             println!("actua {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -59,7 +69,10 @@ fn print_usage() {
            actua run [<file.actua> | --scene <file.actua> | --bundle <file.actuabundle>] [--log <events.json>] [--seed <n>] [--steps <n>] [--duration <sec> | --duration-s <sec>] [--summary] [--json] [--format <json|text>] [--render <dir>] [--export <path>] [--determinism-runs <n>]\n  \
            actua replay [<file.actua> | --scene <file.actua> | --bundle <file.actuabundle>] [--log <events.json>] [--seed <n>] [--steps <n>] [--duration-s <sec>] [--format <json|text>]\n  \
            actua serve <file.actua> [--host 127.0.0.1] [--port 7310]\n  \
-           actua mcp [--root <dir>]...",
+           actua mcp [--root <dir>]...\n  \
+           actua bridge <file.actua> [--uds <sock>] [--tcp <host:port>] [--clock lockstep|paced] [--hz <rate>] [--depth-format Depth16|Depth32Float] [--record-log <path>] [--max-connections <n>]\n  \
+           actua rollout <file.actua> [--vla-url <http://...>] [--steps <n>] [--seed <n>] [--chunk-size <n>] [--simulate-handoff] [--record-log <path>] [--replay-log <path>] [--render-cam <name>] [--render-out <path>] [--format <json|text>]\n  \
+           actua depth-fixture <file.actua> --out <fixture.json> [--depth-format Depth16|Depth32Float] [--depth-scale-m <0.001>]",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -116,6 +129,10 @@ fn cmd_eval(args: &[String]) -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--help" => {
+                println!("usage: actua eval <file.actua> [--json] [--format <json|text>]");
+                return ExitCode::SUCCESS;
+            }
             "--json" => {
                 format = OutputFormat::Json;
                 i += 1;
@@ -217,6 +234,10 @@ fn cmd_lint(args: &[String]) -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--help" => {
+                println!("usage: actua lint [--strict|--no-strict] [--json] [--format <json|text>] <file.actua>");
+                return ExitCode::SUCCESS;
+            }
             "--strict" => {
                 strict = true;
                 i += 1;
@@ -392,6 +413,12 @@ fn cmd_run_or_replay(mode: &str, args: &[String]) -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "usage: actua {mode} [<file.actua> | --scene <file.actua> | --bundle <file.actuabundle>] [--log <events.json>] [--seed <n>] [--steps <n>] [--duration <sec> | --duration-s <sec>] [--summary] [--json] [--format <json|text>] [--render <dir>] [--export <path>] [--determinism-runs <n>]"
+                );
+                return ExitCode::SUCCESS;
+            }
             "--scene" => {
                 if i + 1 >= args.len() {
                     eprintln!("error: --scene requires a path");
@@ -832,6 +859,10 @@ fn cmd_serve(args: &[String]) -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--help" => {
+                println!("usage: actua serve <file.actua> [--host 127.0.0.1] [--port 7310]");
+                return ExitCode::SUCCESS;
+            }
             "--host" => {
                 if i + 1 >= args.len() {
                     eprintln!("error: --host requires an address");
@@ -924,6 +955,10 @@ fn cmd_mcp(args: &[String]) -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--help" => {
+                println!("usage: actua mcp [--root <dir>]...");
+                return ExitCode::SUCCESS;
+            }
             "--root" => {
                 if i + 1 >= args.len() {
                     eprintln!("error: --root requires a directory path");
@@ -962,5 +997,711 @@ fn cmd_mcp(args: &[String]) -> ExitCode {
         eprintln!("mcp stdio error: {e}");
         return ExitCode::from(1);
     }
+    ExitCode::SUCCESS
+}
+
+fn cmd_bridge(args: &[String]) -> ExitCode {
+    let mut file: Option<String> = None;
+    let mut uds_path: Option<PathBuf> = None;
+    let mut tcp_addr: Option<String> = None;
+    let mut clock_mode = ClockMode::Lockstep;
+    let mut hz_override: Option<f64> = None;
+    let mut depth_format = DepthWireFormat::Depth16;
+    let mut record_log: Option<PathBuf> = None;
+    let mut max_connections: Option<usize> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!("usage: actua bridge <file.actua> [--uds <sock>] [--tcp <host:port>] [--clock lockstep|paced] [--hz <rate>] [--depth-format Depth16|Depth32Float] [--cameras <list>] [--record-log <path>] [--max-connections <n>]");
+                return ExitCode::SUCCESS;
+            }
+            "--uds" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --uds requires a socket path");
+                    return ExitCode::from(2);
+                }
+                uds_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--tcp" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --tcp requires host:port");
+                    return ExitCode::from(2);
+                }
+                tcp_addr = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--clock" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --clock requires lockstep or paced");
+                    return ExitCode::from(2);
+                }
+                match ClockMode::parse(&args[i + 1]) {
+                    Some(m) => clock_mode = m,
+                    None => {
+                        eprintln!(
+                            "error: invalid --clock '{}' (expected lockstep|paced)",
+                            args[i + 1]
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            "--hz" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --hz requires a positive number");
+                    return ExitCode::from(2);
+                }
+                match args[i + 1].parse::<f64>() {
+                    Ok(v) if v.is_finite() && v > 0.0 => hz_override = Some(v),
+                    _ => {
+                        eprintln!("error: invalid --hz '{}'", args[i + 1]);
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            "--depth-format" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --depth-format requires Depth16 or Depth32Float");
+                    return ExitCode::from(2);
+                }
+                match DepthWireFormat::parse(&args[i + 1]) {
+                    Some(f) => depth_format = f,
+                    None => {
+                        eprintln!("error: invalid --depth-format '{}'", args[i + 1]);
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            "--cameras" => {
+                // Accepted for CLI ergonomics; per-client camera selection is negotiated in ACTB HELLO.
+                if i + 1 >= args.len() {
+                    eprintln!("error: --cameras requires a comma-separated list");
+                    return ExitCode::from(2);
+                }
+                i += 2;
+            }
+            "--record-log" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --record-log requires a file path");
+                    return ExitCode::from(2);
+                }
+                record_log = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--max-connections" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --max-connections requires a positive integer");
+                    return ExitCode::from(2);
+                }
+                match args[i + 1].parse::<usize>() {
+                    Ok(n) if n > 0 => max_connections = Some(n),
+                    _ => {
+                        eprintln!("error: invalid --max-connections '{}'", args[i + 1]);
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            a if !a.starts_with('-') && file.is_none() => {
+                file = Some(a.to_string());
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unknown or unexpected argument '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let Some(file) = file else {
+        eprintln!("usage: actua bridge <file.actua> [--uds <sock>] [--tcp <host:port>] [--clock lockstep|paced] [--hz <rate>]");
+        return ExitCode::from(2);
+    };
+
+    let (src, scene) = match compile_from_file(Path::new(&file), None) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("bridge compile error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let mut cfg = BridgeConfig::from_scene(src, scene);
+    cfg.clock_mode = clock_mode;
+    if let Some(hz) = hz_override {
+        cfg.target_hz = hz;
+    }
+    cfg.depth_format = depth_format;
+    cfg.record_log_path = record_log;
+    cfg.max_connections = max_connections;
+    let effective_hz = cfg.target_hz;
+
+    let mut srv = if let Some(addr) = tcp_addr {
+        match spawn_tcp_bridge(&addr, cfg) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("bridge TCP bind error: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        #[cfg(unix)]
+        {
+            let sock = uds_path.unwrap_or_else(|| {
+                env::temp_dir().join(format!("actua-bridge-{}.sock", std::process::id()))
+            });
+            match spawn_uds_bridge(sock, cfg) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("bridge UDS bind error: {e}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = uds_path;
+            match spawn_tcp_bridge("127.0.0.1:0", cfg) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("bridge TCP bind error: {e}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+    };
+
+    println!(
+        "{}",
+        json!({
+            "status": "listening",
+            "transport": srv.transport,
+            "endpoint": srv.endpoint,
+            "clock_mode": clock_mode.as_str(),
+            "hz": effective_hz,
+            "depth_format": depth_format.as_str(),
+        })
+    );
+
+    let rt = match tokio::runtime::Runtime::new() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("failed to start runtime: {e}");
+            srv.stop();
+            return ExitCode::from(1);
+        }
+    };
+    rt.block_on(async {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(10));
+        loop {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => break,
+                _ = ticker.tick() => {
+                    if srv.is_finished() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    srv.stop();
+    ExitCode::SUCCESS
+}
+
+fn cmd_rollout(args: &[String]) -> ExitCode {
+    let mut file: Option<String> = None;
+    let mut vla_url: Option<String> = None;
+    let mut steps: u64 = 120;
+    let mut seed: Option<u64> = None;
+    let mut chunk_size: usize = 16;
+    let mut simulate_handoff = false;
+    let mut record_log_path: Option<PathBuf> = None;
+    let mut replay_log_path: Option<PathBuf> = None;
+    let mut render_cam: Option<String> = None;
+    let mut render_out: Option<PathBuf> = None;
+    let mut format = OutputFormat::Json;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!("usage: actua rollout <file.actua> [--vla-url <http://...>] [--steps <n>] [--seed <n>] [--chunk-size <n>] [--simulate-handoff] [--record-log <path>] [--replay-log <path>] [--render-cam <name>] [--render-out <path>] [--format <json|text>]");
+                return ExitCode::SUCCESS;
+            }
+            "--vla-url" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --vla-url requires an HTTP URL");
+                    return ExitCode::from(2);
+                }
+                vla_url = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--steps" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --steps requires an integer");
+                    return ExitCode::from(2);
+                }
+                match args[i + 1].parse::<u64>() {
+                    Ok(n) if n > 0 => steps = n,
+                    _ => {
+                        eprintln!("error: invalid --steps '{}'", args[i + 1]);
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            "--seed" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --seed requires an integer");
+                    return ExitCode::from(2);
+                }
+                match args[i + 1].parse::<u64>() {
+                    Ok(s) => seed = Some(s),
+                    _ => {
+                        eprintln!("error: invalid --seed '{}'", args[i + 1]);
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            "--chunk-size" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --chunk-size requires an integer");
+                    return ExitCode::from(2);
+                }
+                match args[i + 1].parse::<usize>() {
+                    Ok(c) if c > 0 => chunk_size = c,
+                    _ => {
+                        eprintln!("error: invalid --chunk-size '{}'", args[i + 1]);
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            "--simulate-handoff" => {
+                simulate_handoff = true;
+                i += 1;
+            }
+            "--record-log" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --record-log requires a file path");
+                    return ExitCode::from(2);
+                }
+                record_log_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--replay-log" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --replay-log requires a file path");
+                    return ExitCode::from(2);
+                }
+                replay_log_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--render-cam" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --render-cam requires a camera name");
+                    return ExitCode::from(2);
+                }
+                render_cam = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--render-out" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --render-out requires a PNG path");
+                    return ExitCode::from(2);
+                }
+                render_out = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--format" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --format requires json or text");
+                    return ExitCode::from(2);
+                }
+                match parse_format(&args[i + 1]) {
+                    Ok(f) => format = f,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            a if !a.starts_with('-') && file.is_none() => {
+                file = Some(a.to_string());
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unknown or unexpected argument '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let Some(file) = file else {
+        eprintln!("usage: actua rollout <file.actua> [--vla-url <url>] [--steps <n>] [--record-log <path>] [--replay-log <path>]");
+        return ExitCode::from(2);
+    };
+
+    let (src, scene) = match compile_from_file(Path::new(&file), seed) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("rollout compile error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    if let Some(ref replay_path) = replay_log_path {
+        let log = match load_rollout_log(replay_path) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!(
+                    "failed to load rollout log '{}': {e}",
+                    replay_path.display()
+                );
+                return ExitCode::from(1);
+            }
+        };
+        let out = match replay_rollout_detached(&src, &scene, &log, render_cam.as_deref()) {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("detached replay error: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        if let (Some(ref frame), Some(ref out_path)) = (&out.rendered_frame, &render_out) {
+            if let Some(parent) = out_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = fs::create_dir_all(parent);
+                }
+            }
+            if let Err(e) = fs::write(out_path, frame.to_rgb_png()) {
+                eprintln!("failed to write rendered PNG '{}': {e}", out_path.display());
+                return ExitCode::from(1);
+            }
+        }
+        if format == OutputFormat::Json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "mode": "detached_replay",
+                    "sim_step": out.final_sim_step,
+                    "state_sha256": out.final_state_sha256,
+                    "trajectory_sha256": out.trajectory_sha256,
+                    "step_digests": out.step_digests,
+                    "rendered_camera": out.rendered_frame.as_ref().map(|f| f.camera_name.as_str()),
+                }))
+                .unwrap()
+            );
+        } else {
+            println!(
+                "DETACHED REPLAY OK: steps={} trajectory_sha256={}",
+                out.step_digests.len(),
+                out.trajectory_sha256
+            );
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let eff_seed = seed.unwrap_or(scene.world.seed);
+    let log = match record_rollout(
+        &src,
+        &scene,
+        vla_url.as_deref(),
+        steps,
+        eff_seed,
+        chunk_size,
+        simulate_handoff,
+    ) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("rollout record error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Some(ref rec_path) = record_log_path {
+        if let Err(e) = save_rollout_log(&log, rec_path) {
+            eprintln!("failed to save rollout log '{}': {e}", rec_path.display());
+            return ExitCode::from(1);
+        }
+    }
+    let final_sha = log
+        .step_digests
+        .last()
+        .map(|d| d.state_sha256.clone())
+        .unwrap_or_default();
+    let final_step = log.step_digests.last().map(|d| d.sim_step).unwrap_or(0);
+    if format == OutputFormat::Json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "mode": "record",
+                "sim_step": final_step,
+                "state_sha256": final_sha,
+                "trajectory_sha256": log.trajectory_sha256,
+                "vla_calls": log.vla_calls,
+                "reset_action_chunk_events": log.reset_action_chunk_events,
+                "step_digests": log.step_digests,
+            }))
+            .unwrap()
+        );
+    } else {
+        println!(
+            "RECORD OK: steps={} vla_calls={} trajectory_sha256={}",
+            log.step_digests.len(),
+            log.vla_calls,
+            log.trajectory_sha256
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_depth_fixture(args: &[String]) -> ExitCode {
+    let mut file: Option<String> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut depth_format = DepthWireFormat::Depth32Float;
+    let mut depth_scale_m: f64 = 0.001;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!("usage: actua depth-fixture <file.actua> --out <fixture.json> [--depth-format Depth16|Depth32Float] [--depth-scale-m <0.001>]");
+                return ExitCode::SUCCESS;
+            }
+            "--out" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --out requires a JSON output path");
+                    return ExitCode::from(2);
+                }
+                out_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--depth-format" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --depth-format requires Depth16 or Depth32Float");
+                    return ExitCode::from(2);
+                }
+                match DepthWireFormat::parse(&args[i + 1]) {
+                    Some(f) => depth_format = f,
+                    None => {
+                        eprintln!("error: invalid --depth-format '{}'", args[i + 1]);
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            "--depth-scale-m" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --depth-scale-m requires a positive float");
+                    return ExitCode::from(2);
+                }
+                match args[i + 1].parse::<f64>() {
+                    Ok(v) if v.is_finite() && v > 0.0 => depth_scale_m = v,
+                    _ => {
+                        eprintln!("error: invalid --depth-scale-m '{}'", args[i + 1]);
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            a if !a.starts_with('-') && file.is_none() => {
+                file = Some(a.to_string());
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unknown or unexpected argument '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let (Some(file), Some(out_path)) = (file, out_path) else {
+        eprintln!("usage: actua depth-fixture <file.actua> --out <fixture.json> [--depth-format Depth16|Depth32Float] [--depth-scale-m 0.001]");
+        return ExitCode::from(2);
+    };
+
+    let (_, scene) = match compile_from_file(Path::new(&file), None) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("depth-fixture compile error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let kernel = match MuJoCoKernel::from_scene(&scene) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("depth-fixture kernel error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let snap = kernel.render_snapshot();
+    let mut colliders: Vec<Value> = Vec::new();
+    let mut mesh_body_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+
+    for g in &snap.geoms {
+        match g.primitive {
+            RenderGeomPrimitive::Plane { half_size } => {
+                let mut obj = json!({
+                    "name": g.name,
+                    "type": "plane",
+                    "pos": g.pos,
+                    "quat_wxyz": g.quat,
+                    "normal": [0.0, 0.0, 1.0],
+                });
+                if half_size[0] > 0.0 && half_size[1] > 0.0 {
+                    if let Some(m) = obj.as_object_mut() {
+                        m.insert("half_extents".into(), json!([half_size[0], half_size[1]]));
+                    }
+                }
+                colliders.push(obj);
+            }
+            RenderGeomPrimitive::Box { half_extents } => {
+                colliders.push(json!({
+                    "name": g.name,
+                    "type": "box",
+                    "pos": g.pos,
+                    "quat_wxyz": g.quat,
+                    "half_extents": half_extents,
+                }));
+            }
+            RenderGeomPrimitive::Sphere { radius } => {
+                colliders.push(json!({
+                    "name": g.name,
+                    "type": "sphere",
+                    "pos": g.pos,
+                    "quat_wxyz": g.quat,
+                    "radius": radius,
+                }));
+            }
+            RenderGeomPrimitive::Cylinder {
+                radius,
+                half_height,
+            } => {
+                colliders.push(json!({
+                    "name": g.name,
+                    "type": "cylinder",
+                    "pos": g.pos,
+                    "quat_wxyz": g.quat,
+                    "radius": radius,
+                    "half_height": half_height,
+                }));
+            }
+            RenderGeomPrimitive::Capsule {
+                radius,
+                half_length,
+            } => {
+                colliders.push(json!({
+                    "name": g.name,
+                    "type": "capsule",
+                    "pos": g.pos,
+                    "quat_wxyz": g.quat,
+                    "radius": radius,
+                    "half_height": half_length,
+                }));
+            }
+            RenderGeomPrimitive::Ellipsoid { .. } | RenderGeomPrimitive::Mesh { .. } => {
+                mesh_body_ids.insert(g.body_id);
+            }
+        }
+    }
+
+    let mut renderer = RgbdRenderer::new();
+    let mut cameras_json: Vec<Value> = Vec::new();
+    for ext in &snap.cameras {
+        let mut cam = RgbdCamera::from_extrinsics(ext);
+        cam.render_seg = true;
+        let frame = renderer.render_rgbd(&snap, &cam);
+        let seg = frame.seg_id.as_deref().unwrap_or(&[]);
+
+        let depth_b64 = match depth_format {
+            DepthWireFormat::Depth32Float => {
+                let mut raw = Vec::with_capacity(frame.depth_f32.len() * 4);
+                for (idx, &d) in frame.depth_f32.iter().enumerate() {
+                    let is_mesh = seg.get(idx).is_some_and(|sid| mesh_body_ids.contains(sid));
+                    let val = if is_mesh { 0.0f32 } else { d };
+                    raw.extend_from_slice(&val.to_le_bytes());
+                }
+                encode_base64(&raw)
+            }
+            DepthWireFormat::Depth16 => {
+                let mut raw = Vec::with_capacity(frame.depth_f32.len() * 2);
+                for (idx, &d) in frame.depth_f32.iter().enumerate() {
+                    let is_mesh = seg.get(idx).is_some_and(|sid| mesh_body_ids.contains(sid));
+                    let u16_v: u16 = if is_mesh || d <= 0.0 || !d.is_finite() {
+                        0
+                    } else {
+                        let units = (d as f64 / depth_scale_m).round();
+                        if units < 1.0 {
+                            1
+                        } else if units >= 65535.0 {
+                            65534
+                        } else {
+                            units as u16
+                        }
+                    };
+                    raw.extend_from_slice(&u16_v.to_le_bytes());
+                }
+                encode_base64(&raw)
+            }
+        };
+
+        cameras_json.push(json!({
+            "name": frame.camera_name,
+            "intrinsics": {
+                "width": frame.intrinsics.width,
+                "height": frame.intrinsics.height,
+                "fx": frame.intrinsics.fx,
+                "fy": frame.intrinsics.fy,
+                "cx": frame.intrinsics.cx,
+                "cy": frame.intrinsics.cy,
+                "pixel_center_offset": frame.intrinsics.pixel_center_offset,
+            },
+            "extrinsics": {
+                "pos": ext.pos,
+                "quat_wxyz": ext.quat,
+                "convention": frame.convention.as_str(),
+            },
+            "near": ext.near,
+            "far": ext.far,
+            "depth_format": depth_format.as_str(),
+            "depth_scale_m": depth_scale_m,
+            "depth_b64": depth_b64,
+        }));
+    }
+
+    let fixture = json!({
+        "scene": file,
+        "backend": renderer.backend().as_str(),
+        "colliders": colliders,
+        "cameras": cameras_json,
+    });
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+    if let Err(e) = fs::write(&out_path, serde_json::to_string_pretty(&fixture).unwrap()) {
+        eprintln!("failed to write fixture '{}': {e}", out_path.display());
+        return ExitCode::from(1);
+    }
+    println!(
+        "{}",
+        json!({
+            "ok": true,
+            "out": out_path.display().to_string(),
+            "backend": renderer.backend().as_str(),
+            "colliders": colliders.len(),
+            "cameras": cameras_json.len(),
+        })
+    );
     ExitCode::SUCCESS
 }
