@@ -14,9 +14,10 @@ use actua_kernel::{
     DEFAULT_SPRING_MAX_FORCE_N,
 };
 use actua_mj::MuJoCoKernel;
-use actua_render::{render_four_view_sheet, render_view, DebugView};
+use actua_render::{render_four_view_sheet, render_view, DebugView, RgbdCamera, RgbdRenderer};
 use actua_timeline::{
-    collect_dsl_vfs_assets, record_actuabundle, replay_from_root, ActorKind, CausalMetricSnapshot,
+    collect_dsl_vfs_assets, export_lerobot_v2, export_rlds, record_actuabundle,
+    record_dataset_episode, replay_from_root, ActorKind, CausalMetricSnapshot,
     HumanCausalDiffTracker, HumanInterventionRecord, InterventionEvent, InterventionKind,
     InterventionPayload, NodeId, PhysicalEvent, TimelineStore,
 };
@@ -1479,8 +1480,13 @@ impl McpSession {
             .ok_or_else(|| ToolError::InvalidArgs("export requires `format`".into()))?;
         let out_raw = args
             .get("out")
+            .or_else(|| args.get("path"))
             .and_then(Value::as_str)
             .ok_or_else(|| ToolError::InvalidArgs("export requires `out`".into()))?;
+        let include_cameras = args
+            .get("include_cameras")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let branch = args
             .get("branch")
             .and_then(Value::as_str)
@@ -1596,6 +1602,81 @@ impl McpSession {
                         "bytes": bytes,
                         "state_sha256": bundle.state_sha256,
                         "trajectory_sha256": bundle.trajectory_sha256,
+                    }),
+                    images_base64: Vec::new(),
+                    is_error: false,
+                });
+            }
+            "lerobot" | "rlds" => {
+                let scene = self
+                    .branch_scene
+                    .get(&branch)
+                    .ok_or(ToolError::NoScene)?
+                    .clone();
+                let events = self
+                    .store
+                    .branch_events(&branch)
+                    .map_err(|e| ToolError::Runtime(e.to_string()))?;
+                let head_id = self.store.branches[&branch];
+                let head = &self.store.nodes[&head_id];
+                let mut replay_kernel = MuJoCoKernel::from_scene(&scene)
+                    .map_err(|e| ToolError::Runtime(e.to_string()))?;
+                let dt_s = replay_kernel.dt();
+                let period = scene
+                    .world
+                    .control_rate_hz
+                    .map(|hz| ((1.0 / hz.max(1.0)) / dt_s).round().max(1.0) as u64)
+                    .unwrap_or(10)
+                    .max(1);
+                let mut renderer = include_cameras.then(RgbdRenderer::new);
+                let mut render_cb = |k: &dyn SimKernel, _frame_idx: u64| {
+                    let mut out = BTreeMap::new();
+                    if let Some(ref mut r) = renderer {
+                        let snap = k.render_snapshot();
+                        for ext in &snap.cameras {
+                            let mut cam = RgbdCamera::from_extrinsics(ext);
+                            cam.render_seg = false;
+                            let frame = r.render_rgbd(&snap, &cam);
+                            out.insert(ext.name.clone(), frame.to_rgb_png());
+                        }
+                    }
+                    out
+                };
+                let cb_opt = if include_cameras {
+                    Some(&mut render_cb as actua_timeline::CameraFrameRenderer<'_>)
+                } else {
+                    None
+                };
+                let episode = record_dataset_episode(
+                    format!("actua_{branch}"),
+                    format!("actua mcp episode on branch {branch}"),
+                    &scene,
+                    head.seed,
+                    head.step.max(period),
+                    period,
+                    &events,
+                    &mut replay_kernel,
+                    cb_opt,
+                )
+                .map_err(ToolError::Runtime)?;
+                let rep = if format == "lerobot" {
+                    export_lerobot_v2(&dest, &episode, include_cameras)
+                } else {
+                    export_rlds(&dest, &episode, include_cameras)
+                }
+                .map_err(ToolError::Runtime)?;
+                return Ok(ToolOutput {
+                    json: json!({
+                        "exported": true,
+                        "format": rep.format,
+                        "branch": branch,
+                        "path": rep.output_dir,
+                        "episode_steps": rep.episode_steps,
+                        "human_intervention_steps": rep.human_intervention_steps,
+                        "files_written": rep.files_written,
+                        "bytes": rep.total_bytes,
+                        "cameras_included": rep.cameras_included,
+                        "sha256": rep.sha256,
                     }),
                     images_base64: Vec::new(),
                     is_error: false,

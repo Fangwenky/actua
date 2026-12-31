@@ -103,7 +103,7 @@ pub fn tools_list_payload() -> Value {
             },
             {
                 "name": "export",
-                "description": "Export scene, MJCF, telemetry CSV/JSON, 4-view PNG, or replayable actuabundle within --root.",
+                "description": "Export scene, MJCF, CSV/JSON, PNG, actuabundle, or LeRobot/RLDS datasets within --root.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["format", "out"],
@@ -111,9 +111,10 @@ pub fn tools_list_payload() -> Value {
                         "branch": { "type": "string" },
                         "format": {
                             "type": "string",
-                            "enum": ["actua", "mjcf", "csv", "json", "png", "actuabundle"]
+                            "enum": ["actua", "mjcf", "csv", "json", "png", "actuabundle", "lerobot", "rlds"]
                         },
                         "out": { "type": "string" },
+                        "include_cameras": { "type": "boolean" },
                         "window_s": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
                         "views": { "type": "array", "items": { "type": "string" } }
                     },

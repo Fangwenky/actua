@@ -759,12 +759,56 @@ f 3 1 4
             exp.json["trajectory_sha256"].as_str().unwrap()
         );
 
-        // 5. Path traversal outside --root must be rejected by sandbox
+        // 5. Export LeRobot v2 and RLDS datasets strictly inside --root sandbox
+        let lr_dir = out_dir.join("mcp_lerobot");
+        let exp_lr = session
+            .dispatch_tool(
+                "export",
+                &json!({
+                    "format": "lerobot",
+                    "out": lr_dir.to_str().unwrap(),
+                    "include_cameras": false
+                }),
+            )
+            .unwrap();
+        assert_eq!(exp_lr.json["exported"], true);
+        assert_eq!(exp_lr.json["format"], "lerobot");
+        assert!(exp_lr.json["episode_steps"].as_u64().unwrap() > 0);
+        assert!(exp_lr.json["human_intervention_steps"].as_u64().unwrap() > 0);
+        assert_eq!(exp_lr.json["sha256"].as_str().unwrap().len(), 64);
+        assert!(lr_dir.join("meta/info.json").exists());
+        assert!(lr_dir
+            .join("data/chunk-000/episode_000000.parquet")
+            .exists());
+
+        let rlds_dir = out_dir.join("mcp_rlds");
+        let exp_rlds = session
+            .dispatch_tool(
+                "export",
+                &json!({
+                    "format": "rlds",
+                    "out": rlds_dir.to_str().unwrap(),
+                    "include_cameras": false
+                }),
+            )
+            .unwrap();
+        assert_eq!(exp_rlds.json["exported"], true);
+        assert_eq!(exp_rlds.json["format"], "rlds");
+        assert!(exp_rlds.json["episode_steps"].as_u64().unwrap() > 0);
+        assert!(rlds_dir.join("dataset_info.json").exists());
+        assert!(rlds_dir.join("episodes/episode_000000.jsonl").exists());
+
+        // 6. Path traversal outside --root must be rejected by sandbox
         let bad_exp = session.dispatch_tool(
             "export",
             &json!({ "format": "actuabundle", "out": "/tmp/actua_escape_evil.actuabundle" }),
         );
         assert!(bad_exp.is_err(), "export outside --root must be rejected");
+        let bad_lr = session.dispatch_tool(
+            "export",
+            &json!({ "format": "lerobot", "out": "../../escape_lerobot" }),
+        );
+        assert!(bad_lr.is_err(), "lerobot export traversal must be rejected");
 
         let _ = std::fs::remove_dir_all(&out_dir);
     }

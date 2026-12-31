@@ -23,9 +23,10 @@ use actua_kernel::{
 use actua_mj::{DragIkConfig, DragIkTarget, MuJoCoKernel};
 use actua_render::{RgbdCamera, RgbdRenderer};
 use actua_timeline::{
-    collect_dsl_vfs_assets, record_actuabundle, replay_from_root, ActorKind, ArbiterState,
-    CausalMetricSnapshot, HumanCausalDiffTracker, HumanInterventionRecord, InterventionEvent,
-    InterventionKind, InterventionPayload, PollHumanDiff, TimelineStore,
+    collect_dsl_vfs_assets, export_lerobot_v2, export_rlds, record_actuabundle,
+    record_dataset_episode, replay_from_root, ActorKind, ArbiterState, CausalMetricSnapshot,
+    HumanCausalDiffTracker, HumanInterventionRecord, InterventionEvent, InterventionKind,
+    InterventionPayload, PollHumanDiff, TimelineStore,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -635,7 +636,7 @@ impl StudioSession {
         &mut self,
         format: DatasetExportFormat,
         branch_id: &str,
-        _include_cameras: bool,
+        include_cameras: bool,
         out_override: Option<&str>,
     ) -> ServerToClientMessage {
         let count_human_steps = |events: &[InterventionEvent]| -> u64 {
@@ -677,20 +678,6 @@ impl StudioSession {
         };
         let human_steps = count_human_steps(&events);
 
-        match format {
-            DatasetExportFormat::Lerobot | DatasetExportFormat::Rlds => {
-                return make_err(
-                    head.step,
-                    human_steps,
-                    format!(
-                        "dataset export format '{}' is scheduled for M3 PR 2 (use 'actuabundle' in M3 PR 1)",
-                        format.as_str()
-                    ),
-                );
-            }
-            DatasetExportFormat::Actuabundle => {}
-        }
-
         let Some(ref root) = self.export_root else {
             return make_err(
                 head.step,
@@ -699,61 +686,145 @@ impl StudioSession {
                     .to_string(),
             );
         };
-        let default_rel = format!(
-            "{}_{}_step{}.actuabundle",
-            sanitize_export_token(&self.scene_name),
-            sanitize_export_token(branch_id),
-            head.step
-        );
+        let default_rel = match format {
+            DatasetExportFormat::Actuabundle => format!(
+                "{}_{}_step{}.actuabundle",
+                sanitize_export_token(&self.scene_name),
+                sanitize_export_token(branch_id),
+                head.step
+            ),
+            DatasetExportFormat::Lerobot => format!(
+                "{}_{}_step{}_lerobot",
+                sanitize_export_token(&self.scene_name),
+                sanitize_export_token(branch_id),
+                head.step
+            ),
+            DatasetExportFormat::Rlds => format!(
+                "{}_{}_step{}_rlds",
+                sanitize_export_token(&self.scene_name),
+                sanitize_export_token(branch_id),
+                head.step
+            ),
+        };
         let rel_out = out_override.unwrap_or(&default_rel);
         let dest = match resolve_sandboxed_export_path(root, rel_out) {
             Ok(p) => p,
             Err(e) => return make_err(head.step, human_steps, e),
         };
 
-        let summary = self.store.observe_summary(branch_id, 100).ok();
-        let vfs_assets = match collect_dsl_vfs_assets(&self.dsl_source, &self.asset_search_roots) {
-            Ok(v) => v,
-            Err(e) => return make_err(head.step, human_steps, e.to_string()),
-        };
         let mut replay_kernel = match MuJoCoKernel::from_scene(&self.scene) {
             Ok(k) => k,
             Err(e) => return make_err(head.step, human_steps, e.to_string()),
         };
-        let bundle = match record_actuabundle(
-            self.scene_name.clone(),
-            branch_id.to_string(),
-            self.dsl_source.clone(),
-            &self.scene,
-            vfs_assets,
-            head.seed,
-            head.step,
-            &events,
-            &mut replay_kernel,
-            summary,
-        ) {
-            Ok(b) => b,
-            Err(e) => return make_err(head.step, human_steps, e.to_string()),
-        };
-        match bundle.save_to_path(&dest) {
-            Ok(_bytes) => {
-                let out_str: String = dest
-                    .display()
-                    .to_string()
-                    .chars()
-                    .take(MAX_EXPORT_PATH_LEN)
-                    .collect();
-                ServerToClientMessage::ExportResult {
-                    format,
-                    ok: true,
-                    output_path: out_str,
-                    episode_steps: head.step,
-                    human_intervention_steps: human_steps,
-                    sha256: bundle.trajectory_sha256,
-                    error: None,
+
+        match format {
+            DatasetExportFormat::Actuabundle => {
+                let summary = self.store.observe_summary(branch_id, 100).ok();
+                let vfs_assets =
+                    match collect_dsl_vfs_assets(&self.dsl_source, &self.asset_search_roots) {
+                        Ok(v) => v,
+                        Err(e) => return make_err(head.step, human_steps, e.to_string()),
+                    };
+                let bundle = match record_actuabundle(
+                    self.scene_name.clone(),
+                    branch_id.to_string(),
+                    self.dsl_source.clone(),
+                    &self.scene,
+                    vfs_assets,
+                    head.seed,
+                    head.step,
+                    &events,
+                    &mut replay_kernel,
+                    summary,
+                ) {
+                    Ok(b) => b,
+                    Err(e) => return make_err(head.step, human_steps, e.to_string()),
+                };
+                match bundle.save_to_path(&dest) {
+                    Ok(_bytes) => {
+                        let out_str: String = dest
+                            .display()
+                            .to_string()
+                            .chars()
+                            .take(MAX_EXPORT_PATH_LEN)
+                            .collect();
+                        ServerToClientMessage::ExportResult {
+                            format,
+                            ok: true,
+                            output_path: out_str,
+                            episode_steps: head.step,
+                            human_intervention_steps: human_steps,
+                            sha256: bundle.trajectory_sha256,
+                            error: None,
+                        }
+                    }
+                    Err(e) => make_err(head.step, human_steps, e.to_string()),
                 }
             }
-            Err(e) => make_err(head.step, human_steps, e.to_string()),
+            DatasetExportFormat::Lerobot | DatasetExportFormat::Rlds => {
+                let dt_s = replay_kernel.dt();
+                let period = self
+                    .scene
+                    .world
+                    .control_rate_hz
+                    .map(|hz| ((1.0 / hz.max(1.0)) / dt_s).round().max(1.0) as u64)
+                    .unwrap_or(10)
+                    .max(1);
+                let mut renderer = include_cameras.then(RgbdRenderer::new);
+                let mut render_cb = |k: &dyn SimKernel, _frame_idx: u64| {
+                    let mut out = BTreeMap::new();
+                    if let Some(ref mut r) = renderer {
+                        let snap = k.render_snapshot();
+                        for ext in &snap.cameras {
+                            let mut cam = RgbdCamera::from_extrinsics(ext);
+                            cam.render_seg = false;
+                            let frame = r.render_rgbd(&snap, &cam);
+                            out.insert(ext.name.clone(), frame.to_rgb_png());
+                        }
+                    }
+                    out
+                };
+                let cb_opt = if include_cameras {
+                    Some(&mut render_cb as actua_timeline::CameraFrameRenderer<'_>)
+                } else {
+                    None
+                };
+                let episode = match record_dataset_episode(
+                    self.scene_name.clone(),
+                    format!("actua studio demonstration: {}", self.scene_name),
+                    &self.scene,
+                    head.seed,
+                    head.step.max(period),
+                    period,
+                    &events,
+                    &mut replay_kernel,
+                    cb_opt,
+                ) {
+                    Ok(ep) => ep,
+                    Err(e) => return make_err(head.step, human_steps, e),
+                };
+                let rep = if format == DatasetExportFormat::Lerobot {
+                    export_lerobot_v2(&dest, &episode, include_cameras)
+                } else {
+                    export_rlds(&dest, &episode, include_cameras)
+                };
+                match rep {
+                    Ok(r) => {
+                        let out_str: String =
+                            r.output_dir.chars().take(MAX_EXPORT_PATH_LEN).collect();
+                        ServerToClientMessage::ExportResult {
+                            format,
+                            ok: true,
+                            output_path: out_str,
+                            episode_steps: r.episode_steps,
+                            human_intervention_steps: r.human_intervention_steps,
+                            sha256: r.sha256,
+                            error: None,
+                        }
+                    }
+                    Err(e) => make_err(head.step, human_steps, e),
+                }
+            }
         }
     }
 

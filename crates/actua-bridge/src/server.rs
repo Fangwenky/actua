@@ -880,11 +880,8 @@ impl BridgeConnectionState {
         let state_str = self.control_state_code().as_str().to_string();
         let is_human_intervention = matches!(
             self.arbiter_state,
-            ArbiterState::HumanTakeover | ArbiterState::PolicyUnderPerturbation
-        ) || matches!(
-            actor_kind,
-            ActorKind::HumanTeleop | ActorKind::HumanViewport
-        );
+            ArbiterState::HumanTakeover | ArbiterState::HandoffBlending { .. }
+        ) || matches!(actor_kind, ActorKind::HumanTeleop);
 
         let active_drag_snapshot = self.active_spring_drag.clone();
 

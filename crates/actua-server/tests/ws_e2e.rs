@@ -225,16 +225,23 @@ async fn ws_studio_handshake_stream_perturb_fork_and_200ms_handoff() {
     ))
     .await
     .unwrap();
-    match recv_msg(&mut ws).await {
-        ServerToClientMessage::ControlStateChange {
-            new_state,
-            reset_action_chunk,
-            ..
-        } => {
-            assert_eq!(new_state, ControlState::HumanTakeover);
-            assert!(reset_action_chunk);
+    loop {
+        match recv_msg(&mut ws).await {
+            ServerToClientMessage::ControlStateChange {
+                new_state: ControlState::PolicyAutonomous,
+                ..
+            } => continue,
+            ServerToClientMessage::ControlStateChange {
+                new_state,
+                reset_action_chunk,
+                ..
+            } => {
+                assert_eq!(new_state, ControlState::HumanTakeover);
+                assert!(reset_action_chunk);
+                break;
+            }
+            other => panic!("expected HUMAN_TAKEOVER state change, got {other:?}"),
         }
-        other => panic!("expected HUMAN_TAKEOVER state change, got {other:?}"),
     }
     let _ = recv_msg(&mut ws).await; // event_appended
 
@@ -1253,7 +1260,7 @@ async fn ws_0_3_0_spring_drag_ik_takeover_human_diff_and_sandboxed_export() {
         other => panic!("expected ExportResult(actuabundle), got {other:?}"),
     }
 
-    // 6b. lerobot -> clean ok=false until M3 PR 2
+    // 6b. lerobot (with include_cameras=true) -> ok=true with LeRobot v2 Parquet + aligned PNGs
     let exp_lerobot = json!({
         "type": "export_dataset",
         "format": "lerobot",
@@ -1265,16 +1272,69 @@ async fn ws_0_3_0_spring_drag_ik_takeover_human_diff_and_sandboxed_export() {
         .unwrap();
     match recv_msg(&mut ws).await {
         ServerToClientMessage::ExportResult {
-            format, ok, error, ..
+            format,
+            ok,
+            output_path,
+            episode_steps,
+            human_intervention_steps,
+            sha256,
+            error,
         } => {
             assert_eq!(format, actua_server::DatasetExportFormat::Lerobot);
-            assert!(!ok);
-            assert!(error.unwrap_or_default().contains("M3 PR 2"));
+            assert!(ok, "export_dataset lerobot failed: {error:?}");
+            assert!(!output_path.is_empty());
+            assert!(episode_steps > 0);
+            assert!(human_intervention_steps > 0);
+            assert_eq!(sha256.len(), 64);
+            assert!(error.is_none());
+            let lr_root = std::path::Path::new(&output_path);
+            assert!(lr_root.join("meta/info.json").exists());
+            assert!(lr_root.join("meta/episodes.jsonl").exists());
+            assert!(lr_root.join("meta/tasks.jsonl").exists());
+            assert!(lr_root
+                .join("data/chunk-000/episode_000000.parquet")
+                .exists());
+            assert!(lr_root
+                .join("images/observation.images.cam_wrist/episode_000000/frame_000000.png")
+                .exists());
         }
         other => panic!("expected ExportResult(lerobot), got {other:?}"),
     }
 
-    // 6c. unsafe branch_id ("../escape") -> rejected cleanly with ok=false
+    // 6c. rlds (with include_cameras=false) -> ok=true with RLDS manifest + JSONL episode
+    let exp_rlds = json!({
+        "type": "export_dataset",
+        "format": "rlds",
+        "branch_id": "main",
+        "include_cameras": false
+    });
+    ws.send(Message::Text(exp_rlds.to_string())).await.unwrap();
+    match recv_msg(&mut ws).await {
+        ServerToClientMessage::ExportResult {
+            format,
+            ok,
+            output_path,
+            episode_steps,
+            human_intervention_steps,
+            sha256,
+            error,
+        } => {
+            assert_eq!(format, actua_server::DatasetExportFormat::Rlds);
+            assert!(ok, "export_dataset rlds failed: {error:?}");
+            assert!(!output_path.is_empty());
+            assert!(episode_steps > 0);
+            assert!(human_intervention_steps > 0);
+            assert_eq!(sha256.len(), 64);
+            assert!(error.is_none());
+            let rlds_root = std::path::Path::new(&output_path);
+            assert!(rlds_root.join("dataset_info.json").exists());
+            assert!(rlds_root.join("features.json").exists());
+            assert!(rlds_root.join("episodes/episode_000000.jsonl").exists());
+        }
+        other => panic!("expected ExportResult(rlds), got {other:?}"),
+    }
+
+    // 6d. unsafe branch_id ("../escape") -> rejected cleanly with ok=false
     let exp_bad = json!({
         "type": "export_dataset",
         "format": "actuabundle",

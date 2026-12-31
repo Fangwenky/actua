@@ -6,8 +6,10 @@
 
 pub mod aggregator;
 pub mod bundle;
+pub mod datasets;
 pub mod human_diff;
 pub mod model;
+pub mod parquet;
 pub mod store;
 
 pub use aggregator::{
@@ -20,6 +22,11 @@ pub use bundle::{
     BundleCheckpoint, BundleError, BundleReplayReport, BundleStepRecord, ACTUABUNDLE_FORMAT,
     ACTUABUNDLE_VERSION, MAX_ACTUABUNDLE_BYTES, MAX_BUNDLE_VFS_FILES, REQUIRED_BUNDLE_MEMBERS,
 };
+pub use datasets::{
+    compute_directory_sha256, export_lerobot_v2, export_rlds, is_human_intervention_state,
+    record_dataset_episode, CameraFrameRenderer, DatasetCameraSpec, DatasetEpisode,
+    DatasetExportReport, DatasetStep,
+};
 pub use human_diff::{
     CausalMetricSnapshot, GoalChangeEntry, HumanCausalDiffTracker, HumanCausalImpact,
     HumanDiffEntry, HumanInterventionRecord, HumanMagnitudeDelta, PollHumanDiff, TakeoverSpanDelta,
@@ -30,4 +37,5 @@ pub use model::{
     InterventionKind, InterventionPayload, KeyframeSnapshot, MetricsDigest, NodeId, TimelineNode,
     DEFAULT_HANDOFF_BLENDING_MS, MAX_HANDOFF_BLENDING_MS, MIN_HANDOFF_BLENDING_MS,
 };
+pub use parquet::{write_parquet_bytes, write_parquet_file, ParquetColumn};
 pub use store::{replay_from_root, BranchComparison, ReplayResult, TimelineError, TimelineStore};
