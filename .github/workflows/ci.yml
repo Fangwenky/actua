@@ -299,3 +299,94 @@ jobs:
             cat /tmp/m2_depth_reproj.md
             cat /tmp/m2_rollout_replay.md
           } >> "$GITHUB_STEP_SUMMARY"
+
+  m3-gates:
+    name: M3 QA Gates
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install M3 QA gate dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          pip install pyyaml tiktoken
+
+      - name: Validate workflow YAML
+        run: |
+          python3 -c "import yaml, pathlib; yaml.safe_load(pathlib.Path('.github/workflows/ci.yml').read_text(encoding='utf-8')); print('ci.yml YAML syntax valid')"
+
+      - name: Run M3 Gate 1 — Adversarial .actuabundle replay determinism self-test
+        run: |
+          python3 tests/human_loop_bench/verify_adversarial_replay.py \
+            --self-test \
+            --json-out /tmp/m3_adversarial_replay.json \
+            --markdown-out /tmp/m3_adversarial_replay.md
+
+      - name: Run M3 Gate 2 — Zero-jump takeover & smooth handoff blending self-test
+        run: |
+          python3 tests/human_loop_bench/verify_takeover_blending.py \
+            --self-test \
+            --json-out /tmp/m3_takeover_blending.json \
+            --markdown-out /tmp/m3_takeover_blending.md
+
+      - name: Run M3 Gate 3 — poll_human < 300 o200k_base token budget & semantics self-test
+        run: |
+          python3 tests/human_loop_bench/verify_human_diff_budget.py \
+            --self-test \
+            --strict-tokenizer \
+            --json-out /tmp/m3_human_diff.json \
+            --markdown-out /tmp/m3_human_diff.md
+
+      - name: Run M3 Gate 4 — LeRobot v2 & RLDS demonstration dataset validator self-test
+        run: |
+          python3 tests/human_loop_bench/verify_dataset_export.py \
+            --self-test \
+            --json-out /tmp/m3_dataset_export.json \
+            --markdown-out /tmp/m3_dataset_export.md
+
+      - name: Check M3 live auto-upgrade readiness and publish step summary
+        shell: bash
+        run: |
+          HAS_ACTUABUNDLE="false"
+          HAS_LEROBOT_EXPORT="false"
+          HAS_POLL_HUMAN="false"
+          HAS_TAKEOVER_ARBITER="false"
+
+          if grep -rq "actuabundle" crates/ packages/ examples/ 2>/dev/null; then
+            HAS_ACTUABUNDLE="true"
+          fi
+          if grep -rqE "export_lerobot|lerobot" crates/ packages/ 2>/dev/null; then
+            HAS_LEROBOT_EXPORT="true"
+          fi
+          if grep -rq "poll_human" crates/actua-mcp/ crates/actua-timeline/ 2>/dev/null; then
+            HAS_POLL_HUMAN="true"
+          fi
+          if grep -rq "HANDOFF_BLENDING" crates/actua-bridge/ crates/actua-server/ 2>/dev/null; then
+            HAS_TAKEOVER_ARBITER="true"
+          fi
+
+          echo "M3 live artifact detection: actuabundle=$HAS_ACTUABUNDLE, export_lerobot=$HAS_LEROBOT_EXPORT, poll_human=$HAS_POLL_HUMAN, takeover_arbiter=$HAS_TAKEOVER_ARBITER"
+
+          {
+            echo "## Actua Phase 3 (M3) QA Gates Summary"
+            echo ""
+            echo "| Gate | Script | Mode | Status |"
+            echo "| :--- | :--- | :--- | :--- |"
+            echo "| **M3 Gate 1** — Adversarial \`.actuabundle\` Replay | \`verify_adversarial_replay.py\` | \`--self-test\` | **PASS** |"
+            echo "| **M3 Gate 2** — Takeover & \`HANDOFF_BLENDING\` | \`verify_takeover_blending.py\` | \`--self-test\` | **PASS** |"
+            echo "| **M3 Gate 3** — \`poll_human\` \`< 300\` \`o200k_base\` Tokens | \`verify_human_diff_budget.py\` | \`--self-test --strict-tokenizer\` | **PASS** |"
+            echo "| **M3 Gate 4** — LeRobot v2 & RLDS Export Validator | \`verify_dataset_export.py\` | \`--self-test\` | **PASS** |"
+            echo ""
+            echo "- **Live M3 Artifact Auto-Upgrade Hooks**: \`actuabundle=$HAS_ACTUABUNDLE\`, \`export_lerobot=$HAS_LEROBOT_EXPORT\`, \`poll_human=$HAS_POLL_HUMAN\`, \`takeover_arbiter=$HAS_TAKEOVER_ARBITER\`"
+            echo ""
+            cat /tmp/m3_adversarial_replay.md
+            cat /tmp/m3_takeover_blending.md
+            cat /tmp/m3_human_diff.md
+            cat /tmp/m3_dataset_export.md
+          } >> "$GITHUB_STEP_SUMMARY"
