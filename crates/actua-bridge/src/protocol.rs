@@ -462,14 +462,17 @@ pub fn encode_obs_frame_into(
 }
 
 /// Encode an `ACTION_CMD` binary payload (`<QQBBH` + `chunk_len * (dof + 1)` LE `f64`s).
+///
+/// A `chunk_len == 0` payload encodes a 20-byte continue-chunk tick (pops the next queued step
+/// from a previously submitted multi-step Action Chunk).
 pub fn encode_action_cmd(cmd: &ActionCmdPayload) -> Vec<u8> {
-    let chunk_len = cmd.chunk_len.max(1) as usize;
+    let chunk_len = cmd.chunk_len as usize;
     let dof = cmd.dof as usize;
     let mut out = Vec::with_capacity(ACTION_CMD_PREFIX_SIZE + chunk_len * (dof + 1) * 8);
     out.extend_from_slice(&cmd.seq_id.to_le_bytes());
     out.extend_from_slice(&cmd.target_step.to_le_bytes());
     out.push(cmd.mode);
-    out.push(chunk_len as u8);
+    out.push(cmd.chunk_len);
     out.extend_from_slice(&cmd.dof.to_le_bytes());
     for h in 0..chunk_len {
         let row = cmd.actions.get(h);
@@ -494,11 +497,15 @@ pub fn decode_action_cmd(payload: &[u8]) -> Result<ActionCmdPayload, ProtocolErr
     let seq_id = u64::from_le_bytes(payload[0..8].try_into().unwrap());
     let target_step = u64::from_le_bytes(payload[8..16].try_into().unwrap());
     let mode = payload[16];
-    let chunk_len = payload[17].max(1);
+    let chunk_len = payload[17];
     let dof = u16::from_le_bytes(payload[18..20].try_into().unwrap());
 
     let stride_f64 = (dof as usize) + 1;
-    let expected_bytes = ACTION_CMD_PREFIX_SIZE + (chunk_len as usize) * stride_f64 * 8;
+    let expected_bytes = (chunk_len as usize)
+        .checked_mul(stride_f64)
+        .and_then(|n| n.checked_mul(8))
+        .and_then(|n| n.checked_add(ACTION_CMD_PREFIX_SIZE))
+        .ok_or_else(|| ProtocolError::MalformedPayload("ACTION_CMD size overflow".into()))?;
     if payload.len() < expected_bytes {
         return Err(ProtocolError::MalformedPayload(format!(
             "ACTION_CMD payload len {} < expected {expected_bytes} (chunk_len={chunk_len}, dof={dof})",

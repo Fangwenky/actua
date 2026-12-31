@@ -65,8 +65,12 @@ def evaluate_scenario_c(
 
     events: list[dict[str, Any]] = []
     step_digests: list[dict[str, Any]] = []
+    dt_s = 0.002
+    control_period_steps = 10
 
     with ActuaEnv(endpoint, cameras=cameras, clock="lockstep", max_steps=steps) as env:
+        dt_s = env.dt_s
+        control_period_steps = env.control_period_steps
         obs, info = env.reset(seed=seed)
         dof = len(obs["proprio"]["qpos"])
 
@@ -121,6 +125,8 @@ def evaluate_scenario_c(
     report = {
         "schema_version": 1,
         "seed": seed,
+        "dt_s": dt_s,
+        "control_period_steps": control_period_steps,
         "control_steps": len(events),
         "controller": "vla" if vla is not None else "scripted",
         "vla_calls": vla.calls if vla is not None else 0,

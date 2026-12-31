@@ -9,6 +9,8 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+import pytest
+
 from actua.vla import VlaClient
 
 
@@ -137,3 +139,19 @@ def test_vla_client_endpoints_chunking_and_reset_action_chunk() -> None:
         srv.shutdown()
         srv.server_close()
         t.join(timeout=2.0)
+
+
+def test_p2_3_vla_client_rejects_non_http_schemes() -> None:
+    for bad_url in (
+        "file:///etc/passwd",
+        "ftp://127.0.0.1:21/act",
+        "javascript:alert(1)",
+        "http://",
+        "not-a-url",
+    ):
+        with pytest.raises(ValueError, match="http:// and https://"):
+            VlaClient(bad_url)
+
+    # Valid http and https URLs are accepted
+    assert VlaClient("http://127.0.0.1:8000/").base_url == "http://127.0.0.1:8000"
+    assert VlaClient("https://vla.local:8443").base_url == "https://vla.local:8443"

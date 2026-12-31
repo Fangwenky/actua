@@ -100,6 +100,9 @@ class ActuaEnv:
         )
         self._ack = self._client.connect()
         self._dof = len(self._ack.get("dof_names", [])) or 7
+        self.dt_ns: int = int(self._ack.get("dt_ns", 2_000_000))
+        self.dt_s: float = self.dt_ns / 1e9
+        self.control_period_steps: int = int(self._ack.get("control_period_steps", 10))
         self._has_pending_obs = False
         self._last_obs_frame: ObsFrame | None = None
         self._step_count = 0

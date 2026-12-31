@@ -129,6 +129,10 @@ fn cmd_eval(args: &[String]) -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--help" => {
+                println!("usage: actua eval <file.actua> [--json] [--format <json|text>]");
+                return ExitCode::SUCCESS;
+            }
             "--json" => {
                 format = OutputFormat::Json;
                 i += 1;
@@ -230,6 +234,10 @@ fn cmd_lint(args: &[String]) -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--help" => {
+                println!("usage: actua lint [--strict|--no-strict] [--json] [--format <json|text>] <file.actua>");
+                return ExitCode::SUCCESS;
+            }
             "--strict" => {
                 strict = true;
                 i += 1;
@@ -405,6 +413,12 @@ fn cmd_run_or_replay(mode: &str, args: &[String]) -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "usage: actua {mode} [<file.actua> | --scene <file.actua> | --bundle <file.actuabundle>] [--log <events.json>] [--seed <n>] [--steps <n>] [--duration <sec> | --duration-s <sec>] [--summary] [--json] [--format <json|text>] [--render <dir>] [--export <path>] [--determinism-runs <n>]"
+                );
+                return ExitCode::SUCCESS;
+            }
             "--scene" => {
                 if i + 1 >= args.len() {
                     eprintln!("error: --scene requires a path");
@@ -845,6 +859,10 @@ fn cmd_serve(args: &[String]) -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--help" => {
+                println!("usage: actua serve <file.actua> [--host 127.0.0.1] [--port 7310]");
+                return ExitCode::SUCCESS;
+            }
             "--host" => {
                 if i + 1 >= args.len() {
                     eprintln!("error: --host requires an address");
@@ -937,6 +955,10 @@ fn cmd_mcp(args: &[String]) -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--help" => {
+                println!("usage: actua mcp [--root <dir>]...");
+                return ExitCode::SUCCESS;
+            }
             "--root" => {
                 if i + 1 >= args.len() {
                     eprintln!("error: --root requires a directory path");
@@ -991,6 +1013,10 @@ fn cmd_bridge(args: &[String]) -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--help" => {
+                println!("usage: actua bridge <file.actua> [--uds <sock>] [--tcp <host:port>] [--clock lockstep|paced] [--hz <rate>] [--depth-format Depth16|Depth32Float] [--cameras <list>] [--record-log <path>] [--max-connections <n>]");
+                return ExitCode::SUCCESS;
+            }
             "--uds" => {
                 if i + 1 >= args.len() {
                     eprintln!("error: --uds requires a socket path");
@@ -1172,7 +1198,17 @@ fn cmd_bridge(args: &[String]) -> ExitCode {
         }
     };
     rt.block_on(async {
-        let _ = tokio::signal::ctrl_c().await;
+        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(10));
+        loop {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => break,
+                _ = ticker.tick() => {
+                    if srv.is_finished() {
+                        break;
+                    }
+                }
+            }
+        }
     });
     srv.stop();
     ExitCode::SUCCESS
@@ -1194,6 +1230,10 @@ fn cmd_rollout(args: &[String]) -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--help" => {
+                println!("usage: actua rollout <file.actua> [--vla-url <http://...>] [--steps <n>] [--seed <n>] [--chunk-size <n>] [--simulate-handoff] [--record-log <path>] [--replay-log <path>] [--render-cam <name>] [--render-out <path>] [--format <json|text>]");
+                return ExitCode::SUCCESS;
+            }
             "--vla-url" => {
                 if i + 1 >= args.len() {
                     eprintln!("error: --vla-url requires an HTTP URL");
@@ -1432,6 +1472,10 @@ fn cmd_depth_fixture(args: &[String]) -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--help" => {
+                println!("usage: actua depth-fixture <file.actua> --out <fixture.json> [--depth-format Depth16|Depth32Float] [--depth-scale-m <0.001>]");
+                return ExitCode::SUCCESS;
+            }
             "--out" => {
                 if i + 1 >= args.len() {
                     eprintln!("error: --out requires a JSON output path");

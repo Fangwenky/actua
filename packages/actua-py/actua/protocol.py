@@ -18,6 +18,7 @@ ACTB_MAGIC = b"ACTB"
 ACTB_VERSION = 1
 HEADER_STRUCT = struct.Struct("<4sBBHI")
 ACTB_HEADER_SIZE = HEADER_STRUCT.size  # 12 bytes
+MAX_ACTB_PAYLOAD_BYTES = 64 * 1024 * 1024  # 64 MiB ceiling (matches Rust actua-bridge)
 
 MSG_HELLO = 0x01
 MSG_HELLO_ACK = 0x02
@@ -67,6 +68,10 @@ class ObsFrame:
 
 
 def pack_header(msg_type: int, payload_len: int, flags: int = 0) -> bytes:
+    if payload_len < 0 or payload_len > MAX_ACTB_PAYLOAD_BYTES:
+        raise ValueError(
+            f"ACTB payload length {payload_len} out of bounds (max {MAX_ACTB_PAYLOAD_BYTES})"
+        )
     return HEADER_STRUCT.pack(ACTB_MAGIC, ACTB_VERSION, msg_type, flags, payload_len)
 
 
@@ -78,6 +83,10 @@ def unpack_header(raw: bytes | memoryview) -> tuple[int, int, int]:
         raise ValueError(f"Invalid ACTB magic: {magic!r}")
     if version != ACTB_VERSION:
         raise ValueError(f"Unsupported ACTB protocol version: {version}")
+    if payload_len > MAX_ACTB_PAYLOAD_BYTES:
+        raise ValueError(
+            f"ACTB payload length {payload_len} exceeds max {MAX_ACTB_PAYLOAD_BYTES}"
+        )
     return msg_type, flags, payload_len
 
 
@@ -145,13 +154,21 @@ def decode_obs_frame(
     gripper = float(vals[3 * dof + 7])
 
     cameras: list[CameraObservation] = []
+    total_len = len(payload)
     for idx in range(cam_count):
-        if off + CAMERA_HEADER_STRUCT.size > len(payload):
+        if CAMERA_HEADER_STRUCT.size > total_len - off:
             raise ValueError("OBS_FRAME truncated in camera header")
         w, h, fmt_code, _, rgb_len, depth_len = CAMERA_HEADER_STRUCT.unpack_from(payload, off)
         off += CAMERA_HEADER_STRUCT.size
-        if off + rgb_len + depth_len > len(payload):
-            raise ValueError("OBS_FRAME truncated in camera image blob")
+        remaining = total_len - off
+        if rgb_len > remaining:
+            raise ValueError(
+                f"OBS_FRAME camera {idx} rgb_len ({rgb_len}) exceeds remaining bytes ({remaining})"
+            )
+        if depth_len > remaining - rgb_len:
+            raise ValueError(
+                f"OBS_FRAME camera {idx} depth_len ({depth_len}) exceeds remaining bytes ({remaining - rgb_len})"
+            )
         rgb_bytes = bytes(payload[off : off + rgb_len])
         off += rgb_len
         depth_bytes = bytes(payload[off : off + depth_len])
@@ -190,15 +207,25 @@ def encode_action_cmd(
     *,
     mode: int = 1,
 ) -> bytes:
-    """Encode an `ACTION_CMD` binary payload (single-step or multi-step Action Chunk)."""
-    if actions and isinstance(actions[0], (list, tuple)):
+    """Encode an `ACTION_CMD` binary payload (single-step, multi-step chunk, or 0-len tick)."""
+    if not actions:
+        return ACTION_PREFIX_STRUCT.pack(seq_id, target_step, mode, 0, 0)
+    if isinstance(actions[0], (list, tuple)):
         rows = [list(map(float, r)) for r in actions]  # type: ignore[arg-type]
     else:
         rows = [list(map(float, actions))]  # type: ignore[arg-type]
-    chunk_len = max(1, len(rows))
-    dof = len(rows[0]) if rows else 0
+    chunk_len = len(rows)
+    if chunk_len > 255:
+        raise ValueError(f"ACTION_CMD chunk_len {chunk_len} exceeds uint8 maximum (255)")
+    dof = len(rows[0])
+    if any(len(r) != dof for r in rows):
+        raise ValueError("All rows in ACTION_CMD chunk must have the same DOF")
     if isinstance(gripper, (list, tuple)):
-        grips = [float(gripper[i]) if i < len(gripper) else float(gripper[-1]) for i in range(chunk_len)]
+        if len(gripper) == 0:
+            grips = [1.0] * chunk_len
+        else:
+            last_g = float(gripper[-1])
+            grips = [float(gripper[i]) if i < len(gripper) else last_g for i in range(chunk_len)]
     else:
         grips = [float(gripper)] * chunk_len
 

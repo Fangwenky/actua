@@ -14,6 +14,8 @@ from actua.protocol import (
     ACTB_MAGIC,
     ACTB_VERSION,
     CAMERA_HEADER_STRUCT,
+    HEADER_STRUCT,
+    MAX_ACTB_PAYLOAD_BYTES,
     MSG_ACTION_CMD,
     MSG_OBS_FRAME,
     PROPRIO_META_STRUCT,
@@ -97,3 +99,49 @@ def test_encode_action_cmd_single_and_chunk() -> None:
     _, _, _, chunk_len2, dof2 = struct.unpack_from("<QQBBH", chunk, 0)
     assert (chunk_len2, dof2) == (3, 7)
     _ = MSG_ACTION_CMD
+
+
+def test_p1_3_unpack_header_rejects_oversized_payload_len() -> None:
+    forged_max_u32 = HEADER_STRUCT.pack(ACTB_MAGIC, ACTB_VERSION, MSG_OBS_FRAME, 0, 0xFFFFFFFF)
+    with pytest.raises(ValueError, match="exceeds max"):
+        unpack_header(forged_max_u32)
+
+    over_by_one = HEADER_STRUCT.pack(
+        ACTB_MAGIC, ACTB_VERSION, MSG_OBS_FRAME, 0, MAX_ACTB_PAYLOAD_BYTES + 1
+    )
+    with pytest.raises(ValueError, match="exceeds max"):
+        unpack_header(over_by_one)
+
+    at_limit = HEADER_STRUCT.pack(
+        ACTB_MAGIC, ACTB_VERSION, MSG_OBS_FRAME, 0, MAX_ACTB_PAYLOAD_BYTES
+    )
+    msg_type, _, plen = unpack_header(at_limit)
+    assert msg_type == MSG_OBS_FRAME
+    assert plen == MAX_ACTB_PAYLOAD_BYTES
+
+
+def test_p2_3_empty_gripper_empty_actions_and_camera_bounds_checks() -> None:
+    # Empty gripper sequence defaults safely instead of raising IndexError
+    cmd_empty_grip = encode_action_cmd(1, 10, [0.1, 0.2, 0.3], [])
+    _, _, _, clen, dof = struct.unpack_from("<QQBBH", cmd_empty_grip, 0)
+    assert (clen, dof) == (1, 3)
+    vals = struct.unpack_from("<4d", cmd_empty_grip, 20)
+    assert vals[3] == pytest.approx(1.0)
+
+    # Empty actions encodes a 0-length continue-chunk tick
+    tick = encode_action_cmd(2, 20, [])
+    assert len(tick) == 20
+    _, _, _, clen0, dof0 = struct.unpack_from("<QQBBH", tick, 0)
+    assert (clen0, dof0) == (0, 0)
+
+    # Truncated rgb_len and depth_len raise explicit ValueError
+    dof_obs = 2
+    meta = PROPRIO_META_STRUCT.pack(1, 2_000_000, 1, b"\x00\x00\x00", dof_obs, 1)
+    vec = struct.pack(f"<{dof_obs * 3 + 8}d", *([0.0] * (dof_obs * 3 + 8)))
+    bad_rgb_cam = CAMERA_HEADER_STRUCT.pack(4, 4, 1, b"\x00\x00\x00", 9999, 0) + b"\x00" * 10
+    with pytest.raises(ValueError, match="rgb_len"):
+        decode_obs_frame(meta + vec + bad_rgb_cam)
+
+    bad_depth_cam = CAMERA_HEADER_STRUCT.pack(4, 4, 1, b"\x00\x00\x00", 4, 9999) + b"\x00" * 8
+    with pytest.raises(ValueError, match="depth_len"):
+        decode_obs_frame(meta + vec + bad_depth_cam)

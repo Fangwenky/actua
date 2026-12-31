@@ -241,15 +241,16 @@ impl RobotActuatorMap {
                 break;
             }
             if let Some((qadr, dadr)) = *adr {
-                let (q, v, f) = kernel.read_joint_fast(qadr, dadr);
-                qpos[i] = q;
-                qvel[i] = v;
-                qfrc[i] = f;
+                if let Some((q, v, f)) = kernel.read_joint_fast(qadr, dadr) {
+                    qpos[i] = q;
+                    qvel[i] = v;
+                    qfrc[i] = f;
+                }
             }
         }
         let ee_pose = self
             .ee_site_id
-            .map(|sid| kernel.read_site_pose_fast(sid))
+            .and_then(|sid| kernel.read_site_pose_fast(sid))
             .unwrap_or([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
 
         let span = (self.gripper_open - self.gripper_close).abs().max(1e-6);
@@ -257,9 +258,10 @@ impl RobotActuatorMap {
         let mut grip_cnt = 0usize;
         for adr in &self.gripper_joint_adrs {
             if let Some((qadr, dadr)) = *adr {
-                let (q, _, _) = kernel.read_joint_fast(qadr, dadr);
-                grip_sum += ((q - self.gripper_close) / span).clamp(0.0, 1.0);
-                grip_cnt += 1;
+                if let Some((q, _, _)) = kernel.read_joint_fast(qadr, dadr) {
+                    grip_sum += ((q - self.gripper_close) / span).clamp(0.0, 1.0);
+                    grip_cnt += 1;
+                }
             }
         }
         let gripper = if grip_cnt > 0 {

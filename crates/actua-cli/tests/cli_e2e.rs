@@ -519,3 +519,81 @@ cam_wrist = camera(res=(224, 224), fov=65deg, channels=["rgb", "depth"]) | mount
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn p2_1_subcommand_help_exits_zero_and_bridge_max_connections_exits_cleanly() {
+    for sub in [
+        "eval",
+        "lint",
+        "run",
+        "replay",
+        "serve",
+        "mcp",
+        "bridge",
+        "rollout",
+        "depth-fixture",
+    ] {
+        let out = Command::new(actua_bin())
+            .args([sub, "--help"])
+            .output()
+            .expect("run subcommand --help");
+        assert!(
+            out.status.success(),
+            "actua {sub} --help must exit 0, got {:?} stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("usage:"),
+            "actua {sub} --help should print usage text, got: {stdout}"
+        );
+    }
+
+    // Verify `actua bridge --max-connections 1` exits cleanly after serving 1 connection
+    let root = workspace_root();
+    let sc = root.join("examples/scenario_c_grasp.actua");
+    let mut child = Command::new(actua_bin())
+        .args([
+            "bridge",
+            sc.to_str().unwrap(),
+            "--tcp",
+            "127.0.0.1:0",
+            "--max-connections",
+            "1",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn actua bridge");
+
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = std::io::BufReader::new(stdout);
+    let mut ready_line = String::new();
+    std::io::BufRead::read_line(&mut reader, &mut ready_line).unwrap();
+    let ready: Value = serde_json::from_str(&ready_line)
+        .unwrap_or_else(|e| panic!("invalid bridge ready JSON '{ready_line}': {e}"));
+    let endpoint = ready["endpoint"].as_str().expect("endpoint");
+
+    // Open and immediately close 1 TCP connection
+    let stream = std::net::TcpStream::connect(endpoint).expect("connect to actua bridge");
+    drop(stream);
+
+    // Process MUST exit cleanly on its own (status 0) within 5 seconds
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(
+                status.success(),
+                "actua bridge --max-connections 1 must exit 0, got {:?}",
+                status.code()
+            );
+            break;
+        }
+        assert!(
+            start.elapsed().as_secs() < 5,
+            "actua bridge --max-connections 1 hung instead of exiting cleanly"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}

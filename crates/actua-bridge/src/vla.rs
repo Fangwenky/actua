@@ -11,6 +11,11 @@ use std::net::TcpStream;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
+/// Hard upper bound on HTTP VLA response body size (16 MiB) to prevent OOM DoS.
+pub const MAX_VLA_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_HTTP_LINE_BYTES: usize = 16 * 1024;
+const MAX_HTTP_HEADERS: usize = 128;
+
 #[derive(Debug, Error)]
 pub enum VlaError {
     #[error("invalid VLA endpoint URL '{0}': {1}")]
@@ -90,6 +95,7 @@ pub struct VlaHttpClient {
     port: u16,
     act_path: String,
     timeout: Duration,
+    max_response_bytes: usize,
 }
 
 impl VlaHttpClient {
@@ -131,7 +137,13 @@ impl VlaHttpClient {
             port,
             act_path,
             timeout: Duration::from_millis(timeout_ms.max(50)),
+            max_response_bytes: MAX_VLA_RESPONSE_BYTES,
         })
+    }
+
+    pub fn with_max_response_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_response_bytes = max_bytes.clamp(1, MAX_VLA_RESPONSE_BYTES);
+        self
     }
 
     pub fn base_url(&self) -> &str {
@@ -213,69 +225,120 @@ impl VlaHttpClient {
         stream.flush()?;
 
         let mut reader = BufReader::new(stream);
-        let mut status_line = String::new();
-        reader.read_line(&mut status_line)?;
-        let status_code = status_line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse::<u16>().ok())
-            .ok_or_else(|| {
-                VlaError::Http(format!("malformed HTTP status line: {status_line:?}"))
-            })?;
-
-        let mut content_length: Option<usize> = None;
-        let mut is_chunked = false;
-        loop {
-            let mut line = String::new();
-            let n = reader.read_line(&mut line)?;
-            if n == 0 || line == "\r\n" || line == "\n" {
-                break;
-            }
-            if let Some((k, v)) = line.split_once(':') {
-                if k.eq_ignore_ascii_case("content-length") {
-                    content_length = v.trim().parse::<usize>().ok();
-                } else if k.eq_ignore_ascii_case("transfer-encoding")
-                    && v.to_ascii_lowercase().contains("chunked")
-                {
-                    is_chunked = true;
-                }
-            }
-        }
-
-        let body_bytes = if is_chunked {
-            read_chunked_body(&mut reader)?
-        } else if let Some(len) = content_length {
-            let mut buf = vec![0u8; len];
-            reader.read_exact(&mut buf)?;
-            buf
-        } else {
-            let mut buf = Vec::new();
-            reader.read_to_end(&mut buf)?;
-            buf
-        };
-
-        let body_str = String::from_utf8_lossy(&body_bytes).into_owned();
-        Ok((status_code, body_str))
+        read_http_response(&mut reader, self.max_response_bytes)
     }
 }
 
-fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, VlaError> {
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_len: usize) -> Result<String, VlaError> {
+    let mut buf = Vec::new();
+    let mut limited = reader.by_ref().take((max_len as u64) + 1);
+    let n = limited.read_until(b'\n', &mut buf)?;
+    if n > max_len {
+        return Err(VlaError::Http(format!(
+            "HTTP header/chunk line exceeds limit of {max_len} bytes"
+        )));
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn read_http_response<R: BufRead>(
+    reader: &mut R,
+    max_response_bytes: usize,
+) -> Result<(u16, String), VlaError> {
+    let status_line = read_bounded_line(reader, MAX_HTTP_LINE_BYTES)?;
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| VlaError::Http(format!("malformed HTTP status line: {status_line:?}")))?;
+
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    for header_idx in 0..=MAX_HTTP_HEADERS {
+        let line = read_bounded_line(reader, MAX_HTTP_LINE_BYTES)?;
+        if line.is_empty() || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if header_idx == MAX_HTTP_HEADERS {
+            return Err(VlaError::Http(format!(
+                "HTTP response exceeds max header count ({MAX_HTTP_HEADERS})"
+            )));
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                let parsed = v.trim().parse::<usize>().map_err(|_| {
+                    VlaError::Http(format!("invalid Content-Length header: {:?}", v.trim()))
+                })?;
+                if parsed > max_response_bytes {
+                    return Err(VlaError::Http(format!(
+                        "Content-Length {parsed} exceeds max VLA response size {max_response_bytes}"
+                    )));
+                }
+                content_length = Some(parsed);
+            } else if k.eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            }
+        }
+    }
+
+    let body_bytes = if is_chunked {
+        read_chunked_body(reader, max_response_bytes)?
+    } else if let Some(len) = content_length {
+        if len > max_response_bytes {
+            return Err(VlaError::Http(format!(
+                "Content-Length {len} exceeds max VLA response size {max_response_bytes}"
+            )));
+        }
+        let mut buf = vec![0u8; len];
+        reader.read_exact(&mut buf)?;
+        buf
+    } else {
+        let mut buf = Vec::new();
+        reader
+            .by_ref()
+            .take((max_response_bytes as u64) + 1)
+            .read_to_end(&mut buf)?;
+        if buf.len() > max_response_bytes {
+            return Err(VlaError::Http(format!(
+                "HTTP response body exceeds max VLA response size {max_response_bytes}"
+            )));
+        }
+        buf
+    };
+
+    let body_str = String::from_utf8_lossy(&body_bytes).into_owned();
+    Ok((status_code, body_str))
+}
+
+fn read_chunked_body<R: BufRead>(
+    reader: &mut R,
+    max_response_bytes: usize,
+) -> Result<Vec<u8>, VlaError> {
     let mut out = Vec::new();
     loop {
-        let mut size_line = String::new();
-        if reader.read_line(&mut size_line)? == 0 {
+        let size_line = read_bounded_line(reader, MAX_HTTP_LINE_BYTES)?;
+        if size_line.is_empty() {
             break;
         }
         let hex_str = size_line.trim().split(';').next().unwrap_or("0").trim();
         let chunk_len = usize::from_str_radix(hex_str, 16)
             .map_err(|e| VlaError::Http(format!("invalid chunk size '{hex_str}': {e}")))?;
         if chunk_len == 0 {
-            let mut trailer = String::new();
-            let _ = reader.read_line(&mut trailer);
+            let _ = read_bounded_line(reader, MAX_HTTP_LINE_BYTES);
             break;
         }
         let start = out.len();
-        out.resize(start + chunk_len, 0);
+        let new_len = start
+            .checked_add(chunk_len)
+            .ok_or_else(|| VlaError::Http("chunked HTTP response length overflow".into()))?;
+        if new_len > max_response_bytes {
+            return Err(VlaError::Http(format!(
+                "chunked HTTP response length {new_len} exceeds max VLA response size {max_response_bytes}"
+            )));
+        }
+        out.resize(new_len, 0);
         reader.read_exact(&mut out[start..])?;
         let mut crlf = [0u8; 2];
         let _ = reader.read_exact(&mut crlf);

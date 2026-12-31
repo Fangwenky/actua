@@ -175,7 +175,12 @@ def test_eval_scenario_c_deterministic_rollout_export(tmp_path: Path) -> None:
         rep1: dict[str, Any] = evaluate_scenario_c(srv.endpoint, steps=20, seed=2026, rollout_out=out1)
         rep2: dict[str, Any] = evaluate_scenario_c(srv.endpoint, steps=20, seed=2026, rollout_out=out2)
         assert rep1["control_steps"] == 20
+        assert rep1["dt_s"] == 0.002
+        assert rep1["control_period_steps"] == 10
         assert rep1["trajectory_sha256"] == rep2["trajectory_sha256"]
         assert out1.exists() and out2.exists()
+        saved = json.loads(out1.read_text(encoding="utf-8"))
+        assert saved["dt_s"] == 0.002
+        assert saved["control_period_steps"] == 10
     finally:
         srv.stop()

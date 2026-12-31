@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import json
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from typing import Any, Sequence
@@ -45,7 +46,13 @@ class VlaClient:
         instruction: str = "pick up the ceramic mug and place it in the target zone",
         timeout_s: float = 10.0,
     ) -> None:
-        self.base_url = base_url.rstrip("/")
+        cleaned = base_url.strip().rstrip("/")
+        parsed = urllib.parse.urlparse(cleaned)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError(
+                f"Invalid VLA base_url {base_url!r}: only http:// and https:// URLs with a host are allowed"
+            )
+        self.base_url = cleaned
         self.act_path = act_path if act_path.startswith("/") else f"/{act_path}"
         self.chunk_size = max(1, int(chunk_size))
         self.control_mode = control_mode

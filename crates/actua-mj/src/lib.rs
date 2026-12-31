@@ -360,34 +360,63 @@ impl MuJoCoKernel {
         }
     }
 
-    /// Zero-alloc read of `(qpos, qvel, qfrc_actuator)` for a pre-resolved 1-DOF joint.
+    /// Number of sites in the compiled MuJoCo model.
     #[inline]
-    pub fn read_joint_fast(&self, qadr: usize, dadr: usize) -> (f64, f64, f64) {
+    pub fn nsite(&self) -> usize {
+        unsafe { sys::actua_mj_model_nsite(self.model).max(0) as usize }
+    }
+
+    /// Zero-alloc, bounds-checked read of `(qpos, qvel, qfrc_actuator)` for a pre-resolved 1-DOF joint.
+    ///
+    /// Returns `None` if `qadr >= self.nq()`, `dadr >= self.nv()`, or underlying data pointers are null.
+    #[inline]
+    pub fn read_joint_fast(&self, qadr: usize, dadr: usize) -> Option<(f64, f64, f64)> {
+        if qadr >= self.nq() || dadr >= self.nv() {
+            return None;
+        }
         unsafe {
-            let q = *sys::actua_mj_data_qpos(self.data).add(qadr);
-            let v = *sys::actua_mj_data_qvel(self.data).add(dadr);
-            let f = *sys::actua_mj_data_qfrc_actuator(self.data).add(dadr);
-            (q, v, f)
+            let qpos_ptr = sys::actua_mj_data_qpos(self.data);
+            let qvel_ptr = sys::actua_mj_data_qvel(self.data);
+            let qfrc_ptr = sys::actua_mj_data_qfrc_actuator(self.data);
+            if qpos_ptr.is_null() || qvel_ptr.is_null() || qfrc_ptr.is_null() {
+                return None;
+            }
+            let q = *qpos_ptr.add(qadr);
+            let v = *qvel_ptr.add(dadr);
+            let f = *qfrc_ptr.add(dadr);
+            Some((q, v, f))
         }
     }
 
-    /// Zero-alloc read of `[x, y, z, qw, qx, qy, qz]` for a pre-resolved MuJoCo site ID.
+    /// Zero-alloc, bounds-checked read of `[x, y, z, qw, qx, qy, qz]` for a pre-resolved MuJoCo site ID.
+    ///
+    /// Returns `None` if `site_id >= self.nsite()`, arithmetic overflows, or data pointers are null.
     #[inline]
-    pub fn read_site_pose_fast(&self, site_id: usize) -> [f64; 7] {
+    pub fn read_site_pose_fast(&self, site_id: usize) -> Option<[f64; 7]> {
+        if site_id >= self.nsite() {
+            return None;
+        }
+        let xpos_off = site_id.checked_mul(3)?;
+        let _ = xpos_off.checked_add(2)?;
+        let xmat_off = site_id.checked_mul(9)?;
+        let _ = xmat_off.checked_add(8)?;
         unsafe {
             let xpos = sys::actua_mj_data_site_xpos(self.data);
             let xmat = sys::actua_mj_data_site_xmat(self.data);
-            let m = std::slice::from_raw_parts(xmat.add(site_id * 9), 9);
+            if xpos.is_null() || xmat.is_null() {
+                return None;
+            }
+            let m = std::slice::from_raw_parts(xmat.add(xmat_off), 9);
             let q = xmat_row_major_to_quat_wxyz(m);
-            [
-                *xpos.add(site_id * 3),
-                *xpos.add(site_id * 3 + 1),
-                *xpos.add(site_id * 3 + 2),
+            Some([
+                *xpos.add(xpos_off),
+                *xpos.add(xpos_off + 1),
+                *xpos.add(xpos_off + 2),
                 q[0],
                 q[1],
                 q[2],
                 q[3],
-            ]
+            ])
         }
     }
 
@@ -2765,5 +2794,47 @@ f 3 1 4
             "non-joint actuator must report empty joint name, got '{}'",
             s_act.joint
         );
+    }
+
+    #[test]
+    fn p1_1_read_joint_fast_and_site_pose_fast_bounds_checked_no_ub() {
+        let xml = r#"
+        <mujoco model="bounds_test">
+          <worldbody>
+            <body name="link1" pos="0 0 0.5">
+              <joint name="hinge0" type="hinge" axis="0 1 0"/>
+              <geom name="g1" type="box" size="0.05 0.05 0.2" mass="1.0"/>
+              <site name="tip_site" pos="0 0 0.2" size="0.01"/>
+            </body>
+          </worldbody>
+        </mujoco>
+        "#;
+        let mut kernel = MuJoCoKernel::from_mjcf(xml).unwrap();
+        kernel.forward().unwrap();
+        let nq = kernel.nq();
+        let nv = kernel.nv();
+        let nsite = kernel.nsite();
+        assert_eq!(nq, 1);
+        assert_eq!(nv, 1);
+        assert_eq!(nsite, 1);
+
+        // Valid in-bounds indices must succeed
+        let (q, qv, qf) = kernel.read_joint_fast(0, 0).expect("valid joint indices");
+        assert!(q.is_finite() && qv.is_finite() && qf.is_finite());
+        let pose = kernel.read_site_pose_fast(0).expect("valid site index");
+        assert!(pose.iter().all(|v| v.is_finite()));
+        assert!((pose[2] - 0.7).abs() < 1e-6);
+
+        // Out-of-bounds indices must safely return None without UB
+        assert!(kernel.read_joint_fast(nq, 0).is_none());
+        assert!(kernel.read_joint_fast(0, nv).is_none());
+        assert!(kernel.read_joint_fast(nq, nv).is_none());
+        assert!(kernel.read_joint_fast(usize::MAX, 0).is_none());
+        assert!(kernel.read_joint_fast(0, usize::MAX).is_none());
+        assert!(kernel.read_joint_fast(usize::MAX, usize::MAX).is_none());
+
+        assert!(kernel.read_site_pose_fast(nsite).is_none());
+        assert!(kernel.read_site_pose_fast(nsite + 100).is_none());
+        assert!(kernel.read_site_pose_fast(usize::MAX).is_none());
     }
 }
