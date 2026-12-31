@@ -1,0 +1,104 @@
+/* =========================================================
+ * ACTUA DESIGN TOKENS v1.0
+ * Strictly aligned with docs/design/actua-ui-ux-spec.md
+ * Default: Dark Engineering Viewport
+ * ========================================================= */
+:root,
+[data-theme="dark"] {
+  /* --- Surface Hierarchy --- */
+  --bg-app:            #0B0D11;
+  --bg-viewport-top:   #12161E;
+  --bg-viewport-bot:   #0B0D11;
+  --bg-panel:          #11141A;
+  --bg-panel-elevated: #171B24;
+  --bg-panel-hover:    #1E232F;
+  --bg-panel-active:   #242B3A;
+  --bg-hud-glass:      rgba(17, 20, 26, 0.78);
+
+  /* --- Borders --- */
+  --border-subtle:     rgba(255, 255, 255, 0.06);
+  --border-default:    rgba(255, 255, 255, 0.10);
+  --border-strong:     rgba(255, 255, 255, 0.18);
+  --border-focus:      rgba(6, 182, 212, 0.65);
+
+  /* --- Typography Colors --- */
+  --text-primary:      #E6E9EF;
+  --text-secondary:    #9AA4B2;
+  --text-muted:        #647082;
+  --text-mono:         #D4DBE6;
+
+  /* --- 3D Viewport Grid & Axes --- */
+  --grid-major:        rgba(255, 255, 255, 0.12);
+  --grid-minor:        rgba(255, 255, 255, 0.04);
+  --axis-x:            #E5534B;
+  --axis-y:            #3FB950;
+  --axis-z:            #539BF5;
+  --ghost-baseline:    rgba(148, 163, 184, 0.34);
+
+  /* --- Strict Semantic Accents (One Color, One Meaning) --- */
+  --sem-human:         #06B6D4;
+  --sem-human-bg:      rgba(6, 182, 212, 0.14);
+  --sem-agent:         #8B5CF6;
+  --sem-agent-bg:      rgba(139, 92, 246, 0.15);
+  --sem-policy-ok:     #10B981;
+  --sem-policy-ok-bg:  rgba(16, 185, 129, 0.14);
+  --sem-force:         #F59E0B;
+  --sem-force-bg:      rgba(245, 158, 11, 0.14);
+  --sem-alert:         #EF4444;
+  --sem-alert-bg:      rgba(239, 68, 68, 0.15);
+  --sem-kinematics:    #3B82F6;
+  --sem-com:           #FDE047;
+
+  /* --- Elevation & Typography Stacks --- */
+  --shadow-hud:        0 8px 24px rgba(0, 0, 0, 0.28);
+  --font-sans:         'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans SC', sans-serif;
+  --font-mono:         'JetBrains Mono', 'IBM Plex Mono', 'SF Mono', ui-monospace, monospace;
+}
+
+[data-theme="light"] {
+  /* --- Surface Hierarchy (Light Lab Sheet) --- */
+  --bg-app:            #EEF1F5;
+  --bg-viewport-top:   #F7F8FA;
+  --bg-viewport-bot:   #EAECEF;
+  --bg-panel:          #F9FAFB;
+  --bg-panel-elevated: #FFFFFF;
+  --bg-panel-hover:    #F1F3F7;
+  --bg-panel-active:   #E6EBF2;
+  --bg-hud-glass:      rgba(255, 255, 255, 0.84);
+
+  /* --- Borders --- */
+  --border-subtle:     rgba(15, 23, 42, 0.06);
+  --border-default:    rgba(15, 23, 42, 0.11);
+  --border-strong:     rgba(15, 23, 42, 0.20);
+  --border-focus:      rgba(8, 145, 178, 0.65);
+
+  /* --- Typography Colors --- */
+  --text-primary:      #111827;
+  --text-secondary:    #4B5563;
+  --text-muted:        #8B95A5;
+  --text-mono:         #0F172A;
+
+  /* --- 3D Viewport Grid & Axes --- */
+  --grid-major:        rgba(15, 23, 42, 0.13);
+  --grid-minor:        rgba(15, 23, 42, 0.045);
+  --axis-x:            #D93832;
+  --axis-y:            #22943C;
+  --axis-z:            #2563EB;
+  --ghost-baseline:    rgba(71, 85, 105, 0.28);
+
+  /* --- Strict Semantic Accents (WCAG AA on light surface) --- */
+  --sem-human:         #0891B2;
+  --sem-human-bg:      rgba(8, 145, 178, 0.11);
+  --sem-agent:         #7C3AED;
+  --sem-agent-bg:      rgba(124, 58, 237, 0.10);
+  --sem-policy-ok:     #059669;
+  --sem-policy-ok-bg:  rgba(5, 150, 105, 0.11);
+  --sem-force:         #D97706;
+  --sem-force-bg:      rgba(217, 119, 6, 0.12);
+  --sem-alert:         #DC2626;
+  --sem-alert-bg:      rgba(220, 38, 38, 0.11);
+  --sem-kinematics:    #2563EB;
+  --sem-com:           #CA8A04;
+
+  --shadow-hud:        0 8px 24px rgba(15, 23, 42, 0.10);
+}
