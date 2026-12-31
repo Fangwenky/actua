@@ -14,7 +14,7 @@
 //! - **`is_human_intervention`**: `true` for BOTH `HUMAN_TAKEOVER` AND `HANDOFF_BLENDING`
 //!   (plus human-actor intervention steps), `false` otherwise.
 
-use crate::model::{ActorKind, InterventionEvent, InterventionPayload};
+use crate::model::{ActorKind, ArbiterState, InterventionEvent, InterventionPayload};
 use crate::parquet::{write_parquet_file, ParquetColumn};
 use actua_kernel::{
     compute_spring_damper_force, evaluate_goal_expression, GoalEvalContext, KernelProvenance,
@@ -130,49 +130,28 @@ pub fn record_dataset_episode(
         events_by_step.entry(ev.step).or_default().push(ev);
     }
 
-    let mut active_wrenches: BTreeMap<String, ([f64; 3], [f64; 3], u64)> = BTreeMap::new();
-    let mut active_springs: BTreeMap<String, (SpringDamperParams, u64)> = BTreeMap::new();
+    let mut active_wrenches: ActiveWrenchMap = BTreeMap::new();
+    let mut active_springs: ActiveSpringMap = BTreeMap::new();
     let mut active_controls: BTreeMap<String, f64> = BTreeMap::new();
     for a in kernel.actuator_states() {
         active_controls.insert(a.name, a.ctrl);
     }
 
+    let mut arbiter = ArbiterState::PolicyAutonomous;
     let mut steps_out: Vec<DatasetStep> = Vec::new();
     let mut historical_contacts: BTreeSet<(String, String)> = BTreeSet::new();
     let mut frame_index: u64 = 0;
 
     let mut cur_step: u64 = 0;
     while cur_step < total_steps {
-        let mut step_has_human_actor = false;
-        let mut step_control_state = "POLICY_AUTONOMOUS".to_string();
+        let mut frame_state: Option<&'static str> = None;
 
         let sub_end = (cur_step + period).min(total_steps);
         for s in cur_step..sub_end {
-            if let Some(step_evs) = events_by_step.get(&s) {
-                for ev in step_evs {
-                    if matches!(ev.actor, ActorKind::HumanViewport | ActorKind::HumanTeleop) {
-                        step_has_human_actor = true;
-                        if matches!(ev.actor, ActorKind::HumanTeleop) {
-                            step_control_state = "HUMAN_TAKEOVER".to_string();
-                        } else if step_control_state == "POLICY_AUTONOMOUS" {
-                            step_control_state = "POLICY_UNDER_PERTURBATION".to_string();
-                        }
-                    }
-                    apply_dataset_event(
-                        ev,
-                        s,
-                        kernel,
-                        &mut active_wrenches,
-                        &mut active_springs,
-                        &mut active_controls,
-                    )?;
-                }
-            }
-
-            // Re-apply active wrenches and deterministic spring-damper drags
+            // Expire completed wrenches and virtual spring-damper drags on integer step boundary.
             let expired_wrenches: Vec<String> = active_wrenches
                 .iter()
-                .filter(|(_, (_, _, end_s))| s >= *end_s)
+                .filter(|(_, (_, _, end_s, _))| s >= *end_s)
                 .map(|(k, _)| k.clone())
                 .collect();
             for k in expired_wrenches {
@@ -181,19 +160,9 @@ pub fn record_dataset_episode(
                     let _ = kernel.apply_perturbation(&Perturbation::ClearWrench { body: bh });
                 }
             }
-            for (ent, &(force, torque, _)) in &active_wrenches {
-                if let Some(bh) = kernel.resolve_body(ent) {
-                    let _ = kernel.apply_perturbation(&Perturbation::ApplyWrench {
-                        body: bh,
-                        force,
-                        torque,
-                    });
-                }
-            }
-
             let expired_springs: Vec<String> = active_springs
                 .iter()
-                .filter(|(_, (_, end_s))| s >= *end_s)
+                .filter(|(_, (_, end_s, _))| s >= *end_s)
                 .map(|(k, _)| k.clone())
                 .collect();
             for k in expired_springs {
@@ -202,7 +171,48 @@ pub fn record_dataset_episode(
                     let _ = kernel.apply_perturbation(&Perturbation::ClearWrench { body: bh });
                 }
             }
-            for (ent, &(params, _)) in &active_springs {
+            if active_wrenches.is_empty()
+                && active_springs.is_empty()
+                && arbiter == ArbiterState::PolicyUnderPerturbation
+            {
+                arbiter = ArbiterState::PolicyAutonomous;
+            }
+
+            if let Some(step_evs) = events_by_step.get(&s) {
+                for ev in step_evs {
+                    apply_dataset_event(
+                        ev,
+                        s,
+                        kernel,
+                        &mut arbiter,
+                        &mut active_wrenches,
+                        &mut active_springs,
+                        &mut active_controls,
+                    )?;
+                }
+            }
+
+            // Re-apply active wrenches and deterministic spring-damper drags
+            for (ent, &(force, torque, _, actor)) in &active_wrenches {
+                if arbiter == ArbiterState::PolicyAutonomous
+                    && matches!(actor, ActorKind::HumanViewport | ActorKind::HumanTeleop)
+                {
+                    arbiter = ArbiterState::PolicyUnderPerturbation;
+                }
+                if let Some(bh) = kernel.resolve_body(ent) {
+                    let _ = kernel.apply_perturbation(&Perturbation::ApplyWrench {
+                        body: bh,
+                        force,
+                        torque,
+                    });
+                }
+            }
+            for (ent, &(params, _, actor)) in &active_springs {
+                if arbiter == ArbiterState::PolicyAutonomous
+                    && matches!(actor, ActorKind::HumanViewport | ActorKind::HumanTeleop)
+                {
+                    arbiter = ArbiterState::PolicyUnderPerturbation;
+                }
                 if let (Some(bh), Some(bs)) = (kernel.resolve_body(ent), kernel.body_state(ent)) {
                     if let Ok(force) = compute_spring_damper_force(bs.pos, bs.lin_vel, params) {
                         let _ = kernel.apply_perturbation(&Perturbation::ApplyWrench {
@@ -214,11 +224,28 @@ pub fn record_dataset_episode(
                 }
             }
 
+            // Capture active control state for this sim step BEFORE countdown completion so the
+            // final step of HANDOFF_BLENDING is tagged accurately.
+            let step_state_str = arbiter_state_str(arbiter);
+            frame_state = match frame_state {
+                None => Some(step_state_str),
+                Some("HUMAN_TAKEOVER") => Some("HUMAN_TAKEOVER"),
+                Some("HANDOFF_BLENDING") if step_state_str != "HUMAN_TAKEOVER" => {
+                    Some("HANDOFF_BLENDING")
+                }
+                _ => Some(step_state_str),
+            };
+
             kernel.step().map_err(|e| e.to_string())?;
+            arbiter.step_countdown(dt_s * 1000.0);
             for c in kernel.contacts() {
                 historical_contacts.insert(actua_kernel::canonical_pair(&c.body_a, &c.body_b));
             }
         }
+
+        let step_control_state = frame_state
+            .unwrap_or_else(|| arbiter_state_str(arbiter))
+            .to_string();
 
         let obs_state = read_observation_state(kernel, &arm_joints);
         let action_vec =
@@ -250,7 +277,7 @@ pub fn record_dataset_episode(
             BTreeMap::new()
         };
 
-        let is_human = is_human_intervention_state(&step_control_state) || step_has_human_actor;
+        let is_human = is_human_intervention_state(&step_control_state);
         let timestamp_s = ((frame_index as f64) / fps * 1_000_000.0).round() / 1_000_000.0;
 
         steps_out.push(DatasetStep {
@@ -339,7 +366,11 @@ pub fn export_lerobot_v2(
                 st.action.len()
             ));
         }
-        let is_human = st.is_human_intervention || is_human_intervention_state(&st.control_state);
+        let is_human = if st.control_state.is_empty() {
+            st.is_human_intervention
+        } else {
+            is_human_intervention_state(&st.control_state)
+        };
         if is_human {
             human_steps += 1;
         }
@@ -609,7 +640,11 @@ pub fn export_rlds(
         if st.observation_state.len() != state_dim || st.action.len() != action_dim {
             return Err(format!("inconsistent RLDS dimensions at step {idx}"));
         }
-        let is_human = st.is_human_intervention || is_human_intervention_state(&st.control_state);
+        let is_human = if st.control_state.is_empty() {
+            st.is_human_intervention
+        } else {
+            is_human_intervention_state(&st.control_state)
+        };
         if is_human {
             human_steps += 1;
         }
@@ -626,10 +661,8 @@ pub fn export_rlds(
                     .unwrap_or(FALLBACK_1X1_PNG);
                 fs::write(out_dir.join(&rel_path), png_bytes)
                     .map_err(|e| format!("failed to write RLDS frame '{rel_path}': {e}"))?;
-                img_refs.insert(cam.name.clone(), json!(rel_path));
-            } else {
-                img_refs.insert(cam.name.clone(), json!(rel_path));
             }
+            img_refs.insert(cam.name.clone(), json!(rel_path));
         }
 
         let is_last = idx + 1 == n;
@@ -711,6 +744,7 @@ pub fn export_rlds(
         "total_episodes": 1,
         "total_steps": n,
         "human_intervention_steps": human_steps,
+        "cameras_included": include_cameras,
         "provenance": episode.provenance,
         "sha256": payload_sha,
     });
@@ -890,12 +924,28 @@ fn read_action_vector(
     vec![0.0; fallback_dim.clamp(1, 7)]
 }
 
+fn arbiter_state_str(state: ArbiterState) -> &'static str {
+    match state {
+        ArbiterState::Idle => "IDLE",
+        ArbiterState::PolicyAutonomous => "POLICY_AUTONOMOUS",
+        ArbiterState::PolicyUnderPerturbation => "POLICY_UNDER_PERTURBATION",
+        ArbiterState::HumanPausedEdit => "HUMAN_PAUSED_EDIT",
+        ArbiterState::HumanTakeover => "HUMAN_TAKEOVER",
+        ArbiterState::HandoffBlending { .. } => "HANDOFF_BLENDING",
+        ArbiterState::FaultEstop => "FAULT_ESTOP",
+    }
+}
+
+type ActiveWrenchMap = BTreeMap<String, ([f64; 3], [f64; 3], u64, ActorKind)>;
+type ActiveSpringMap = BTreeMap<String, (SpringDamperParams, u64, ActorKind)>;
+
 fn apply_dataset_event(
     ev: &InterventionEvent,
     cur_step: u64,
     kernel: &mut dyn SimKernel,
-    active_wrenches: &mut BTreeMap<String, ([f64; 3], [f64; 3], u64)>,
-    active_springs: &mut BTreeMap<String, (SpringDamperParams, u64)>,
+    arbiter: &mut ArbiterState,
+    active_wrenches: &mut ActiveWrenchMap,
+    active_springs: &mut ActiveSpringMap,
     active_controls: &mut BTreeMap<String, f64>,
 ) -> Result<(), String> {
     match &ev.payload {
@@ -906,7 +956,12 @@ fn apply_dataset_event(
         } => {
             if let Some(ref ent) = ev.entity {
                 let end_s = cur_step.saturating_add((*duration_steps).max(1));
-                active_wrenches.insert(ent.clone(), (*force, *torque, end_s));
+                active_wrenches.insert(ent.clone(), (*force, *torque, end_s, ev.actor));
+                if *arbiter == ArbiterState::PolicyAutonomous
+                    && matches!(ev.actor, ActorKind::HumanViewport | ActorKind::HumanTeleop)
+                {
+                    *arbiter = ArbiterState::PolicyUnderPerturbation;
+                }
             }
         }
         InterventionPayload::DragForce {
@@ -919,11 +974,26 @@ fn apply_dataset_event(
             if let Some(ref ent) = ev.entity {
                 if let Ok(params) = SpringDamperParams::new(*target_pos, *kp, *kd, *max_force_n) {
                     let end_s = cur_step.saturating_add((*duration_steps).max(1));
-                    active_springs.insert(ent.clone(), (params, end_s));
+                    active_springs.insert(ent.clone(), (params, end_s, ev.actor));
+                    if *arbiter == ArbiterState::PolicyAutonomous
+                        && matches!(ev.actor, ActorKind::HumanViewport | ActorKind::HumanTeleop)
+                    {
+                        *arbiter = ArbiterState::PolicyUnderPerturbation;
+                    }
                 }
             }
         }
         InterventionPayload::SetControl { actuator, value } => {
+            if matches!(ev.actor, ActorKind::HumanTeleop)
+                && matches!(
+                    *arbiter,
+                    ArbiterState::Idle
+                        | ArbiterState::PolicyAutonomous
+                        | ArbiterState::PolicyUnderPerturbation
+                )
+            {
+                *arbiter = ArbiterState::HumanTakeover;
+            }
             if value.is_finite() {
                 active_controls.insert(actuator.clone(), *value);
                 if let Some(ah) = kernel.resolve_actuator(actuator) {
@@ -978,7 +1048,14 @@ fn apply_dataset_event(
                 }
             }
         }
-        InterventionPayload::ControlTransition { .. } => {}
+        InterventionPayload::ControlTransition {
+            new_state,
+            reset_action_chunk,
+        } => {
+            *arbiter = arbiter
+                .transition(*new_state, *reset_action_chunk)
+                .unwrap_or(*new_state);
+        }
     }
     Ok(())
 }

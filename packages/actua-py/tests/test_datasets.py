@@ -131,11 +131,29 @@ def _make_sample_lerobot(root: Path, n_frames: int = 12) -> None:
         json.dumps({"episode_index": 0, "tasks": ["grasp ceramic mug"], "length": n_frames}) + "\n",
         encoding="utf-8",
     )
-    _write_minimal_parquet(
-        root / "data" / "chunk-000" / "episode_000000.parquet",
-        list(REQUIRED_LEROBOT_FEATURES),
-        n_frames,
-    )
+    pq_out = root / "data" / "chunk-000" / "episode_000000.parquet"
+    try:
+        import pyarrow as pa  # type: ignore
+        import pyarrow.parquet as pq  # type: ignore
+
+        table = pa.table(
+            {
+                "observation.state": [[0.01 * i] * 6 for i in range(n_frames)],
+                "action": [[0.02 * i] * 6 for i in range(n_frames)],
+                "timestamp": [round(i / 50.0, 6) for i in range(n_frames)],
+                "frame_index": list(range(n_frames)),
+                "episode_index": [0] * n_frames,
+                "index": list(range(n_frames)),
+                "is_human_intervention": [4 <= i < 8 for i in range(n_frames)],
+                "control_state": [
+                    "HUMAN_TAKEOVER" if 4 <= i < 6 else ("HANDOFF_BLENDING" if 6 <= i < 8 else "POLICY_AUTONOMOUS")
+                    for i in range(n_frames)
+                ],
+            }
+        )
+        pq.write_table(table, pq_out)
+    except ImportError:
+        _write_minimal_parquet(pq_out, list(REQUIRED_LEROBOT_FEATURES), n_frames)
 
 
 def _make_sample_rlds(root: Path, n_steps: int = 16) -> None:
@@ -328,3 +346,106 @@ def test_actuabundle_validate_load_and_zip_slip_rejection(tmp_path: Path) -> Non
     bad_zip = validate_actuabundle(evil_bundle)
     assert not bad_zip.passed
     assert any("zip-slip" in e for e in bad_zip.errors)
+
+
+def test_p1_2_thrift_varint_dos_truncated_parquet_bad_manifest_zip_bomb_and_smuggled_member(
+    tmp_path: Path,
+) -> None:
+    import time
+
+    # 1. 19-byte malicious Thrift varint (list of BOOL_TRUE with size=5_000_000) -> rejected in < 0.5s!
+    #    Field 99 (delta=0, zigzag 198 = 0xc6 0x01), type=9 (LIST), size=15 (0xf1 = size 15 + BOOL_TRUE=1),
+    #    varint(5_000_000) = 0x80 0x96 0xb1 0x02, stop=0x00
+    malicious_footer = bytes([0x09, 0xC6, 0x01, 0xF1, 0x80, 0x96, 0xB1, 0x02, 0x00])
+    malicious_pq = b"PAR1" + malicious_footer + struct.pack("<I", len(malicious_footer)) + b"PAR1"
+    assert len(malicious_pq) <= 24
+    dos_lr = tmp_path / "lr_dos"
+    _make_sample_lerobot(dos_lr, n_frames=4)
+    (dos_lr / "data" / "chunk-000" / "episode_000000.parquet").write_bytes(malicious_pq)
+    t0 = time.monotonic()
+    res_dos = validate_lerobot(dos_lr)
+    elapsed = time.monotonic() - t0
+    assert not res_dos.passed
+    assert elapsed < 0.5, f"malicious Thrift varint took too long: {elapsed:.3f}s"
+
+    # 2. 13-byte truncated Parquet -> returns passed=False (no uncaught IndexError!)
+    trunc_lr = tmp_path / "lr_trunc"
+    _make_sample_lerobot(trunc_lr, n_frames=4)
+    # 4 bytes PAR1 + 1 byte footer (0x29 = delta 2, LIST without size byte) + 4 bytes len=1 + 4 bytes PAR1 = 13 bytes
+    trunc_pq = b"PAR1" + b"\x29" + struct.pack("<I", 1) + b"PAR1"
+    assert len(trunc_pq) == 13
+    (trunc_lr / "data" / "chunk-000" / "episode_000000.parquet").write_bytes(trunc_pq)
+    res_trunc = validate_lerobot(trunc_lr)
+    assert not res_trunc.passed
+
+    # 3. Corrupted manifest.json (invalid JSON AND invalid UTF-8) -> returns passed=False (no uncaught exceptions!)
+    for label, bad_bytes in [("bad_json", b"{not valid json"), ("bad_utf8", b"\xff\xfe\xfd")]:
+        bad_bundle = tmp_path / f"{label}.actuabundle"
+        with zipfile.ZipFile(bad_bundle, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr("manifest.json", bad_bytes)
+            zf.writestr("scene.actua", b"world {}")
+            zf.writestr("intervention_log.json", b'{"events":[]}')
+            zf.writestr("actions.json", b'{"actions":[]}')
+            zf.writestr("trajectory_hashes.json", b"{}")
+        res_bad = validate_actuabundle(bad_bundle)
+        assert not res_bad.passed, f"{label} must fail cleanly without raising"
+
+    # 4. 1000:1 DEFLATE Zip-Bomb (small compressed file expanding > 64 MiB member cap) -> rejected without OOM!
+    bomb_path = tmp_path / "zip_bomb.actuabundle"
+    zero_payload = b"\x00" * (65 * 1024 * 1024)  # 65 MiB of zeros compresses to ~65 KiB (~1000:1)
+    with zipfile.ZipFile(bomb_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        zf.writestr("scene.actua", b"world {}")
+        zf.writestr("intervention_log.json", b'{"events":[]}')
+        zf.writestr("actions.json", b'{"actions":[]}')
+        zf.writestr("trajectory_hashes.json", b"{}")
+        zf.writestr("vfs/bomb.bin", zero_payload)
+        manifest = {
+            "format": "actuabundle",
+            "format_version": "1.0",
+            "scene_name": "bomb",
+            "seed": 1,
+            "steps": 1,
+            "files": {
+                "scene.actua": hashlib.sha256(b"world {}").hexdigest(),
+                "intervention_log.json": hashlib.sha256(b'{"events":[]}').hexdigest(),
+                "actions.json": hashlib.sha256(b'{"actions":[]}').hexdigest(),
+                "trajectory_hashes.json": hashlib.sha256(b"{}").hexdigest(),
+                "vfs/bomb.bin": "0" * 64,
+            },
+        }
+        zf.writestr("manifest.json", json.dumps(manifest))
+    assert bomb_path.stat().st_size < 256 * 1024, "DEFLATE bomb should be tiny on disk"
+    res_bomb = validate_actuabundle(bomb_path)
+    assert not res_bomb.passed
+    assert any("limit" in e.lower() for e in res_bomb.errors)
+
+    # 5. Extra unsigned ZIP member (`vfs/smuggled.obj` omitted from manifest["files"]) -> rejected!
+    smuggle_path = tmp_path / "smuggled.actuabundle"
+    _make_sample_actuabundle(smuggle_path)
+    with zipfile.ZipFile(smuggle_path, "a", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("vfs/smuggled.obj", b"v 0 0 0\n")
+    res_smuggle = validate_actuabundle(smuggle_path)
+    assert not res_smuggle.passed
+    assert any("unsigned extra archive member" in e.lower() for e in res_smuggle.errors)
+
+
+def test_p2_2_rejects_boolean_for_integer_json_fields(tmp_path: Path) -> None:
+    lr_dir = tmp_path / "lr_bool_int"
+    _make_sample_lerobot(lr_dir, n_frames=6)
+    info_path = lr_dir / "meta" / "info.json"
+    info = json.loads(info_path.read_text(encoding="utf-8"))
+    info["total_episodes"] = True
+    info_path.write_text(json.dumps(info), encoding="utf-8")
+    res = validate_lerobot(lr_dir)
+    assert not res.passed
+    assert any("total_episodes" in e for e in res.errors)
+
+    rlds_dir = tmp_path / "rlds_bool_int"
+    _make_sample_rlds(rlds_dir, n_steps=6)
+    rinfo_path = rlds_dir / "dataset_info.json"
+    rinfo = json.loads(rinfo_path.read_text(encoding="utf-8"))
+    rinfo["total_episodes"] = True
+    rinfo_path.write_text(json.dumps(rinfo), encoding="utf-8")
+    rres = validate_rlds(rlds_dir)
+    assert not rres.passed
+    assert any("total_episodes" in e for e in rres.errors)

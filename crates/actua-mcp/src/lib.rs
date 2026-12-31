@@ -774,7 +774,8 @@ f 3 1 4
         assert_eq!(exp_lr.json["exported"], true);
         assert_eq!(exp_lr.json["format"], "lerobot");
         assert!(exp_lr.json["episode_steps"].as_u64().unwrap() > 0);
-        assert!(exp_lr.json["human_intervention_steps"].as_u64().unwrap() > 0);
+        // Pure object drag_perturb (POLICY_UNDER_PERTURBATION) is not a robot HUMAN_TAKEOVER/HANDOFF_BLENDING step.
+        assert_eq!(exp_lr.json["human_intervention_steps"].as_u64().unwrap(), 0);
         assert_eq!(exp_lr.json["sha256"].as_str().unwrap().len(), 64);
         assert!(lr_dir.join("meta/info.json").exists());
         assert!(lr_dir

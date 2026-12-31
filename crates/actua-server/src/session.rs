@@ -86,6 +86,10 @@ pub struct StudioSession {
     handoff_start_targets: BTreeMap<String, f64>,
     handoff_goal_targets: BTreeMap<String, f64>,
     next_diff_seq: u64,
+    /// Pending `ControlTransition` events per branch flushed on the next `advance_branch`
+    /// so `TimelineStore` and dataset exporters retain exact multi-frame `HUMAN_TAKEOVER`
+    /// and `HANDOFF_BLENDING` state spans.
+    pending_control_transitions: HashMap<String, Vec<InterventionEvent>>,
 }
 
 impl StudioSession {
@@ -181,6 +185,24 @@ impl StudioSession {
             handoff_start_targets: BTreeMap::new(),
             handoff_goal_targets: BTreeMap::new(),
             next_diff_seq: 1,
+            pending_control_transitions: {
+                let mut m = HashMap::new();
+                m.insert(
+                    "main".to_string(),
+                    vec![InterventionEvent {
+                        event_id: 0,
+                        step: 0,
+                        actor: ActorKind::Policy,
+                        kind: InterventionKind::ControlTakeover,
+                        entity: None,
+                        payload: InterventionPayload::ControlTransition {
+                            new_state: ArbiterState::PolicyAutonomous,
+                            reset_action_chunk: false,
+                        },
+                    }],
+                );
+                m
+            },
         })
     }
 
@@ -545,7 +567,8 @@ impl StudioSession {
             }
         };
 
-        let mut tl_events = Vec::with_capacity(sol.actuator_names.len() + 2);
+        let mut tl_events = self.drain_control_transitions(&active, head_step);
+        tl_events.reserve(sol.actuator_names.len() + 2);
         for (aname, &q_val) in sol.actuator_names.iter().zip(sol.q_target.iter()) {
             self.last_human_joint_targets.insert(aname.clone(), q_val);
             tl_events.push(InterventionEvent {
@@ -1073,7 +1096,41 @@ impl StudioSession {
         self.arbiter = next;
         let next_wire = arbiter_to_wire(next);
         self.control_state = next_wire;
+        let branch = self.active_branch_id.clone();
+        let step = self.branch_head_step(&branch);
+        let actor = match next {
+            ArbiterState::HumanTakeover
+            | ArbiterState::HandoffBlending { .. }
+            | ArbiterState::HumanPausedEdit => ActorKind::HumanTeleop,
+            ArbiterState::PolicyUnderPerturbation => ActorKind::HumanViewport,
+            _ => ActorKind::Policy,
+        };
+        self.pending_control_transitions
+            .entry(branch)
+            .or_default()
+            .push(InterventionEvent {
+                event_id: 0,
+                step,
+                actor,
+                kind: InterventionKind::ControlTakeover,
+                entity: None,
+                payload: InterventionPayload::ControlTransition {
+                    new_state: next,
+                    reset_action_chunk,
+                },
+            });
         Ok((prev, next_wire))
+    }
+
+    fn drain_control_transitions(&mut self, branch: &str, step: u64) -> Vec<InterventionEvent> {
+        let mut evs = self
+            .pending_control_transitions
+            .remove(branch)
+            .unwrap_or_default();
+        for ev in &mut evs {
+            ev.step = step;
+        }
+        evs
     }
 
     /// Advance `ArbiterState::step_countdown()` using elapsed wall-clock ms and emit
@@ -1211,7 +1268,8 @@ impl StudioSession {
             self.replay_branch_kernel_to(&branch, head_step)?;
         }
         let extra_steps = target_step - head_step;
-        let mut blend_events = Vec::new();
+        let mut blend_events = self.drain_control_transitions(&branch, head_step);
+        let dt_ms = (self.dt_ns as f64) * 1e-6;
         if let ArbiterState::HandoffBlending {
             remaining_ms,
             total_ms,
@@ -1219,7 +1277,6 @@ impl StudioSession {
         } = self.arbiter
         {
             if !self.handoff_start_targets.is_empty() && !self.handoff_goal_targets.is_empty() {
-                let dt_ms = (self.dt_ns as f64) * 1e-6;
                 let keys: Vec<String> = self.handoff_start_targets.keys().cloned().collect();
                 let start_vec: Vec<f64> =
                     keys.iter().map(|k| self.handoff_start_targets[k]).collect();
@@ -1248,7 +1305,7 @@ impl StudioSession {
                         blend_events.push(InterventionEvent {
                             event_id: 0,
                             step: head_step + s,
-                            actor: ActorKind::Policy,
+                            actor: ActorKind::HumanTeleop,
                             kind: InterventionKind::ActionCmd,
                             entity: None,
                             payload: InterventionPayload::SetControl {
@@ -1270,6 +1327,16 @@ impl StudioSession {
         self.kernels.insert(branch.clone(), kernel);
         res.map_err(|e| e.to_string())?;
         self.branch_step_cursor.insert(branch.clone(), target_step);
+        if matches!(self.arbiter, ArbiterState::HandoffBlending { .. }) {
+            self.arbiter.step_countdown(extra_steps as f64 * dt_ms);
+            self.control_state = arbiter_to_wire(self.arbiter);
+            if self.arbiter == ArbiterState::PolicyAutonomous {
+                self.last_handoff_tick = None;
+            } else {
+                // Keep wall-clock fallback aligned with active sim-time stepping.
+                self.last_handoff_tick = Some(Instant::now());
+            }
+        }
         self.record_active_contacts(&branch);
         Ok(self.build_pose_frame())
     }
@@ -1820,10 +1887,12 @@ impl StudioSession {
                     entity: Some(ent.clone()),
                     payload: ev_payload,
                 };
+                let mut step_evs = self.drain_control_transitions(&active, head_step);
+                step_evs.push(tl_ev);
                 if let Some(mut k) = self.kernels.remove(&active) {
                     if self
                         .store
-                        .advance_branch(&active, 1, vec![tl_ev], &mut k)
+                        .advance_branch(&active, 1, step_evs, &mut k)
                         .is_ok()
                     {
                         self.branch_step_cursor
@@ -1967,10 +2036,12 @@ impl StudioSession {
                         entity: Some(ent.clone()),
                         payload: InterventionPayload::SetPose { pos, quat: quat_mj },
                     };
+                    let mut step_evs = self.drain_control_transitions(&active, head_step);
+                    step_evs.push(tl_ev);
                     if let Some(mut k) = self.kernels.remove(&active) {
                         if self
                             .store
-                            .advance_branch(&active, 1, vec![tl_ev], &mut k)
+                            .advance_branch(&active, 1, step_evs, &mut k)
                             .is_ok()
                         {
                             self.branch_step_cursor
@@ -2038,10 +2109,12 @@ impl StudioSession {
                         entity: Some(ent.clone()),
                         payload: ip,
                     };
+                    let mut step_evs = self.drain_control_transitions(&active, head_step);
+                    step_evs.push(tl_ev);
                     if let Some(mut k) = self.kernels.remove(&active) {
                         if self
                             .store
-                            .advance_branch(&active, 1, vec![tl_ev], &mut k)
+                            .advance_branch(&active, 1, step_evs, &mut k)
                             .is_ok()
                         {
                             self.branch_step_cursor

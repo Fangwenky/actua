@@ -105,12 +105,14 @@ pub fn write_parquet_bytes(columns: &[ParquetColumn]) -> Result<Vec<u8>, String>
     let mut out = Vec::with_capacity(4096);
     out.extend_from_slice(PARQUET_MAGIC);
 
+    let col_count_i32 = i32::try_from(columns.len())
+        .map_err(|_| "Parquet column count exceeds i32::MAX".to_string())?;
     let mut schema_elems: Vec<Vec<u8>> = Vec::with_capacity(columns.len() * 3 + 1);
     schema_elems.push(encode_schema_element(
         "schema",
         None,
         None,
-        Some(columns.len() as i32),
+        Some(col_count_i32),
         None,
     ));
 
@@ -197,7 +199,10 @@ pub fn write_parquet_bytes(columns: &[ParquetColumn]) -> Result<Vec<u8>, String>
                 let mut payload = Vec::new();
                 for s in values {
                     let b = s.as_bytes();
-                    payload.extend_from_slice(&(b.len() as u32).to_le_bytes());
+                    let b_len = u32::try_from(b.len()).map_err(|_| {
+                        format!("Parquet string in column '{name}' exceeds u32::MAX bytes")
+                    })?;
+                    payload.extend_from_slice(&b_len.to_le_bytes());
                     payload.extend_from_slice(b);
                 }
                 (
@@ -255,11 +260,17 @@ pub fn write_parquet_bytes(columns: &[ParquetColumn]) -> Result<Vec<u8>, String>
                 }
                 let rep_rle = encode_rle_bitwidth1(&rep_levels);
                 let def_rle = encode_rle_bitwidth1(&def_levels);
+                let rep_len = u32::try_from(rep_rle.len()).map_err(|_| {
+                    format!("Parquet rep_levels in '{name}' exceeds u32::MAX bytes")
+                })?;
+                let def_len = u32::try_from(def_rle.len()).map_err(|_| {
+                    format!("Parquet def_levels in '{name}' exceeds u32::MAX bytes")
+                })?;
                 let mut payload =
                     Vec::with_capacity(4 + rep_rle.len() + 4 + def_rle.len() + raw_vals.len());
-                payload.extend_from_slice(&(rep_rle.len() as u32).to_le_bytes());
+                payload.extend_from_slice(&rep_len.to_le_bytes());
                 payload.extend_from_slice(&rep_rle);
-                payload.extend_from_slice(&(def_rle.len() as u32).to_le_bytes());
+                payload.extend_from_slice(&def_len.to_le_bytes());
                 payload.extend_from_slice(&def_rle);
                 payload.extend_from_slice(&raw_vals);
 
@@ -273,7 +284,11 @@ pub fn write_parquet_bytes(columns: &[ParquetColumn]) -> Result<Vec<u8>, String>
             }
         };
 
-        let page_header = encode_data_page_header(num_values as i32, page_payload.len() as i32);
+        let num_values_i32 = i32::try_from(num_values)
+            .map_err(|_| "Parquet page num_values exceeds i32::MAX".to_string())?;
+        let payload_len_i32 = i32::try_from(page_payload.len())
+            .map_err(|_| "Parquet page payload exceeds i32::MAX bytes".to_string())?;
+        let page_header = encode_data_page_header(num_values_i32, payload_len_i32);
         let chunk_total_size = (page_header.len() + page_payload.len()) as i64;
         out.extend_from_slice(&page_header);
         out.extend_from_slice(&page_payload);
