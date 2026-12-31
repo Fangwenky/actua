@@ -1,0 +1,60 @@
+# Actua DSL v0.1 GBNF Grammar (llama.cpp compatible)
+# Copyright 2026 Actua Contributors - SPDX-License-Identifier: Apache-2.0
+
+root          ::= ws (statement ws)*
+statement     ::= world-stmt | param-stmt | joint-stmt | goal-stmt | assert-stmt | entity-stmt
+
+world-stmt    ::= "world" ws "{" ws (kv-pair ws)* "}"
+kv-pair       ::= ident ws ":" ws expr (ws ("," | ";"))?
+
+param-stmt    ::= "param" ws ident ws "=" ws expr (ws "range" ws "(" ws expr ws ".." ws expr ws ")")?
+
+entity-stmt   ::= ident ws "=" ws primitive (ws "|" ws modifier)*
+
+primitive     ::= prim-name ws "(" ws arg-list? ws ")"
+prim-name     ::= "plane" | "box" | "sphere" | "cyl" | "ramp" | "mesh" | "robot" | "camera" | "region_circle" | "region_box"
+
+modifier      ::= "static"
+                | "fixed"
+                | mod-name ws "(" ws arg-list? ws ")"
+mod-name      ::= "mat" | "mass" | "collider" | "at" | "on" | "offset" | "rot" | "facing" | "mount" | "vel" | "pose" | "actuator" | "probe"
+
+joint-stmt    ::= "joint" ws ident ws ":" ws joint-type ws "(" ws arg-list ws ")"
+joint-type    ::= "hinge" | "slide" | "ball" | "free" | "fixed"
+
+goal-stmt     ::= "goal" ws ident ws ":" ws expr (ws "hold" ws "(" ws expr ws ")")?
+assert-stmt   ::= "assert" ws ident ws ":" ws expr
+
+arg-list      ::= arg (ws "," ws arg)* (ws ",")?
+arg           ::= ident ws "=" ws expr | expr
+
+expr          ::= or-expr
+or-expr       ::= and-expr (ws "or" ws and-expr)*
+and-expr      ::= cmp-expr (ws "and" ws cmp-expr)*
+cmp-expr      ::= add-expr (ws cmp-op ws add-expr)?
+cmp-op        ::= "<=" | ">=" | "==" | "!=" | "<" | ">"
+add-expr      ::= mul-expr (ws ("+" | "-") ws mul-expr)*
+mul-expr      ::= unary-expr (ws ("*" | "/") ws unary-expr)*
+unary-expr    ::= ("+" | "-") ws unary-expr | primary
+
+primary       ::= number-unit
+                | string
+                | "true" | "false"
+                | list-lit
+                | tuple-or-paren
+                | call-or-path
+
+call-or-path  ::= path (ws "(" ws arg-list? ws ")")?
+path          ::= ident ("." ident)*
+tuple-or-paren ::= "(" ws expr (ws "," ws expr)* (ws ",")? ws ")"
+list-lit      ::= "[" ws (expr (ws "," ws expr)* (ws ",")?)? ws "]"
+
+number-unit   ::= number (unit-suffix | ws compound-unit)?
+number        ::= [0-9]+ ("." [0-9]+)? ([eE] [+-]? [0-9]+)?
+unit-suffix   ::= "mm" | "cm" | "m" | "in" | "kg" | "g" | "ms" | "s" | "deg" | "rad" | "Hz" | "N"
+compound-unit ::= "m/s^2" | "m/s" | "rad/s" | "kg/m^3" | "N*m" | "deg/s"
+
+string        ::= "\"" ([^"\\] | "\\" .)* "\""
+ident         ::= [a-zA-Z_] [a-zA-Z0-9_]*
+
+ws            ::= ([ \t\r\n] | "#" [^\n]*)*

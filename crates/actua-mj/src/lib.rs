@@ -1,0 +1,1242 @@
+// Copyright 2026 Actua Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! MuJoCo 4.2.x implementation of `actua_kernel::SimKernel`.
+//!
+//! Features:
+//! - Real MuJoCo 4.2.x execution via pure Apache-2.0 `actua-mujoco-sys`.
+//! - Sub-10us in-place perturbations (`xfrc_applied`, `geom_friction`, `body_mass`,
+//!   `qpos`/`qvel`, `ctrl`, `eq_active`) without recompilation.
+//! - Dynamic structural scene edits via `mjSpec` + `mj_recompile`, preserving
+//!   existing bodies' simulation state while maintaining stable `EntityHandle`s.
+//! - Full deterministic state capture & bit-exact restoration via
+//!   `mj_getState` / `mj_setState` (`mjSTATE_INTEGRATION`).
+
+pub mod mjcf;
+
+use actua_kernel::{
+    BodyState, ContactRecord, EnergySnapshot, EntityHandle, GeometryPrimitive, KernelError,
+    KernelProvenance, Perturbation, SceneSpec, SimKernel, SimStateBlob, StaticStabilityReport,
+    StructuralOp,
+};
+use actua_mujoco_sys as sys;
+use glam::{DQuat, DVec3};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::ffi::{CStr, CString};
+use std::ptr;
+
+/// Native MuJoCo 4.2.x simulation kernel.
+pub struct MuJoCoKernel {
+    spec: *mut sys::mjSpec,
+    model: *mut sys::mjModel,
+    data: *mut sys::mjData,
+    vfs: *mut sys::mjVFS,
+    scene: SceneSpec,
+
+    // Stable semantic handle maps (survive mj_recompile index shifts)
+    next_handle: u32,
+    body_name_to_handle: HashMap<String, EntityHandle>,
+    body_handle_to_name: HashMap<EntityHandle, String>,
+    body_handle_to_id: HashMap<EntityHandle, i32>,
+    body_id_to_name: Vec<String>,
+
+    geom_name_to_handle: HashMap<String, EntityHandle>,
+    geom_handle_to_name: HashMap<EntityHandle, String>,
+    geom_handle_to_id: HashMap<EntityHandle, i32>,
+    geom_id_to_name: Vec<String>,
+
+    joint_name_to_handle: HashMap<String, EntityHandle>,
+    joint_handle_to_name: HashMap<EntityHandle, String>,
+    joint_handle_to_id: HashMap<EntityHandle, i32>,
+
+    act_name_to_handle: HashMap<String, EntityHandle>,
+    act_handle_to_name: HashMap<EntityHandle, String>,
+    act_handle_to_id: HashMap<EntityHandle, i32>,
+}
+
+// Safety: MuJoCoKernel exclusively owns its mjSpec/mjModel/mjData/mjVFS pointers.
+unsafe impl Send for MuJoCoKernel {}
+
+impl Drop for MuJoCoKernel {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.data.is_null() {
+                sys::mj_deleteData(self.data);
+            }
+            if !self.model.is_null() {
+                sys::mj_deleteModel(self.model);
+            }
+            if !self.spec.is_null() {
+                sys::mj_deleteSpec(self.spec);
+            }
+            if !self.vfs.is_null() {
+                sys::actua_mj_vfs_destroy(self.vfs);
+            }
+        }
+    }
+}
+
+impl MuJoCoKernel {
+    /// Compile a `SceneSpec` into a live MuJoCo 4.2.x simulation kernel.
+    pub fn from_scene(scene: &SceneSpec) -> Result<Self, KernelError> {
+        let xml = mjcf::scene_to_mjcf(scene);
+        let mut kernel = Self::from_mjcf_with_scene(&xml, scene.clone())?;
+        kernel.apply_initial_velocities_and_joints()?;
+        kernel.forward()?;
+        Ok(kernel)
+    }
+
+    /// Compile raw MJCF XML directly into a live `MuJoCoKernel`.
+    pub fn from_mjcf(xml: &str) -> Result<Self, KernelError> {
+        Self::from_mjcf_with_scene(xml, SceneSpec::default())
+    }
+
+    fn from_mjcf_with_scene(xml: &str, scene: SceneSpec) -> Result<Self, KernelError> {
+        let c_xml = CString::new(xml)
+            .map_err(|e| KernelError::Compile(format!("MJCF contains interior NUL: {e}")))?;
+
+        unsafe {
+            let vfs = sys::actua_mj_vfs_create();
+            let mut err_buf = [0i8; 2048];
+            let spec = sys::mj_parseXMLString(
+                c_xml.as_ptr(),
+                vfs,
+                err_buf.as_mut_ptr(),
+                err_buf.len() as i32,
+            );
+            if spec.is_null() {
+                let msg = CStr::from_ptr(err_buf.as_ptr())
+                    .to_string_lossy()
+                    .into_owned();
+                sys::actua_mj_vfs_destroy(vfs);
+                return Err(KernelError::Compile(format!("mj_parseXMLString: {msg}")));
+            }
+
+            let model = sys::mj_compile(spec, vfs);
+            if model.is_null() {
+                let err_ptr = sys::mjs_getError(spec);
+                let msg = if err_ptr.is_null() {
+                    "unknown mj_compile error".to_string()
+                } else {
+                    CStr::from_ptr(err_ptr).to_string_lossy().into_owned()
+                };
+                sys::mj_deleteSpec(spec);
+                sys::actua_mj_vfs_destroy(vfs);
+                return Err(KernelError::Compile(format!("mj_compile: {msg}")));
+            }
+
+            let data = sys::mj_makeData(model);
+            if data.is_null() {
+                sys::mj_deleteModel(model);
+                sys::mj_deleteSpec(spec);
+                sys::actua_mj_vfs_destroy(vfs);
+                return Err(KernelError::Compile(
+                    "mj_makeData returned null".to_string(),
+                ));
+            }
+
+            let mut kernel = Self {
+                spec,
+                model,
+                data,
+                vfs,
+                scene,
+                next_handle: 1,
+                body_name_to_handle: HashMap::new(),
+                body_handle_to_name: HashMap::new(),
+                body_handle_to_id: HashMap::new(),
+                body_id_to_name: Vec::new(),
+                geom_name_to_handle: HashMap::new(),
+                geom_handle_to_name: HashMap::new(),
+                geom_handle_to_id: HashMap::new(),
+                geom_id_to_name: Vec::new(),
+                joint_name_to_handle: HashMap::new(),
+                joint_handle_to_name: HashMap::new(),
+                joint_handle_to_id: HashMap::new(),
+                act_name_to_handle: HashMap::new(),
+                act_handle_to_name: HashMap::new(),
+                act_handle_to_id: HashMap::new(),
+            };
+            kernel.rebuild_name_tables();
+            Ok(kernel)
+        }
+    }
+
+    fn alloc_handle(&mut self) -> EntityHandle {
+        let h = EntityHandle(self.next_handle);
+        self.next_handle += 1;
+        h
+    }
+
+    fn rebuild_name_tables(&mut self) {
+        unsafe {
+            let nbody = sys::actua_mj_model_nbody(self.model) as usize;
+            self.body_id_to_name = Vec::with_capacity(nbody);
+            self.body_handle_to_id.clear();
+            for id in 0..nbody {
+                let ptr = sys::mj_id2name(self.model, sys::mjOBJ_BODY, id as i32);
+                let name = if ptr.is_null() {
+                    format!("body_{id}")
+                } else {
+                    CStr::from_ptr(ptr).to_string_lossy().into_owned()
+                };
+                let handle = if let Some(&h) = self.body_name_to_handle.get(&name) {
+                    h
+                } else {
+                    let h = self.alloc_handle();
+                    self.body_name_to_handle.insert(name.clone(), h);
+                    self.body_handle_to_name.insert(h, name.clone());
+                    h
+                };
+                self.body_handle_to_id.insert(handle, id as i32);
+                self.body_id_to_name.push(name);
+            }
+
+            let ngeom = sys::actua_mj_model_ngeom(self.model) as usize;
+            self.geom_id_to_name = Vec::with_capacity(ngeom);
+            self.geom_handle_to_id.clear();
+            for id in 0..ngeom {
+                let ptr = sys::mj_id2name(self.model, sys::mjOBJ_GEOM, id as i32);
+                let name = if ptr.is_null() {
+                    format!("geom_{id}")
+                } else {
+                    CStr::from_ptr(ptr).to_string_lossy().into_owned()
+                };
+                let handle = if let Some(&h) = self.geom_name_to_handle.get(&name) {
+                    h
+                } else {
+                    let h = self.alloc_handle();
+                    self.geom_name_to_handle.insert(name.clone(), h);
+                    self.geom_handle_to_name.insert(h, name.clone());
+                    h
+                };
+                self.geom_handle_to_id.insert(handle, id as i32);
+                self.geom_id_to_name.push(name);
+            }
+
+            let njnt = sys::actua_mj_model_njnt(self.model) as usize;
+            self.joint_handle_to_id.clear();
+            for id in 0..njnt {
+                let ptr = sys::mj_id2name(self.model, sys::mjOBJ_JOINT, id as i32);
+                if ptr.is_null() {
+                    continue;
+                }
+                let name = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+                let handle = if let Some(&h) = self.joint_name_to_handle.get(&name) {
+                    h
+                } else {
+                    let h = self.alloc_handle();
+                    self.joint_name_to_handle.insert(name.clone(), h);
+                    self.joint_handle_to_name.insert(h, name.clone());
+                    h
+                };
+                self.joint_handle_to_id.insert(handle, id as i32);
+            }
+
+            let nu = sys::actua_mj_model_nu(self.model) as usize;
+            self.act_handle_to_id.clear();
+            for id in 0..nu {
+                let ptr = sys::mj_id2name(self.model, sys::mjOBJ_ACTUATOR, id as i32);
+                if ptr.is_null() {
+                    continue;
+                }
+                let name = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+                let handle = if let Some(&h) = self.act_name_to_handle.get(&name) {
+                    h
+                } else {
+                    let h = self.alloc_handle();
+                    self.act_name_to_handle.insert(name.clone(), h);
+                    self.act_handle_to_name.insert(h, name.clone());
+                    h
+                };
+                self.act_handle_to_id.insert(handle, id as i32);
+            }
+        }
+    }
+
+    fn apply_initial_velocities_and_joints(&mut self) -> Result<(), KernelError> {
+        let updates: Vec<(EntityHandle, [f64; 3], [f64; 3])> = self
+            .scene
+            .entities
+            .iter()
+            .filter(|e| {
+                !e.is_static && (e.initial_vel != [0.0; 3] || e.initial_ang_vel != [0.0; 3])
+            })
+            .filter_map(|e| {
+                self.resolve_body(&e.name)
+                    .map(|h| (h, e.initial_vel, e.initial_ang_vel))
+            })
+            .collect();
+
+        for (body, lin_vel, ang_vel) in updates {
+            self.apply_perturbation(&Perturbation::SetBodyVelocity {
+                body,
+                lin_vel,
+                ang_vel,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn body_free_joint_addrs(&self, body_id: i32) -> Option<(usize, usize)> {
+        unsafe {
+            let nbody = sys::actua_mj_model_nbody(self.model);
+            if body_id < 0 || body_id >= nbody {
+                return None;
+            }
+            let jntnum = *sys::actua_mj_model_body_jntnum(self.model).add(body_id as usize);
+            if jntnum <= 0 {
+                return None;
+            }
+            let jntadr = *sys::actua_mj_model_body_jntadr(self.model).add(body_id as usize);
+            let jtype = *sys::actua_mj_model_jnt_type(self.model).add(jntadr as usize);
+            if jtype != sys::mjJNT_FREE {
+                return None;
+            }
+            let qpos_adr = *sys::actua_mj_model_jnt_qposadr(self.model).add(jntadr as usize);
+            let dof_adr = *sys::actua_mj_model_jnt_dofadr(self.model).add(jntadr as usize);
+            Some((qpos_adr as usize, dof_adr as usize))
+        }
+    }
+}
+
+impl SimKernel for MuJoCoKernel {
+    fn provenance(&self) -> KernelProvenance {
+        let ver = sys::mujoco_version_string();
+        let platform_tag = format!(
+            "{}-{}-mj{}",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            ver
+        );
+        let mut h = Sha256::new();
+        h.update(b"actua-mj-abi-v1:");
+        h.update(platform_tag.as_bytes());
+        KernelProvenance {
+            engine: "mujoco".to_string(),
+            version: ver,
+            platform_tag,
+            abi_hash: h.finalize().into(),
+        }
+    }
+
+    fn step(&mut self) -> Result<(), KernelError> {
+        unsafe {
+            sys::mj_step(self.model, self.data);
+        }
+        if self.has_non_finite_state() {
+            return Err(KernelError::Diverged(
+                "non-finite values in qpos/qvel/qacc after mj_step".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn forward(&mut self) -> Result<(), KernelError> {
+        unsafe {
+            sys::mj_forward(self.model, self.data);
+            sys::mj_energyPos(self.model, self.data);
+            sys::mj_energyVel(self.model, self.data);
+        }
+        Ok(())
+    }
+
+    fn sim_time(&self) -> f64 {
+        unsafe { sys::actua_mj_data_time(self.data) }
+    }
+
+    fn dt(&self) -> f64 {
+        unsafe { sys::actua_mj_model_timestep(self.model) }
+    }
+
+    fn nq(&self) -> usize {
+        unsafe { sys::actua_mj_model_nq(self.model) as usize }
+    }
+
+    fn nv(&self) -> usize {
+        unsafe { sys::actua_mj_model_nv(self.model) as usize }
+    }
+
+    fn nbody(&self) -> usize {
+        unsafe { sys::actua_mj_model_nbody(self.model) as usize }
+    }
+
+    fn ngeom(&self) -> usize {
+        unsafe { sys::actua_mj_model_ngeom(self.model) as usize }
+    }
+
+    fn nu(&self) -> usize {
+        unsafe { sys::actua_mj_model_nu(self.model) as usize }
+    }
+
+    fn resolve_body(&self, name: &str) -> Option<EntityHandle> {
+        self.body_name_to_handle.get(name).copied()
+    }
+
+    fn resolve_geom(&self, name: &str) -> Option<EntityHandle> {
+        self.geom_name_to_handle
+            .get(name)
+            .or_else(|| self.geom_name_to_handle.get(&format!("{name}_geom")))
+            .copied()
+    }
+
+    fn resolve_joint(&self, name: &str) -> Option<EntityHandle> {
+        self.joint_name_to_handle.get(name).copied()
+    }
+
+    fn resolve_actuator(&self, name: &str) -> Option<EntityHandle> {
+        self.act_name_to_handle
+            .get(name)
+            .or_else(|| self.act_name_to_handle.get(&format!("{name}_act")))
+            .copied()
+    }
+
+    #[inline]
+    fn apply_perturbation(&mut self, perturbation: &Perturbation) -> Result<(), KernelError> {
+        match perturbation {
+            Perturbation::ApplyWrench {
+                body,
+                force,
+                torque,
+            } => {
+                let &bid = self
+                    .body_handle_to_id
+                    .get(body)
+                    .ok_or_else(|| KernelError::InvalidHandle(format!("body {body:?}")))?;
+                unsafe {
+                    let base = sys::actua_mj_data_xfrc_applied(self.data).add((bid as usize) * 6);
+                    *base.add(0) = force[0];
+                    *base.add(1) = force[1];
+                    *base.add(2) = force[2];
+                    *base.add(3) = torque[0];
+                    *base.add(4) = torque[1];
+                    *base.add(5) = torque[2];
+                }
+            }
+            Perturbation::ClearWrench { body } => {
+                let &bid = self
+                    .body_handle_to_id
+                    .get(body)
+                    .ok_or_else(|| KernelError::InvalidHandle(format!("body {body:?}")))?;
+                unsafe {
+                    let base = sys::actua_mj_data_xfrc_applied(self.data).add((bid as usize) * 6);
+                    for i in 0..6 {
+                        *base.add(i) = 0.0;
+                    }
+                }
+            }
+            Perturbation::SetGeomFriction { geom, friction } => {
+                let &gid = self
+                    .geom_handle_to_id
+                    .get(geom)
+                    .ok_or_else(|| KernelError::InvalidHandle(format!("geom {geom:?}")))?;
+                unsafe {
+                    let base =
+                        sys::actua_mj_model_geom_friction(self.model).add((gid as usize) * 3);
+                    *base.add(0) = friction[0];
+                    *base.add(1) = friction[1];
+                    *base.add(2) = friction[2];
+                }
+            }
+            Perturbation::SetBodyMass { body, mass_kg } => {
+                if !mass_kg.is_finite() || *mass_kg <= 0.0 {
+                    return Err(KernelError::Backend(format!(
+                        "invalid mass perturbation: {mass_kg}"
+                    )));
+                }
+                let &bid = self
+                    .body_handle_to_id
+                    .get(body)
+                    .ok_or_else(|| KernelError::InvalidHandle(format!("body {body:?}")))?;
+                unsafe {
+                    let mass_ptr = sys::actua_mj_model_body_mass(self.model).add(bid as usize);
+                    let old_mass = *mass_ptr;
+                    let scale = if old_mass > 1e-12 {
+                        *mass_kg / old_mass
+                    } else {
+                        1.0
+                    };
+                    *mass_ptr = *mass_kg;
+                    let inert_ptr =
+                        sys::actua_mj_model_body_inertia(self.model).add((bid as usize) * 3);
+                    *inert_ptr.add(0) *= scale;
+                    *inert_ptr.add(1) *= scale;
+                    *inert_ptr.add(2) *= scale;
+                    sys::mj_setConst(self.model, self.data);
+                }
+            }
+            Perturbation::SetBodyPose { body, pos, quat } => {
+                let &bid = self
+                    .body_handle_to_id
+                    .get(body)
+                    .ok_or_else(|| KernelError::InvalidHandle(format!("body {body:?}")))?;
+                let (qpos_adr, _) = self.body_free_joint_addrs(bid).ok_or_else(|| {
+                    KernelError::InvalidHandle(format!("body {bid} has no free joint"))
+                })?;
+                unsafe {
+                    let qpos = sys::actua_mj_data_qpos(self.data).add(qpos_adr);
+                    *qpos.add(0) = pos[0];
+                    *qpos.add(1) = pos[1];
+                    *qpos.add(2) = pos[2];
+                    *qpos.add(3) = quat[0];
+                    *qpos.add(4) = quat[1];
+                    *qpos.add(5) = quat[2];
+                    *qpos.add(6) = quat[3];
+                    sys::mj_kinematics(self.model, self.data);
+                }
+            }
+            Perturbation::SetBodyVelocity {
+                body,
+                lin_vel,
+                ang_vel,
+            } => {
+                let &bid = self
+                    .body_handle_to_id
+                    .get(body)
+                    .ok_or_else(|| KernelError::InvalidHandle(format!("body {body:?}")))?;
+                let (_, dof_adr) = self.body_free_joint_addrs(bid).ok_or_else(|| {
+                    KernelError::InvalidHandle(format!("body {bid} has no free joint"))
+                })?;
+                unsafe {
+                    let qvel = sys::actua_mj_data_qvel(self.data).add(dof_adr);
+                    *qvel.add(0) = lin_vel[0];
+                    *qvel.add(1) = lin_vel[1];
+                    *qvel.add(2) = lin_vel[2];
+                    *qvel.add(3) = ang_vel[0];
+                    *qvel.add(4) = ang_vel[1];
+                    *qvel.add(5) = ang_vel[2];
+                }
+            }
+            Perturbation::SetEqualityActive { equality, active } => unsafe {
+                let ok = sys::actua_mj_data_set_eq_active(
+                    self.data,
+                    self.model,
+                    equality.0 as i32,
+                    i32::from(*active),
+                );
+                if ok == 0 {
+                    return Err(KernelError::InvalidHandle(format!("equality {equality:?}")));
+                }
+            },
+            Perturbation::SetControl { actuator, value } => {
+                let &aid = self
+                    .act_handle_to_id
+                    .get(actuator)
+                    .ok_or_else(|| KernelError::InvalidHandle(format!("actuator {actuator:?}")))?;
+                unsafe {
+                    *sys::actua_mj_data_ctrl(self.data).add(aid as usize) = *value;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_structural_edit(&mut self, op: StructuralOp) -> Result<(), KernelError> {
+        unsafe {
+            match op {
+                StructuralOp::AddEntity(entity) => {
+                    let world_c = CString::new("world").unwrap();
+                    let world = sys::mjs_findBody(self.spec, world_c.as_ptr());
+                    if world.is_null() {
+                        return Err(KernelError::Recompile(
+                            "world body not found in mjSpec".into(),
+                        ));
+                    }
+                    let body = sys::mjs_addBody(world, ptr::null());
+                    if body.is_null() {
+                        return Err(KernelError::Recompile("mjs_addBody failed".into()));
+                    }
+                    let bname = CString::new(entity.name.as_str())
+                        .map_err(|e| KernelError::Recompile(e.to_string()))?;
+                    sys::mjs_setName(sys::actua_mjs_body_element(body), bname.as_ptr());
+                    sys::actua_mjs_body_set_pose(
+                        body,
+                        entity.pose.pos.as_ptr(),
+                        entity.pose.quat.as_ptr(),
+                    );
+
+                    if !entity.is_static {
+                        let jnt = sys::mjs_addJoint(body, ptr::null());
+                        let jname = CString::new(format!("{}_free", entity.name)).unwrap();
+                        sys::mjs_setName(sys::actua_mjs_joint_element(jnt), jname.as_ptr());
+                        sys::actua_mjs_joint_set_type(jnt, sys::mjJNT_FREE);
+                    }
+
+                    let (gtype, size) = match entity.primitive {
+                        GeometryPrimitive::Box { size } => (
+                            sys::mjGEOM_BOX,
+                            [size[0] * 0.5, size[1] * 0.5, size[2] * 0.5],
+                        ),
+                        GeometryPrimitive::Sphere { radius } => {
+                            (sys::mjGEOM_SPHERE, [radius, 0.0, 0.0])
+                        }
+                        GeometryPrimitive::Cylinder { radius, height } => {
+                            (sys::mjGEOM_CYLINDER, [radius, height * 0.5, 0.0])
+                        }
+                        _ => {
+                            return Err(KernelError::Recompile(
+                                "structural AddEntity supports Box/Sphere/Cylinder primitives"
+                                    .into(),
+                            ));
+                        }
+                    };
+                    let geom = sys::mjs_addGeom(body, ptr::null());
+                    let gname = CString::new(format!("{}_geom", entity.name)).unwrap();
+                    sys::mjs_setName(sys::actua_mjs_geom_element(geom), gname.as_ptr());
+                    let friction = [
+                        entity.material.mu_slide,
+                        entity.material.mu_spin,
+                        entity.material.mu_roll,
+                    ];
+                    sys::actua_mjs_geom_configure(
+                        geom,
+                        gtype,
+                        size.as_ptr(),
+                        friction.as_ptr(),
+                        entity.material.density_kg_m3,
+                        entity.mass_override.unwrap_or(0.0),
+                        entity.material.rgba.as_ptr(),
+                    );
+                    self.scene.entities.push(*entity);
+                }
+                StructuralOp::RemoveEntity { name } => {
+                    let cname = CString::new(name.as_str())
+                        .map_err(|e| KernelError::Recompile(e.to_string()))?;
+                    let body = sys::mjs_findBody(self.spec, cname.as_ptr());
+                    if body.is_null() {
+                        return Err(KernelError::InvalidHandle(format!("body '{name}'")));
+                    }
+                    let rc = sys::mjs_delete(self.spec, sys::actua_mjs_body_element(body));
+                    if rc != 0 {
+                        return Err(KernelError::Recompile(format!(
+                            "mjs_delete failed for '{name}' (rc={rc})"
+                        )));
+                    }
+                    self.scene.entities.retain(|e| e.name != name);
+                }
+                StructuralOp::UpdateGeomSize { name, size } => {
+                    let gname = if name.ends_with("_geom") {
+                        name.clone()
+                    } else {
+                        format!("{name}_geom")
+                    };
+                    let cname = CString::new(gname.as_str())
+                        .map_err(|e| KernelError::Recompile(e.to_string()))?;
+                    let elem = sys::mjs_findElement(self.spec, sys::mjOBJ_GEOM, cname.as_ptr());
+                    if elem.is_null() {
+                        return Err(KernelError::InvalidHandle(format!("geom '{gname}'")));
+                    }
+                    let geom = sys::mjs_asGeom(elem);
+                    sys::actua_mjs_geom_set_size(geom, size.as_ptr());
+                }
+            }
+
+            let rc = sys::mj_recompile(self.spec, self.vfs, self.model, self.data);
+            if rc != 0 {
+                let err_ptr = sys::mjs_getError(self.spec);
+                let msg = if err_ptr.is_null() {
+                    format!("mj_recompile returned {rc}")
+                } else {
+                    CStr::from_ptr(err_ptr).to_string_lossy().into_owned()
+                };
+                return Err(KernelError::Recompile(msg));
+            }
+        }
+        self.rebuild_name_tables();
+        self.forward()?;
+        Ok(())
+    }
+
+    fn capture_state(&self) -> Result<SimStateBlob, KernelError> {
+        unsafe {
+            let sig = sys::mjSTATE_INTEGRATION;
+            let len = sys::mj_stateSize(self.model, sig) as usize;
+            let mut buf = vec![0.0f64; len];
+            sys::mj_getState(self.model, self.data, buf.as_mut_ptr(), sig);
+            let mut bytes = Vec::with_capacity(len * 8);
+            for v in buf {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(SimStateBlob { bytes })
+        }
+    }
+
+    fn restore_state(&mut self, state: &SimStateBlob) -> Result<(), KernelError> {
+        unsafe {
+            let sig = sys::mjSTATE_INTEGRATION;
+            let len = sys::mj_stateSize(self.model, sig) as usize;
+            let expected = len * 8;
+            if state.bytes.len() != expected {
+                return Err(KernelError::StateSizeMismatch {
+                    expected,
+                    actual: state.bytes.len(),
+                });
+            }
+            let mut buf = Vec::with_capacity(len);
+            for chunk in state.bytes.chunks_exact(8) {
+                buf.push(f64::from_le_bytes(chunk.try_into().unwrap()));
+            }
+            sys::mj_setState(self.model, self.data, buf.as_ptr(), sig);
+            sys::mj_forward(self.model, self.data);
+            sys::mj_energyPos(self.model, self.data);
+            sys::mj_energyVel(self.model, self.data);
+            Ok(())
+        }
+    }
+
+    fn body_states(&self) -> Vec<BodyState> {
+        let n = self.nbody();
+        let mut out = Vec::with_capacity(n.saturating_sub(1));
+        unsafe {
+            let xpos = sys::actua_mj_data_xpos(self.data);
+            let xquat = sys::actua_mj_data_xquat(self.data);
+            let xipos = sys::actua_mj_data_xipos(self.data);
+            let cvel = sys::actua_mj_data_cvel(self.data);
+            let masses = sys::actua_mj_model_body_mass(self.model);
+
+            for (id, body_name) in self.body_id_to_name.iter().enumerate().take(n).skip(1) {
+                let name = body_name.clone();
+                let pos = [
+                    *xpos.add(id * 3),
+                    *xpos.add(id * 3 + 1),
+                    *xpos.add(id * 3 + 2),
+                ];
+                let quat = [
+                    *xquat.add(id * 4),
+                    *xquat.add(id * 4 + 1),
+                    *xquat.add(id * 4 + 2),
+                    *xquat.add(id * 4 + 3),
+                ];
+                let com = [
+                    *xipos.add(id * 3),
+                    *xipos.add(id * 3 + 1),
+                    *xipos.add(id * 3 + 2),
+                ];
+                // MuJoCo cvel is [rot(3), lin(3)] in world-aligned CoM frame
+                let ang_vel = [
+                    *cvel.add(id * 6),
+                    *cvel.add(id * 6 + 1),
+                    *cvel.add(id * 6 + 2),
+                ];
+                let lin_vel = [
+                    *cvel.add(id * 6 + 3),
+                    *cvel.add(id * 6 + 4),
+                    *cvel.add(id * 6 + 5),
+                ];
+                let dq = DQuat::from_xyzw(quat[1], quat[2], quat[3], quat[0]).normalize();
+                let up_world = (dq * DVec3::Z).to_array();
+                let mass_kg = *masses.add(id);
+
+                out.push(BodyState {
+                    name,
+                    pos,
+                    quat,
+                    lin_vel,
+                    ang_vel,
+                    mass_kg,
+                    com,
+                    up_world,
+                });
+            }
+        }
+        out
+    }
+
+    fn body_state(&self, name: &str) -> Option<BodyState> {
+        let handle = self.resolve_body(name)?;
+        let &id = self.body_handle_to_id.get(&handle)?;
+        if id <= 0 {
+            return None;
+        }
+        self.body_states().into_iter().nth((id - 1) as usize)
+    }
+
+    fn contacts(&self) -> Vec<ContactRecord> {
+        unsafe {
+            let ncon = sys::actua_mj_data_ncon(self.data);
+            let geom_bodyid = sys::actua_mj_model_geom_bodyid(self.model);
+            let mut out = Vec::with_capacity(ncon.max(0) as usize);
+            let mut raw = sys::ActuaMjContact::default();
+            for i in 0..ncon {
+                if sys::actua_mj_data_get_contact(self.data, i, &mut raw) == 0 {
+                    continue;
+                }
+                let mut wrench = [0.0f64; 6];
+                if raw.exclude == 0 {
+                    sys::mj_contactForce(self.model, self.data, i, wrench.as_mut_ptr());
+                }
+                let g1 = raw.geom1 as usize;
+                let g2 = raw.geom2 as usize;
+                let geom_a = self
+                    .geom_id_to_name
+                    .get(g1)
+                    .cloned()
+                    .unwrap_or_else(|| format!("geom_{g1}"));
+                let geom_b = self
+                    .geom_id_to_name
+                    .get(g2)
+                    .cloned()
+                    .unwrap_or_else(|| format!("geom_{g2}"));
+                let b1 = *geom_bodyid.add(g1) as usize;
+                let b2 = *geom_bodyid.add(g2) as usize;
+                let body_a = if b1 == 0 {
+                    geom_a.clone()
+                } else {
+                    self.body_id_to_name
+                        .get(b1)
+                        .cloned()
+                        .unwrap_or_else(|| format!("body_{b1}"))
+                };
+                let body_b = if b2 == 0 {
+                    geom_b.clone()
+                } else {
+                    self.body_id_to_name
+                        .get(b2)
+                        .cloned()
+                        .unwrap_or_else(|| format!("body_{b2}"))
+                };
+
+                let normal_force_n = wrench[0].abs();
+                let tangent_force_n = (wrench[1] * wrench[1] + wrench[2] * wrench[2]).sqrt();
+
+                out.push(ContactRecord {
+                    geom_a,
+                    geom_b,
+                    body_a,
+                    body_b,
+                    dist_m: raw.dist,
+                    pos: raw.pos,
+                    normal: raw.normal,
+                    normal_force_n,
+                    tangent_force_n,
+                });
+            }
+            out
+        }
+    }
+
+    fn energy(&self) -> EnergySnapshot {
+        unsafe {
+            sys::mj_energyPos(self.model, self.data);
+            sys::mj_energyVel(self.model, self.data);
+            let potential_j = sys::actua_mj_data_energy_potential(self.data);
+            let kinetic_j = sys::actua_mj_data_energy_kinetic(self.data);
+            EnergySnapshot {
+                potential_j,
+                kinetic_j,
+                total_j: potential_j + kinetic_j,
+            }
+        }
+    }
+
+    fn qpos(&self) -> Vec<f64> {
+        let n = self.nq();
+        unsafe { std::slice::from_raw_parts(sys::actua_mj_data_qpos(self.data), n).to_vec() }
+    }
+
+    fn qvel(&self) -> Vec<f64> {
+        let n = self.nv();
+        unsafe { std::slice::from_raw_parts(sys::actua_mj_data_qvel(self.data), n).to_vec() }
+    }
+
+    fn solver_max_iters(&self) -> u32 {
+        unsafe { sys::actua_mj_data_solver_niter_max(self.data).max(0) as u32 }
+    }
+
+    fn has_non_finite_state(&self) -> bool {
+        let nq = self.nq();
+        let nv = self.nv();
+        unsafe {
+            let qpos = std::slice::from_raw_parts(sys::actua_mj_data_qpos(self.data), nq);
+            let qvel = std::slice::from_raw_parts(sys::actua_mj_data_qvel(self.data), nv);
+            let qacc = std::slice::from_raw_parts(sys::actua_mj_data_qacc(self.data), nv);
+            qpos.iter().any(|x| !x.is_finite())
+                || qvel.iter().any(|x| !x.is_finite())
+                || qacc.iter().any(|x| !x.is_finite())
+                || sys::actua_mj_data_warning_count(self.data, sys::mjWARN_BADQPOS) > 0
+                || sys::actua_mj_data_warning_count(self.data, sys::mjWARN_BADQVEL) > 0
+                || sys::actua_mj_data_warning_count(self.data, sys::mjWARN_BADQACC) > 0
+        }
+    }
+
+    fn static_stability(&self) -> Vec<StaticStabilityReport> {
+        let bodies = self.body_states();
+        let contacts = self.contacts();
+        let mut reports = Vec::new();
+        for b in bodies {
+            let is_dynamic = self
+                .scene
+                .find_entity(&b.name)
+                .map(|e| !e.is_static)
+                .unwrap_or(b.mass_kg > 0.0);
+            if !is_dynamic {
+                continue;
+            }
+            let support_pts: Vec<[f64; 2]> = contacts
+                .iter()
+                .filter(|c| c.body_a == b.name || c.body_b == b.name)
+                .map(|c| [c.pos[0], c.pos[1]])
+                .collect();
+            let support_margin_m = if support_pts.len() >= 3 {
+                Some(point_to_2d_hull_margin([b.com[0], b.com[1]], &support_pts))
+            } else if !support_pts.is_empty() {
+                let d = support_pts
+                    .iter()
+                    .map(|p| ((p[0] - b.com[0]).powi(2) + (p[1] - b.com[1]).powi(2)).sqrt())
+                    .fold(f64::INFINITY, f64::min);
+                Some(-d)
+            } else {
+                None
+            };
+            reports.push(StaticStabilityReport {
+                entity: b.name,
+                mass_kg: b.mass_kg,
+                com: b.com,
+                support_margin_m,
+            });
+        }
+        reports
+    }
+
+    fn to_mjcf_xml(&self) -> Result<String, KernelError> {
+        unsafe {
+            let mut xml_buf = vec![0i8; 256 * 1024];
+            let mut err_buf = [0i8; 1024];
+            let rc = sys::mj_saveXMLString(
+                self.spec,
+                xml_buf.as_mut_ptr(),
+                xml_buf.len() as i32,
+                err_buf.as_mut_ptr(),
+                err_buf.len() as i32,
+            );
+            if rc != 0 {
+                let msg = CStr::from_ptr(err_buf.as_ptr())
+                    .to_string_lossy()
+                    .into_owned();
+                return Err(KernelError::Backend(format!("mj_saveXMLString: {msg}")));
+            }
+            Ok(CStr::from_ptr(xml_buf.as_ptr())
+                .to_string_lossy()
+                .into_owned())
+        }
+    }
+
+    fn compile_scene(scene: &SceneSpec) -> Result<Self, KernelError> {
+        Self::from_scene(scene)
+    }
+}
+
+/// Signed margin of a 2D point relative to the convex hull of contact points (>0 inside, <0 outside).
+fn point_to_2d_hull_margin(pt: [f64; 2], pts: &[[f64; 2]]) -> f64 {
+    let mut sorted = pts.to_vec();
+    sorted.sort_by(|a, b| a[0].total_cmp(&b[0]).then_with(|| a[1].total_cmp(&b[1])));
+    sorted.dedup_by(|a, b| (a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() < 1e-9);
+    if sorted.len() < 3 {
+        return 0.0;
+    }
+
+    let cross = |o: [f64; 2], a: [f64; 2], b: [f64; 2]| {
+        (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+    };
+
+    let mut lower = Vec::new();
+    for &p in &sorted {
+        while lower.len() >= 2 && cross(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 0.0 {
+            lower.pop();
+        }
+        lower.push(p);
+    }
+    let mut upper = Vec::new();
+    for &p in sorted.iter().rev() {
+        while upper.len() >= 2 && cross(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 0.0 {
+            upper.pop();
+        }
+        upper.push(p);
+    }
+    lower.pop();
+    upper.pop();
+    lower.extend(upper);
+    if lower.len() < 3 {
+        return 0.0;
+    }
+
+    let mut min_signed_dist = f64::INFINITY;
+    for i in 0..lower.len() {
+        let a = lower[i];
+        let b = lower[(i + 1) % lower.len()];
+        let edge = [b[0] - a[0], b[1] - a[1]];
+        let len = (edge[0] * edge[0] + edge[1] * edge[1]).sqrt();
+        if len < 1e-12 {
+            continue;
+        }
+        // Inward normal for CCW hull: (-ey, ex) / len
+        let signed = (-(pt[0] - a[0]) * edge[1] + (pt[1] - a[1]) * edge[0]) / len;
+        if signed < min_signed_dist {
+            min_signed_dist = signed;
+        }
+    }
+    min_signed_dist
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use actua_kernel::{
+        EntitySpec, GeometryPrimitive, Integrator, JointKind, JointSpec, LintConfig, MaterialSpec,
+        Pose, TransactionalWorld, WorldConfig,
+    };
+    use std::time::Instant;
+
+    fn sample_drop_scene(box_z: f64) -> SceneSpec {
+        SceneSpec {
+            world: WorldConfig {
+                gravity: [0.0, 0.0, -9.81],
+                dt_s: 0.002,
+                integrator: Integrator::Rk4,
+                solver_iters: 50,
+                control_rate_hz: None,
+                seed: 42,
+            },
+            entities: vec![
+                EntitySpec {
+                    name: "floor".to_string(),
+                    primitive: GeometryPrimitive::Plane { size: [5.0, 5.0] },
+                    is_static: true,
+                    material: MaterialSpec::default(),
+                    mass_override: None,
+                    inertia_override: None,
+                    collider: Default::default(),
+                    pose: Pose::identity(),
+                    initial_vel: [0.0; 3],
+                    initial_ang_vel: [0.0; 3],
+                    probes: Vec::new(),
+                    mount_parent: None,
+                    actuator: None,
+                    camera: None,
+                    source_span: None,
+                    mesh_analysis: None,
+                },
+                EntitySpec {
+                    name: "block".to_string(),
+                    primitive: GeometryPrimitive::Box {
+                        size: [0.2, 0.2, 0.2],
+                    },
+                    is_static: false,
+                    material: MaterialSpec {
+                        name: "aluminum".to_string(),
+                        density_kg_m3: 2700.0,
+                        mu_slide: 0.35,
+                        mu_spin: 0.005,
+                        mu_roll: 0.0001,
+                        restitution: 0.25,
+                        rgba: [0.7, 0.72, 0.75, 1.0],
+                    },
+                    mass_override: Some(1.0),
+                    inertia_override: None,
+                    collider: Default::default(),
+                    pose: Pose::from_pos([0.0, 0.0, box_z]),
+                    initial_vel: [0.0; 3],
+                    initial_ang_vel: [0.0; 3],
+                    probes: Vec::new(),
+                    mount_parent: None,
+                    actuator: None,
+                    camera: None,
+                    source_span: None,
+                    mesh_analysis: None,
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn in_place_perturbation_latency_under_10us() {
+        let mut kernel = MuJoCoKernel::from_scene(&sample_drop_scene(0.5)).unwrap();
+        let body = kernel.resolve_body("block").unwrap();
+        let geom = kernel.resolve_geom("block").unwrap();
+
+        // Warm up
+        for i in 0..200 {
+            let f = (i as f64) * 0.01;
+            kernel
+                .apply_perturbation(&Perturbation::ApplyWrench {
+                    body,
+                    force: [f, 0.0, 0.0],
+                    torque: [0.0, 0.0, 0.0],
+                })
+                .unwrap();
+        }
+
+        let iters = 10_000usize;
+        let t0 = Instant::now();
+        for i in 0..iters {
+            let f = ((i % 100) as f64) * 0.1;
+            kernel
+                .apply_perturbation(&Perturbation::ApplyWrench {
+                    body,
+                    force: [f, -f, 0.0],
+                    torque: [0.0, 0.0, 0.01],
+                })
+                .unwrap();
+            kernel
+                .apply_perturbation(&Perturbation::SetGeomFriction {
+                    geom,
+                    friction: [0.2 + (i % 50) as f64 * 0.01, 0.005, 0.0001],
+                })
+                .unwrap();
+        }
+        let elapsed = t0.elapsed();
+        let avg_us = (elapsed.as_secs_f64() * 1_000_000.0) / ((iters * 2) as f64);
+        println!(
+            "in_place_perturbation_avg_us = {avg_us:.4} us ({} ops)",
+            iters * 2
+        );
+        assert!(
+            avg_us < 10.0,
+            "in-place perturbation average latency {avg_us:.3}us exceeded 10us budget"
+        );
+    }
+
+    #[test]
+    fn structural_recompile_preserves_existing_body_state_and_handles() {
+        let mut kernel = MuJoCoKernel::from_scene(&sample_drop_scene(0.5)).unwrap();
+        let block_h = kernel.resolve_body("block").unwrap();
+        kernel.step_n(40).unwrap();
+        let before = kernel.body_state("block").unwrap();
+        let t_before = kernel.sim_time();
+
+        kernel
+            .apply_structural_edit(StructuralOp::AddEntity(Box::new(EntitySpec {
+                name: "ball".to_string(),
+                primitive: GeometryPrimitive::Sphere { radius: 0.06 },
+                is_static: false,
+                material: MaterialSpec::default(),
+                mass_override: Some(0.25),
+                inertia_override: None,
+                collider: Default::default(),
+                pose: Pose::from_pos([1.0, 0.0, 0.8]),
+                initial_vel: [0.0; 3],
+                initial_ang_vel: [0.0; 3],
+                probes: Vec::new(),
+                mount_parent: None,
+                actuator: None,
+                camera: None,
+                source_span: None,
+                mesh_analysis: None,
+            })))
+            .unwrap();
+
+        assert_eq!(kernel.resolve_body("block"), Some(block_h));
+        assert!(kernel.resolve_body("ball").is_some());
+        let after = kernel.body_state("block").unwrap();
+        assert_eq!(after.pos[2].to_bits(), before.pos[2].to_bits());
+        assert_eq!(kernel.sim_time().to_bits(), t_before.to_bits());
+
+        // Remove newly added entity
+        kernel
+            .apply_structural_edit(StructuralOp::RemoveEntity {
+                name: "ball".to_string(),
+            })
+            .unwrap();
+        assert_eq!(kernel.nbody(), 2);
+    }
+
+    #[test]
+    fn snapshot_restore_is_bit_exact() {
+        let mut kernel = MuJoCoKernel::from_scene(&sample_drop_scene(0.5)).unwrap();
+        kernel.step_n(25).unwrap();
+        let snap = kernel.capture_state().unwrap();
+
+        kernel.step_n(120).unwrap();
+        let end_1 = kernel.capture_state().unwrap();
+
+        kernel.restore_state(&snap).unwrap();
+        kernel.step_n(120).unwrap();
+        let end_2 = kernel.capture_state().unwrap();
+
+        assert_eq!(end_1.bytes, end_2.bytes);
+        assert_eq!(end_1.sha256(), end_2.sha256());
+    }
+
+    #[test]
+    fn transactional_physics_lint_intercepts_and_rolls_back_all_four_core_faults() {
+        let mut world = TransactionalWorld::<MuJoCoKernel>::new(LintConfig::default());
+
+        // Commit a valid baseline scene (box resting just above floor at z=0.1001)
+        let ok = world.define(sample_drop_scene(0.1001), true);
+        assert!(
+            ok.committed && !ok.rolled_back,
+            "baseline failed: {:?}",
+            ok.lints
+        );
+        let baseline_z = world.kernel().unwrap().body_state("block").unwrap().pos[2];
+
+        // Fault 1: Deep interpenetration (PHY-E001) — box z=0.05 penetrates floor by 50mm
+        let res1 = world.define(sample_drop_scene(0.05), true);
+        assert!(!res1.committed && res1.rolled_back);
+        assert!(
+            res1.lints.iter().any(|d| d.code == "PHY-E001"),
+            "expected PHY-E001, got {:?}",
+            res1.lints
+        );
+        assert_eq!(
+            world.kernel().unwrap().body_state("block").unwrap().pos[2],
+            baseline_z,
+            "state must remain rolled back to baseline"
+        );
+
+        // Fault 2: Negative mass (PHY-E002)
+        let mut bad_mass = sample_drop_scene(0.2);
+        bad_mass.entities[1].mass_override = Some(-0.5);
+        let res2 = world.define(bad_mass, true);
+        assert!(!res2.committed && res2.rolled_back);
+        assert!(res2.lints.iter().any(|d| d.code == "PHY-E002"));
+
+        // Fault 3: Invalid joint limits (PHY-E003)
+        let mut bad_joint = sample_drop_scene(0.2);
+        bad_joint.joints.push(JointSpec {
+            name: "bad_hinge".to_string(),
+            kind: JointKind::Hinge,
+            parent: "world".to_string(),
+            child: "block".to_string(),
+            anchor: [0.0; 3],
+            axis: [0.0, 1.0, 0.0],
+            limit_min: Some(0.5),
+            limit_max: Some(-0.5),
+            initial_q: 0.0,
+            damping: 0.1,
+            stiffness: 0.0,
+            armature: 0.0,
+            kp: None,
+            kd: None,
+            max_torque: None,
+            source_span: None,
+        });
+        let res3 = world.define(bad_joint, true);
+        assert!(!res3.committed && res3.rolled_back);
+        assert!(res3.lints.iter().any(|d| d.code == "PHY-E003"));
+
+        // Fault 4: Excessive timestep (PHY-E005)
+        let mut bad_dt = sample_drop_scene(0.2);
+        bad_dt.world.dt_s = 0.20;
+        let res4 = world.define(bad_dt, true);
+        assert!(!res4.committed && res4.rolled_back);
+        assert!(res4.lints.iter().any(|d| d.code == "PHY-E005"));
+
+        // Verify baseline kernel remained untouched across all 4 rollbacks
+        assert_eq!(
+            world.kernel().unwrap().body_state("block").unwrap().pos[2],
+            baseline_z
+        );
+
+        // Also check PHY-W001 minor penetration (0.8mm: allowed to commit with warning)
+        let minor = world.define(sample_drop_scene(0.0992), true);
+        assert!(minor.committed && !minor.rolled_back);
+        assert!(
+            minor.lints.iter().any(|d| d.code == "PHY-W001"),
+            "expected PHY-W001 warning, got {:?}",
+            minor.lints
+        );
+    }
+}

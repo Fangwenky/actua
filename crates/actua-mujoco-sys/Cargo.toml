@@ -1,0 +1,22 @@
+[package]
+name = "actua-mujoco-sys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Pure Apache-2.0 thin C FFI bindings to MuJoCo 4.2.x core C API"
+links = "mujoco"
+
+[features]
+default = []
+# Optional future CI/release hook: build static libmujoco.a from source via CMake
+static-from-source = []
+
+[build-dependencies]
+cc.workspace = true
+hex.workspace = true
+sha2.workspace = true
+
+[lints]
+workspace = true

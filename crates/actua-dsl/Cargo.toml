@@ -1,0 +1,18 @@
+[package]
+name = "actua-dsl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Actua DSL v0.1 lexer, parser, semantic anchor layout solver, physical materials library, and GBNF grammar"
+
+[dependencies]
+actua-kernel.workspace = true
+glam.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

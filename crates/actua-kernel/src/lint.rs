@@ -1,0 +1,1375 @@
+// Copyright 2026 Actua Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Physics Lint Gate (all 7 ERROR + 6 WARN rules) and Copy-on-Write transactional commit/rollback.
+//!
+//! Strictly implements PRD Section 2.4 (`PHY-E001`..`PHY-E007`, `PHY-W001`..`PHY-W006`)
+//! and Section 2.5 (Transactional Define Semantics).
+
+use crate::kernel::{ContactRecord, KernelError, SimKernel, SimStateBlob};
+use crate::types::{
+    ColliderMode, Diagnostic, GeometryPrimitive, LintSeverity, SceneSpec, StaticStabilityReport,
+};
+use glam::DVec3;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// Configurable thresholds for the Physics Lint engine.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LintConfig {
+    /// `PHY-E001`: deep initial penetration error threshold (default: 2mm = 0.002m).
+    pub max_penetration_error_m: f64,
+    /// `PHY-W001`: minor initial penetration warn threshold (default: 0.2mm = 0.0002m).
+    pub minor_penetration_warn_m: f64,
+    /// `PHY-E005`: CFL/stiffness stability limit `omega_max * dt` (default: 1.2).
+    pub max_omega_dt: f64,
+    /// `PHY-E005`: absolute hard ceiling on timestep `world.dt` (default: 0.05s = 50ms).
+    pub max_dt_s: f64,
+    /// `PHY-W002`: extreme mass ratio warning threshold (default: 500.0).
+    pub max_mass_ratio_warn: f64,
+    /// `PHY-W003`: convex hull volume inflation ratio threshold (default: 0.25 = +25%).
+    pub max_hull_inflation_warn: f64,
+    /// `PHY-W005`: minimum damping ratio zeta before underdamped warning (default: 0.2).
+    pub min_damping_ratio_warn: f64,
+    /// Optional sandbox roots (`--root`) for `PHY-E006` path validation.
+    pub sandbox_roots: Vec<PathBuf>,
+}
+
+impl Default for LintConfig {
+    fn default() -> Self {
+        Self {
+            max_penetration_error_m: 0.002,
+            minor_penetration_warn_m: 0.0002,
+            max_omega_dt: 1.2,
+            max_dt_s: 0.05,
+            max_mass_ratio_warn: 500.0,
+            max_hull_inflation_warn: 0.25,
+            min_damping_ratio_warn: 0.2,
+            sandbox_roots: Vec::new(),
+        }
+    }
+}
+
+/// Complete Physics Lint report from static + zero-step forward analysis.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LintReport {
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl LintReport {
+    pub fn has_errors(&self) -> bool {
+        self.diagnostics
+            .iter()
+            .any(|d| d.severity == LintSeverity::Error)
+    }
+
+    pub fn error_codes(&self) -> Vec<&str> {
+        self.diagnostics
+            .iter()
+            .filter(|d| d.severity == LintSeverity::Error)
+            .map(|d| d.code.as_str())
+            .collect()
+    }
+
+    pub fn warn_codes(&self) -> Vec<&str> {
+        self.diagnostics
+            .iter()
+            .filter(|d| d.severity == LintSeverity::Warn)
+            .map(|d| d.code.as_str())
+            .collect()
+    }
+}
+
+/// Run Stage 1 (static AST/geometry/parameter lint) on a compiled `SceneSpec`.
+pub fn lint_scene_static(scene: &SceneSpec, cfg: &LintConfig) -> LintReport {
+    let mut diags = Vec::new();
+
+    check_e002_mass_and_inertia(scene, &mut diags);
+    check_e003_joint_limits(scene, &mut diags);
+    check_e004_degenerate_geometry(scene, &mut diags);
+    check_e005_timestep_static(scene, cfg, &mut diags);
+    check_e006_references_and_assets(scene, cfg, &mut diags);
+    check_e007_control_rate(scene, &mut diags);
+
+    // Static warnings
+    check_w002_mass_ratio_joints(scene, cfg, &mut diags);
+    check_w003_w004_meshes(scene, cfg, &mut diags);
+    check_w005_actuator_gains(scene, cfg, &mut diags);
+    check_w006_camera_clip_and_occlusion(scene, &mut diags);
+
+    LintReport { diagnostics: diags }
+}
+
+/// Run Stage 2 (zero-step `mj_forward` physical invariant checks) against a live kernel.
+pub fn lint_zero_step_kernel(
+    scene: &SceneSpec,
+    kernel: &mut dyn SimKernel,
+    cfg: &LintConfig,
+    report: &mut LintReport,
+) {
+    if let Err(err) = kernel.forward() {
+        report.diagnostics.push(Diagnostic {
+            code: "PHY-E005".to_string(),
+            severity: LintSeverity::Error,
+            category: "timestep_instability".to_string(),
+            entity: None,
+            related_entity: None,
+            span: None,
+            measured: json!({ "dt_s": scene.world.dt_s }),
+            limit: json!({ "max_dt_s": cfg.max_dt_s }),
+            message: format!("Zero-step forward solver failed: {err}"),
+            hint: "Reduce world.dt (e.g. to 1ms) or lower joint stiffness kp.".to_string(),
+        });
+        return;
+    }
+
+    if kernel.has_non_finite_state() {
+        report.diagnostics.push(Diagnostic {
+            code: "PHY-E005".to_string(),
+            severity: LintSeverity::Error,
+            category: "timestep_instability".to_string(),
+            entity: None,
+            related_entity: None,
+            span: None,
+            measured: json!({ "non_finite": true, "dt_s": scene.world.dt_s }),
+            limit: json!({ "max_omega_dt": cfg.max_omega_dt }),
+            message: "Zero-step constraint solver diverged (NaN/Inf in physics state).".to_string(),
+            hint: "Reduce world.dt (e.g. from 5ms to 1ms) or reduce contact/actuator stiffness."
+                .to_string(),
+        });
+    }
+
+    let contacts = kernel.contacts();
+    check_contacts_e001_w001_w002(scene, &contacts, cfg, &mut report.diagnostics);
+}
+
+fn check_contacts_e001_w001_w002(
+    scene: &SceneSpec,
+    contacts: &[ContactRecord],
+    cfg: &LintConfig,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let mut worst_pair_pen: HashMap<(String, String), f64> = HashMap::new();
+    for c in contacts {
+        if c.dist_m < 0.0 {
+            let pen = -c.dist_m;
+            let (a, b) = if c.body_a <= c.body_b {
+                (c.body_a.clone(), c.body_b.clone())
+            } else {
+                (c.body_b.clone(), c.body_a.clone())
+            };
+            let entry = worst_pair_pen.entry((a, b)).or_insert(0.0);
+            if pen > *entry {
+                *entry = pen;
+            }
+        }
+    }
+
+    let mut pairs: Vec<_> = worst_pair_pen.into_iter().collect();
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for ((body_a, body_b), pen_m) in pairs {
+        let span = scene
+            .find_entity(&body_a)
+            .or_else(|| scene.find_entity(&body_b))
+            .and_then(|e| e.source_span);
+
+        if pen_m > cfg.max_penetration_error_m {
+            diags.push(Diagnostic {
+                code: "PHY-E001".to_string(),
+                severity: LintSeverity::Error,
+                category: "interpenetration".to_string(),
+                entity: Some(body_a.clone()),
+                related_entity: Some(body_b.clone()),
+                span,
+                measured: json!({ "penetration_m": pen_m }),
+                limit: json!({ "max_penetration_m": cfg.max_penetration_error_m }),
+                message: format!(
+                    "Entity '{body_a}' penetrates '{body_b}' by {:.2}mm at t=0.",
+                    pen_m * 1000.0
+                ),
+                hint: format!(
+                    "Use `on({body_b}.top)` or increase z-offset by at least +{:.4}m.",
+                    pen_m + 0.0005
+                ),
+            });
+        } else if pen_m > cfg.minor_penetration_warn_m {
+            diags.push(Diagnostic {
+                code: "PHY-W001".to_string(),
+                severity: LintSeverity::Warn,
+                category: "minor_penetration".to_string(),
+                entity: Some(body_a.clone()),
+                related_entity: Some(body_b.clone()),
+                span,
+                measured: json!({ "penetration_m": pen_m }),
+                limit: json!({
+                    "warn_threshold_m": cfg.minor_penetration_warn_m,
+                    "error_threshold_m": cfg.max_penetration_error_m
+                }),
+                message: format!(
+                    "Entity '{body_a}' has minor initial contact penetration ({:.2}mm) with '{body_b}'.",
+                    pen_m * 1000.0
+                ),
+                hint: "Minor initial penetration may cause an elastic micro-bounce; use `on(...)` clearance if undesired.".to_string(),
+            });
+        }
+
+        // PHY-W002: extreme mass ratio between contacting dynamic bodies
+        if let (Some(ea), Some(eb)) = (scene.find_entity(&body_a), scene.find_entity(&body_b)) {
+            if !ea.is_static && !eb.is_static {
+                if let (Some(ma), Some(mb)) = (ea.estimated_mass_kg(), eb.estimated_mass_kg()) {
+                    if ma > 0.0 && mb > 0.0 {
+                        let ratio = (ma / mb).max(mb / ma);
+                        if ratio > cfg.max_mass_ratio_warn {
+                            diags.push(Diagnostic {
+                                code: "PHY-W002".to_string(),
+                                severity: LintSeverity::Warn,
+                                category: "extreme_mass_ratio".to_string(),
+                                entity: Some(ea.name.clone()),
+                                related_entity: Some(eb.name.clone()),
+                                span: ea.source_span,
+                                measured: json!({ "mass_ratio": ratio, "mass_a_kg": ma, "mass_b_kg": mb }),
+                                limit: json!({ "max_mass_ratio": cfg.max_mass_ratio_warn }),
+                                message: format!(
+                                    "Contacting dynamic bodies '{}' and '{}' have extreme mass ratio {:.1}:1.",
+                                    ea.name, eb.name, ratio
+                                ),
+                                hint: "Increase `world.solver_iters` or add virtual joint `armature` to avoid constraint drift.".to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `PHY-E002`: invalid mass (<= 0, NaN/Inf) or invalid/non-PD/triangle-violating inertia.
+fn check_e002_mass_and_inertia(scene: &SceneSpec, diags: &mut Vec<Diagnostic>) {
+    for e in &scene.entities {
+        if !e.primitive.is_physical() || matches!(e.primitive, GeometryPrimitive::Plane { .. }) {
+            continue;
+        }
+        if let Some(m) = e.mass_override {
+            if !m.is_finite() || m <= 0.0 {
+                diags.push(Diagnostic {
+                    code: "PHY-E002".to_string(),
+                    severity: LintSeverity::Error,
+                    category: "invalid_mass_inertia".to_string(),
+                    entity: Some(e.name.clone()),
+                    related_entity: None,
+                    span: e.source_span,
+                    measured: json!({ "mass_kg": if m.is_finite() { json!(m) } else { json!("non_finite") } }),
+                    limit: json!({ "min_mass_kg": 1e-9 }),
+                    message: format!("Entity '{}' has invalid mass ({m} kg).", e.name),
+                    hint: "Specify a strictly positive finite mass(...) or positive material density.".to_string(),
+                });
+                continue;
+            }
+        } else if !e.is_static
+            && (!e.material.density_kg_m3.is_finite() || e.material.density_kg_m3 <= 0.0)
+        {
+            diags.push(Diagnostic {
+                code: "PHY-E002".to_string(),
+                severity: LintSeverity::Error,
+                category: "invalid_mass_inertia".to_string(),
+                entity: Some(e.name.clone()),
+                related_entity: None,
+                span: e.source_span,
+                measured: json!({ "density_kg_m3": e.material.density_kg_m3 }),
+                limit: json!({ "min_density_kg_m3": 1e-6 }),
+                message: format!(
+                    "Entity '{}' has non-positive material density ({}).",
+                    e.name, e.material.density_kg_m3
+                ),
+                hint: "Provide a positive density in mat(...) or an explicit mass(...)."
+                    .to_string(),
+            });
+            continue;
+        }
+
+        if let Some(inertia) = e.inertia_override.or_else(|| {
+            e.mesh_analysis
+                .as_ref()
+                .map(|m| m.mass_props.principal_inertia)
+        }) {
+            if !is_valid_principal_inertia(inertia) {
+                diags.push(Diagnostic {
+                    code: "PHY-E002".to_string(),
+                    severity: LintSeverity::Error,
+                    category: "invalid_mass_inertia".to_string(),
+                    entity: Some(e.name.clone()),
+                    related_entity: None,
+                    span: e.source_span,
+                    measured: json!({ "principal_inertia": inertia }),
+                    limit: json!({ "positive_definite": true, "triangle_inequality": true }),
+                    message: format!(
+                        "Entity '{}' has invalid inertia tensor {:?} (non-positive-definite or violates triangle inequality).",
+                        e.name, inertia
+                    ),
+                    hint: "Verify mesh watertightness, enable `repair=\"auto\"`, or supply physically valid principal moments.".to_string(),
+                });
+            }
+        }
+    }
+}
+
+/// Checks positive-definiteness (`I > 0`, finite) and triangle inequality (`Ix + Iy >= Iz`, etc.).
+pub fn is_valid_principal_inertia(i: [f64; 3]) -> bool {
+    if !i.iter().all(|v| v.is_finite() && *v > 0.0) {
+        return false;
+    }
+    let eps = 1e-9 * (i[0] + i[1] + i[2]);
+    i[0] + i[1] + eps >= i[2] && i[0] + i[2] + eps >= i[1] && i[1] + i[2] + eps >= i[0]
+}
+
+/// `PHY-E003`: joint limit conflict (`limit_min >= limit_max` or `q0` outside `[limit_min, limit_max]`).
+fn check_e003_joint_limits(scene: &SceneSpec, diags: &mut Vec<Diagnostic>) {
+    for j in &scene.joints {
+        if let (Some(lo), Some(hi)) = (j.limit_min, j.limit_max) {
+            if !lo.is_finite() || !hi.is_finite() || lo >= hi {
+                diags.push(Diagnostic {
+                    code: "PHY-E003".to_string(),
+                    severity: LintSeverity::Error,
+                    category: "joint_limit_conflict".to_string(),
+                    entity: Some(j.name.clone()),
+                    related_entity: Some(j.child.clone()),
+                    span: j.source_span,
+                    measured: json!({ "limit_min": lo, "limit_max": hi }),
+                    limit: json!({ "requires": "limit_min < limit_max" }),
+                    message: format!(
+                        "Joint '{}' has invalid limits [{lo}, {hi}] (limit_min >= limit_max).",
+                        j.name
+                    ),
+                    hint: format!(
+                        "Set joint '{}' limits so limit_min < limit_max (e.g. range({:.3}..{:.3})).",
+                        j.name,
+                        lo.min(hi),
+                        lo.max(hi) + 0.5
+                    ),
+                });
+            } else if j.initial_q < lo || j.initial_q > hi {
+                diags.push(Diagnostic {
+                    code: "PHY-E003".to_string(),
+                    severity: LintSeverity::Error,
+                    category: "joint_limit_conflict".to_string(),
+                    entity: Some(j.name.clone()),
+                    related_entity: Some(j.child.clone()),
+                    span: j.source_span,
+                    measured: json!({ "initial_q": j.initial_q }),
+                    limit: json!({ "limit_min": lo, "limit_max": hi }),
+                    message: format!(
+                        "Joint '{}' initial position q0={:.4} is outside limits [{:.4}, {:.4}].",
+                        j.name, j.initial_q, lo, hi
+                    ),
+                    hint: format!(
+                        "Clamp initial_q to [{:.4}, {:.4}] or widen joint '{}' limits.",
+                        lo, hi, j.name
+                    ),
+                });
+            }
+        }
+    }
+}
+
+/// `PHY-E004`: degenerate or illegal geometry (size <= 0, non-finite, zero-volume mesh, invalid hull).
+fn check_e004_degenerate_geometry(scene: &SceneSpec, diags: &mut Vec<Diagnostic>) {
+    for e in &scene.entities {
+        let mut bad_reason: Option<String> = None;
+        match &e.primitive {
+            GeometryPrimitive::Box { size } => {
+                if !size.iter().all(|s| s.is_finite() && *s > 0.0) {
+                    bad_reason = Some(format!("box dimensions {:?} must be > 0", size));
+                }
+            }
+            GeometryPrimitive::Sphere { radius } => {
+                if !radius.is_finite() || *radius <= 0.0 {
+                    bad_reason = Some(format!("sphere radius {radius} must be > 0"));
+                }
+            }
+            GeometryPrimitive::Cylinder { radius, height } => {
+                if !radius.is_finite() || *radius <= 0.0 || !height.is_finite() || *height <= 0.0 {
+                    bad_reason = Some(format!(
+                        "cylinder radius={radius}, height={height} must be > 0"
+                    ));
+                }
+            }
+            GeometryPrimitive::Ramp {
+                length,
+                width,
+                angle_deg,
+            } => {
+                if !length.is_finite()
+                    || *length <= 0.0
+                    || !width.is_finite()
+                    || *width <= 0.0
+                    || !angle_deg.is_finite()
+                    || *angle_deg <= 0.0
+                    || *angle_deg >= 89.0
+                {
+                    bad_reason = Some(format!(
+                        "ramp length={length}, width={width}, angle={angle_deg}deg is degenerate"
+                    ));
+                }
+            }
+            GeometryPrimitive::Mesh { mesh, .. } => {
+                if let Some(ref analysis) = e.mesh_analysis {
+                    if analysis.has_non_finite
+                        || analysis.triangle_count == 0
+                        || analysis.mesh_volume_m3 <= 1e-12
+                        || analysis.hulls.is_empty()
+                    {
+                        bad_reason = Some(format!(
+                            "mesh has non_finite={}, triangles={}, volume={:.3e}m^3, hulls={}",
+                            analysis.has_non_finite,
+                            analysis.triangle_count,
+                            analysis.mesh_volume_m3,
+                            analysis.hulls.len()
+                        ));
+                    }
+                } else if let Some(ref tri) = mesh {
+                    let has_bad_vert = tri
+                        .vertices
+                        .iter()
+                        .any(|v| !v.iter().all(|c| c.is_finite()));
+                    if tri.vertices.len() < 4 || tri.triangles.is_empty() || has_bad_vert {
+                        bad_reason = Some(
+                            "mesh has < 4 vertices, no triangles, or non-finite coordinates"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        if let Some(reason) = bad_reason {
+            diags.push(Diagnostic {
+                code: "PHY-E004".to_string(),
+                severity: LintSeverity::Error,
+                category: "degenerate_geometry".to_string(),
+                entity: Some(e.name.clone()),
+                related_entity: None,
+                span: e.source_span,
+                measured: json!({ "reason": reason }),
+                limit: json!({ "min_dimension_m": 1e-6 }),
+                message: format!("Entity '{}' has degenerate geometry: {reason}.", e.name),
+                hint: "Check dimensions and unit scaling (`mm` vs `m`) or repair the input mesh."
+                    .to_string(),
+            });
+        }
+    }
+}
+
+/// `PHY-E005`: CFL/stiffness stability check (`omega_max * dt > 1.2` or invalid/excessive `world.dt`).
+fn check_e005_timestep_static(scene: &SceneSpec, cfg: &LintConfig, diags: &mut Vec<Diagnostic>) {
+    let dt = scene.world.dt_s;
+    if !dt.is_finite() || dt <= 0.0 || dt > cfg.max_dt_s {
+        diags.push(Diagnostic {
+            code: "PHY-E005".to_string(),
+            severity: LintSeverity::Error,
+            category: "timestep_instability".to_string(),
+            entity: None,
+            related_entity: None,
+            span: None,
+            measured: json!({ "dt_s": dt }),
+            limit: json!({ "max_dt_s": cfg.max_dt_s }),
+            message: format!(
+                "World timestep dt={:.4}s exceeds numerical stability ceiling ({:.4}s).",
+                dt, cfg.max_dt_s
+            ),
+            hint: "Lower `world.dt` to 1ms..5ms (e.g. `dt: 2ms`).".to_string(),
+        });
+        return;
+    }
+
+    // Check joint & actuator natural frequency omega = sqrt(k / I_eff)
+    for j in &scene.joints {
+        let k = j.kp.unwrap_or(0.0).max(j.stiffness);
+        if k > 0.0 {
+            let eff_inertia = scene
+                .find_entity(&j.child)
+                .and_then(|e| e.estimated_inertia())
+                .map(|i| i[0].min(i[1]).min(i[2]))
+                .unwrap_or(0.01)
+                + j.armature;
+            let omega = (k / eff_inertia.max(1e-9)).sqrt();
+            let omega_dt = omega * dt;
+            if omega_dt > cfg.max_omega_dt {
+                diags.push(Diagnostic {
+                    code: "PHY-E005".to_string(),
+                    severity: LintSeverity::Error,
+                    category: "timestep_instability".to_string(),
+                    entity: Some(j.name.clone()),
+                    related_entity: Some(j.child.clone()),
+                    span: j.source_span,
+                    measured: json!({ "omega_dt": omega_dt, "dt_s": dt, "stiffness": k }),
+                    limit: json!({ "max_omega_dt": cfg.max_omega_dt }),
+                    message: format!(
+                        "Joint '{}' stiffness violates CFL stability (omega*dt = {:.2} > {:.2}).",
+                        j.name, omega_dt, cfg.max_omega_dt
+                    ),
+                    hint: format!(
+                        "Reduce `world.dt` below {:.4}s or lower stiffness/kp.",
+                        cfg.max_omega_dt / omega
+                    ),
+                });
+            }
+        }
+    }
+
+    for e in &scene.entities {
+        if let Some(ref act) = e.actuator {
+            if act.kp > 0.0 {
+                let eff_i = e
+                    .estimated_inertia()
+                    .map(|i| i[0].min(i[1]).min(i[2]))
+                    .unwrap_or(0.01);
+                let omega = (act.kp / eff_i.max(1e-9)).sqrt();
+                let omega_dt = omega * dt;
+                if omega_dt > cfg.max_omega_dt {
+                    diags.push(Diagnostic {
+                        code: "PHY-E005".to_string(),
+                        severity: LintSeverity::Error,
+                        category: "timestep_instability".to_string(),
+                        entity: Some(e.name.clone()),
+                        related_entity: None,
+                        span: e.source_span,
+                        measured: json!({ "omega_dt": omega_dt, "dt_s": dt, "kp": act.kp }),
+                        limit: json!({ "max_omega_dt": cfg.max_omega_dt }),
+                        message: format!(
+                            "Actuator on '{}' is unstable at dt={:.4}s (omega*dt = {:.2} > {:.2}).",
+                            e.name, dt, omega_dt, cfg.max_omega_dt
+                        ),
+                        hint: format!(
+                            "Reduce `world.dt` below {:.4}s or lower `kp`.",
+                            cfg.max_omega_dt / omega
+                        ),
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// `PHY-E006`: dangling references (`on`/`mount`/`facing` target missing) or asset outside sandbox / missing.
+fn check_e006_references_and_assets(
+    scene: &SceneSpec,
+    cfg: &LintConfig,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let available: Vec<String> = scene.anchors.keys().cloned().collect();
+
+    for uref in &scene.unresolved_refs {
+        let top3 = fuzzy_top_k(&uref.target, &available, 3);
+        diags.push(Diagnostic {
+            code: "PHY-E006".to_string(),
+            severity: LintSeverity::Error,
+            category: "dangling_reference".to_string(),
+            entity: Some(uref.entity.clone()),
+            related_entity: Some(uref.target.clone()),
+            span: uref.span,
+            measured: json!({ "reference": uref.target, "kind": uref.kind }),
+            limit: json!({ "candidates": top3 }),
+            message: format!(
+                "Unresolved {} target '{}' referenced by '{}'.",
+                uref.kind, uref.target, uref.entity
+            ),
+            hint: if top3.is_empty() {
+                "Define the target entity before referencing its anchor.".to_string()
+            } else {
+                format!("Did you mean one of: {}?", top3.join(", "))
+            },
+        });
+    }
+
+    // Check joint parent/child existence
+    for j in &scene.joints {
+        for (role, target) in [("parent", &j.parent), ("child", &j.child)] {
+            if target != "world" && scene.find_entity(target).is_none() {
+                let entity_names: Vec<String> =
+                    scene.entities.iter().map(|e| e.name.clone()).collect();
+                let top3 = fuzzy_top_k(target, &entity_names, 3);
+                diags.push(Diagnostic {
+                    code: "PHY-E006".to_string(),
+                    severity: LintSeverity::Error,
+                    category: "dangling_reference".to_string(),
+                    entity: Some(j.name.clone()),
+                    related_entity: Some(target.clone()),
+                    span: j.source_span,
+                    measured: json!({ "role": role, "target": target }),
+                    limit: json!({ "candidates": top3 }),
+                    message: format!(
+                        "Joint '{}' references unknown {role} entity '{target}'.",
+                        j.name
+                    ),
+                    hint: if top3.is_empty() {
+                        "Declare the entity before declaring the joint.".to_string()
+                    } else {
+                        format!("Available entities near '{target}': {}", top3.join(", "))
+                    },
+                });
+            }
+        }
+    }
+
+    // Check mesh file existence & sandbox roots if not already loaded in-memory
+    for e in &scene.entities {
+        if let GeometryPrimitive::Mesh { path, mesh, .. } = &e.primitive {
+            if mesh.is_none() && !path.is_empty() {
+                let p = PathBuf::from(path);
+                let outside_sandbox = if !cfg.sandbox_roots.is_empty() {
+                    if let Ok(canon) = p.canonicalize() {
+                        !cfg.sandbox_roots.iter().any(|r| {
+                            r.canonicalize()
+                                .map(|rc| canon.starts_with(rc))
+                                .unwrap_or(false)
+                        })
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                };
+
+                if outside_sandbox || !p.exists() {
+                    diags.push(Diagnostic {
+                        code: "PHY-E006".to_string(),
+                        severity: LintSeverity::Error,
+                        category: "dangling_reference".to_string(),
+                        entity: Some(e.name.clone()),
+                        related_entity: None,
+                        span: e.source_span,
+                        measured: json!({ "asset_path": path, "outside_sandbox": outside_sandbox }),
+                        limit: json!({ "must_exist_in_sandbox": true }),
+                        message: format!(
+                            "Asset '{}' for entity '{}' is missing or outside allowed sandbox roots.",
+                            path, e.name
+                        ),
+                        hint: "Check the file path and ensure it resides within a configured `--root` directory.".to_string(),
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// `PHY-E007`: `1 / control_rate` must be an integer multiple of `world.dt`.
+fn check_e007_control_rate(scene: &SceneSpec, diags: &mut Vec<Diagnostic>) {
+    if let Some(rate_hz) = scene.world.control_rate_hz {
+        let dt = scene.world.dt_s;
+        if !rate_hz.is_finite() || rate_hz <= 0.0 || dt <= 0.0 {
+            diags.push(Diagnostic {
+                code: "PHY-E007".to_string(),
+                severity: LintSeverity::Error,
+                category: "rate_mismatch".to_string(),
+                entity: None,
+                related_entity: None,
+                span: None,
+                measured: json!({ "control_rate_hz": rate_hz, "dt_s": dt }),
+                limit: json!({ "integer_substeps": true }),
+                message: format!("Invalid control_rate={rate_hz}Hz with dt={dt}s."),
+                hint: "Provide a positive control_rate such that 1 / (control_rate * dt) is an integer.".to_string(),
+            });
+            return;
+        }
+        let substeps = (1.0 / rate_hz) / dt;
+        let nearest = substeps.round().max(1.0);
+        if (substeps - nearest).abs() > 1e-4 {
+            let suggested_rate = 1.0 / (nearest * dt);
+            diags.push(Diagnostic {
+                code: "PHY-E007".to_string(),
+                severity: LintSeverity::Error,
+                category: "rate_mismatch".to_string(),
+                entity: None,
+                related_entity: None,
+                span: None,
+                measured: json!({ "control_rate_hz": rate_hz, "dt_s": dt, "substeps": substeps }),
+                limit: json!({ "nearest_integer_substeps": nearest as u64 }),
+                message: format!(
+                    "Control period (1/{rate_hz}Hz = {:.4}ms) is not an integer multiple of dt ({:.4}ms; ratio={:.4}).",
+                    1000.0 / rate_hz,
+                    dt * 1000.0,
+                    substeps
+                ),
+                hint: format!(
+                    "Use `control_rate: {:.2}Hz` ({} substeps) or adjust `world.dt`.",
+                    suggested_rate, nearest as u64
+                ),
+            });
+        }
+    }
+}
+
+/// `PHY-W002`: extreme mass ratio across joint-connected dynamic bodies.
+fn check_w002_mass_ratio_joints(scene: &SceneSpec, cfg: &LintConfig, diags: &mut Vec<Diagnostic>) {
+    for j in &scene.joints {
+        if let (Some(p), Some(c)) = (scene.find_entity(&j.parent), scene.find_entity(&j.child)) {
+            if !p.is_static && !c.is_static {
+                if let (Some(mp), Some(mc)) = (p.estimated_mass_kg(), c.estimated_mass_kg()) {
+                    if mp > 0.0 && mc > 0.0 {
+                        let ratio = (mp / mc).max(mc / mp);
+                        if ratio > cfg.max_mass_ratio_warn {
+                            diags.push(Diagnostic {
+                                code: "PHY-W002".to_string(),
+                                severity: LintSeverity::Warn,
+                                category: "extreme_mass_ratio".to_string(),
+                                entity: Some(p.name.clone()),
+                                related_entity: Some(c.name.clone()),
+                                span: j.source_span,
+                                measured: json!({ "mass_ratio": ratio, "parent_mass_kg": mp, "child_mass_kg": mc }),
+                                limit: json!({ "max_mass_ratio": cfg.max_mass_ratio_warn }),
+                                message: format!(
+                                    "Joint '{}' links dynamic bodies '{}' and '{}' with mass ratio {:.1}:1.",
+                                    j.name, p.name, c.name, ratio
+                                ),
+                                hint: "Increase `solver_iters` or add joint `armature` to balance inertia.".to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `PHY-W003` (concave single hull distortion > 25%) and `PHY-W004` (non-watertight mesh auto-repaired).
+fn check_w003_w004_meshes(scene: &SceneSpec, cfg: &LintConfig, diags: &mut Vec<Diagnostic>) {
+    for e in &scene.entities {
+        if let Some(ref analysis) = e.mesh_analysis {
+            if e.collider.mode == ColliderMode::Hull
+                && analysis.hull_inflation_ratio > cfg.max_hull_inflation_warn
+            {
+                diags.push(Diagnostic {
+                    code: "PHY-W003".to_string(),
+                    severity: LintSeverity::Warn,
+                    category: "concave_single_hull".to_string(),
+                    entity: Some(e.name.clone()),
+                    related_entity: None,
+                    span: e.source_span,
+                    measured: json!({
+                        "hull_inflation_pct": analysis.hull_inflation_ratio * 100.0,
+                        "mesh_volume_m3": analysis.mesh_volume_m3,
+                        "single_hull_volume_m3": analysis.single_hull_volume_m3
+                    }),
+                    limit: json!({ "max_inflation_pct": cfg.max_hull_inflation_warn * 100.0 }),
+                    message: format!(
+                        "Concave mesh '{}' uses single convex hull (volume inflated by +{:.1}%).",
+                        e.name,
+                        analysis.hull_inflation_ratio * 100.0
+                    ),
+                    hint: "Switch to `collider(\"coacd\", max_hulls=16, threshold=0.04)` to preserve cavities and handles.".to_string(),
+                });
+            }
+
+            if !analysis.is_watertight {
+                diags.push(Diagnostic {
+                    code: "PHY-W004".to_string(),
+                    severity: LintSeverity::Warn,
+                    category: "non_watertight_mesh".to_string(),
+                    entity: Some(e.name.clone()),
+                    related_entity: None,
+                    span: e.source_span,
+                    measured: json!({
+                        "open_boundary_edges": analysis.open_boundary_edges,
+                        "non_manifold_edges": analysis.non_manifold_edges,
+                        "repaired": analysis.repaired
+                    }),
+                    limit: json!({ "open_boundary_edges": 0 }),
+                    message: format!(
+                        "Mesh '{}' is not watertight ({} open edges); mass/CoM estimated with reduced confidence.",
+                        e.name, analysis.open_boundary_edges
+                    ),
+                    hint: "Provide an explicit `mass(...)` override or export a watertight solid mesh.".to_string(),
+                });
+            }
+        }
+    }
+}
+
+/// `PHY-W005`: actuator gain overload (`zeta < 0.2` underdamped oscillation).
+fn check_w005_actuator_gains(scene: &SceneSpec, cfg: &LintConfig, diags: &mut Vec<Diagnostic>) {
+    for e in &scene.entities {
+        if let Some(ref act) = e.actuator {
+            if act.kp > 0.0 {
+                let eff_i = e
+                    .estimated_inertia()
+                    .map(|i| (i[0] + i[1] + i[2]) / 3.0)
+                    .unwrap_or(0.05)
+                    .max(1e-6);
+                let critical_kd = 2.0 * (act.kp * eff_i).sqrt();
+                let zeta = act.kd / critical_kd.max(1e-9);
+                if zeta < cfg.min_damping_ratio_warn {
+                    diags.push(Diagnostic {
+                        code: "PHY-W005".to_string(),
+                        severity: LintSeverity::Warn,
+                        category: "actuator_underdamped".to_string(),
+                        entity: Some(e.name.clone()),
+                        related_entity: None,
+                        span: e.source_span,
+                        measured: json!({ "zeta": zeta, "kp": act.kp, "kd": act.kd }),
+                        limit: json!({ "min_zeta": cfg.min_damping_ratio_warn }),
+                        message: format!(
+                            "Actuator on '{}' is underdamped (zeta={:.3} < {:.2}).",
+                            e.name, zeta, cfg.min_damping_ratio_warn
+                        ),
+                        hint: format!(
+                            "Increase `kd` into the recommended range [{:.2}, {:.2}] for stable tracking.",
+                            0.5 * critical_kd,
+                            1.0 * critical_kd
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    for j in &scene.joints {
+        if let Some(kp) = j.kp {
+            if kp > 0.0 {
+                let kd = j.kd.unwrap_or(j.damping);
+                let eff_i = scene
+                    .find_entity(&j.child)
+                    .and_then(|e| e.estimated_inertia())
+                    .map(|i| (i[0] + i[1] + i[2]) / 3.0)
+                    .unwrap_or(0.05)
+                    + j.armature;
+                let critical_kd = 2.0 * (kp * eff_i.max(1e-6)).sqrt();
+                let zeta = kd / critical_kd.max(1e-9);
+                if zeta < cfg.min_damping_ratio_warn {
+                    diags.push(Diagnostic {
+                        code: "PHY-W005".to_string(),
+                        severity: LintSeverity::Warn,
+                        category: "actuator_underdamped".to_string(),
+                        entity: Some(j.name.clone()),
+                        related_entity: Some(j.child.clone()),
+                        span: j.source_span,
+                        measured: json!({ "zeta": zeta, "kp": kp, "kd": kd }),
+                        limit: json!({ "min_zeta": cfg.min_damping_ratio_warn }),
+                        message: format!(
+                            "Joint '{}' actuator is underdamped (zeta={:.3} < {:.2}).",
+                            j.name, zeta, cfg.min_damping_ratio_warn
+                        ),
+                        hint: format!(
+                            "Increase `kd` to [{:.2}, {:.2}].",
+                            0.5 * critical_kd,
+                            1.0 * critical_kd
+                        ),
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// `PHY-W006`: camera near-plane clipping or severe geometric occlusion (`> 80%`).
+fn check_w006_camera_clip_and_occlusion(scene: &SceneSpec, diags: &mut Vec<Diagnostic>) {
+    for cam_entity in &scene.entities {
+        let Some(ref cam) = cam_entity.camera else {
+            continue;
+        };
+        let cam_pos = DVec3::from_array(cam_entity.pose.pos);
+
+        let mut nearest_dist = f64::INFINITY;
+        let mut nearest_name: Option<&str> = None;
+        let mut occluded_by: Option<&str> = None;
+
+        for other in &scene.entities {
+            if other.name == cam_entity.name || !other.primitive.is_physical() {
+                continue;
+            }
+            if matches!(other.primitive, GeometryPrimitive::Plane { .. }) {
+                continue;
+            }
+            let other_pos = DVec3::from_array(other.pose.pos);
+            let approx_r = approx_bounding_radius(&other.primitive);
+            let center_dist = cam_pos.distance(other_pos);
+            let surface_dist = (center_dist - approx_r).max(0.0);
+
+            if center_dist < approx_r * 0.95 {
+                occluded_by = Some(&other.name);
+            }
+            if surface_dist < nearest_dist {
+                nearest_dist = surface_dist;
+                nearest_name = Some(&other.name);
+            }
+        }
+
+        if let Some(occ) = occluded_by {
+            diags.push(Diagnostic {
+                code: "PHY-W006".to_string(),
+                severity: LintSeverity::Warn,
+                category: "camera_occlusion_or_clip".to_string(),
+                entity: Some(cam_entity.name.clone()),
+                related_entity: Some(occ.to_string()),
+                span: cam_entity.source_span,
+                measured: json!({ "occluded_pct": 100.0, "near_m": cam.near }),
+                limit: json!({ "max_occluded_pct": 80.0 }),
+                message: format!(
+                    "Camera '{}' is embedded inside or >80% occluded by '{}'.",
+                    cam_entity.name, occ
+                ),
+                hint: "Adjust camera `offset(...)` outside the parent/occluding link.".to_string(),
+            });
+        } else if nearest_dist.is_finite() && cam.near > nearest_dist {
+            diags.push(Diagnostic {
+                code: "PHY-W006".to_string(),
+                severity: LintSeverity::Warn,
+                category: "camera_occlusion_or_clip".to_string(),
+                entity: Some(cam_entity.name.clone()),
+                related_entity: nearest_name.map(ToString::to_string),
+                span: cam_entity.source_span,
+                measured: json!({ "near_m": cam.near, "nearest_surface_m": nearest_dist }),
+                limit: json!({ "max_near_m": nearest_dist }),
+                message: format!(
+                    "Camera '{}' near clip plane ({:.3}m) exceeds nearest object distance ({:.3}m).",
+                    cam_entity.name, cam.near, nearest_dist
+                ),
+                hint: format!(
+                    "Decrease camera `near` below {:.3}m or move the camera further back.",
+                    (nearest_dist * 0.5).max(0.005)
+                ),
+            });
+        }
+    }
+}
+
+fn approx_bounding_radius(prim: &GeometryPrimitive) -> f64 {
+    match prim {
+        GeometryPrimitive::Box { size } => {
+            0.5 * (size[0] * size[0] + size[1] * size[1] + size[2] * size[2]).sqrt()
+        }
+        GeometryPrimitive::Sphere { radius } => *radius,
+        GeometryPrimitive::Cylinder { radius, height } => {
+            (radius * radius + 0.25 * height * height).sqrt()
+        }
+        GeometryPrimitive::Ramp { length, width, .. } => {
+            0.5 * (length * length + width * width).sqrt()
+        }
+        _ => 0.1,
+    }
+}
+
+fn fuzzy_top_k(query: &str, candidates: &[String], k: usize) -> Vec<String> {
+    let mut scored: Vec<(usize, &String)> = candidates
+        .iter()
+        .map(|c| (levenshtein(query, c), c))
+        .collect();
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    scored.into_iter().take(k).map(|(_, s)| s.clone()).collect()
+}
+
+fn levenshtein(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
+/// Summary returned by a transactional `define` commit/rollback attempt.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DefineOutcome {
+    pub committed: bool,
+    pub rolled_back: bool,
+    pub bodies: usize,
+    pub dof: usize,
+    pub actuators: usize,
+    pub dt_ms: f64,
+    pub static_stability: Vec<StaticStabilityReport>,
+    pub lints: Vec<Diagnostic>,
+}
+
+/// Copy-on-Write transactional wrapper guaranteeing 100% rollback on lint/compile failure.
+pub struct TransactionalWorld<K: SimKernel> {
+    scene: Option<Arc<SceneSpec>>,
+    kernel: Option<K>,
+    state_snapshot: Option<SimStateBlob>,
+    lint_config: LintConfig,
+}
+
+impl<K: SimKernel> TransactionalWorld<K> {
+    pub fn new(lint_config: LintConfig) -> Self {
+        Self {
+            scene: None,
+            kernel: None,
+            state_snapshot: None,
+            lint_config,
+        }
+    }
+
+    pub fn active_scene(&self) -> Option<&Arc<SceneSpec>> {
+        self.scene.as_ref()
+    }
+
+    pub fn kernel(&self) -> Option<&K> {
+        self.kernel.as_ref()
+    }
+
+    pub fn kernel_mut(&mut self) -> Option<&mut K> {
+        self.kernel.as_mut()
+    }
+
+    /// Atomically validate, compile, zero-step lint, and commit `new_scene`.
+    ///
+    /// When `strict == true`, any `ERROR` lint or compilation failure rolls back completely
+    /// to the previous `Arc<SceneSpec>` and kernel state without mutating active state.
+    pub fn define(&mut self, new_scene: SceneSpec, strict: bool) -> DefineOutcome {
+        // Stage 1: static Physics Lint
+        let mut report = lint_scene_static(&new_scene, &self.lint_config);
+        if strict && report.has_errors() {
+            return self.rolled_back_outcome(report.diagnostics);
+        }
+
+        // Stage 2: compile candidate kernel in isolation (never mutates self.kernel until commit)
+        let mut candidate_kernel = match K::compile_scene(&new_scene) {
+            Ok(k) => k,
+            Err(KernelError::Compile(msg)) | Err(KernelError::Backend(msg)) => {
+                report.diagnostics.push(Diagnostic {
+                    code: "PHY-E004".to_string(),
+                    severity: LintSeverity::Error,
+                    category: "kernel_compile_failed".to_string(),
+                    entity: None,
+                    related_entity: None,
+                    span: None,
+                    measured: json!({ "error": msg }),
+                    limit: json!({ "valid_model": true }),
+                    message: format!("Physics kernel failed to compile scene: {msg}"),
+                    hint: "Check geometry dimensions, masses, and joint definitions.".to_string(),
+                });
+                return self.rolled_back_outcome(report.diagnostics);
+            }
+            Err(e) => {
+                report.diagnostics.push(Diagnostic {
+                    code: "PHY-E005".to_string(),
+                    severity: LintSeverity::Error,
+                    category: "kernel_error".to_string(),
+                    entity: None,
+                    related_entity: None,
+                    span: None,
+                    measured: json!({ "error": e.to_string() }),
+                    limit: json!({ "valid_model": true }),
+                    message: format!("Kernel initialization failed: {e}"),
+                    hint: "Inspect diagnostics and adjust scene parameters.".to_string(),
+                });
+                return self.rolled_back_outcome(report.diagnostics);
+            }
+        };
+
+        // Stage 3: zero-step forward invariant lint
+        lint_zero_step_kernel(
+            &new_scene,
+            &mut candidate_kernel,
+            &self.lint_config,
+            &mut report,
+        );
+
+        if strict && report.has_errors() {
+            // Candidate kernel is simply dropped; previous scene + kernel remain untouched.
+            return self.rolled_back_outcome(report.diagnostics);
+        }
+
+        let snapshot = candidate_kernel.capture_state().ok();
+        let bodies = candidate_kernel.nbody();
+        let dof = candidate_kernel.nv();
+        let actuators = candidate_kernel.nu();
+        let dt_ms = candidate_kernel.dt() * 1000.0;
+        let static_stability = candidate_kernel.static_stability();
+
+        self.scene = Some(Arc::new(new_scene));
+        self.kernel = Some(candidate_kernel);
+        self.state_snapshot = snapshot;
+
+        DefineOutcome {
+            committed: true,
+            rolled_back: false,
+            bodies,
+            dof,
+            actuators,
+            dt_ms,
+            static_stability,
+            lints: report.diagnostics,
+        }
+    }
+
+    fn rolled_back_outcome(&self, lints: Vec<Diagnostic>) -> DefineOutcome {
+        let (bodies, dof, actuators, dt_ms, static_stability) = match &self.kernel {
+            Some(k) => (
+                k.nbody(),
+                k.nv(),
+                k.nu(),
+                k.dt() * 1000.0,
+                k.static_stability(),
+            ),
+            None => (0, 0, 0, 0.0, Vec::new()),
+        };
+        DefineOutcome {
+            committed: false,
+            rolled_back: true,
+            bodies,
+            dof,
+            actuators,
+            dt_ms,
+            static_stability,
+            lints,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{
+        ActuatorSpec, CameraSpec, EntitySpec, JointKind, JointSpec, MaterialSpec, Pose,
+    };
+
+    fn base_scene() -> SceneSpec {
+        let mut s = SceneSpec::default();
+        s.anchors.insert(
+            "floor.top".to_string(),
+            crate::types::AnchorFrame {
+                pos: [0.0, 0.0, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                tangent: [1.0, 0.0, 0.0],
+                quat: [1.0, 0.0, 0.0, 0.0],
+            },
+        );
+        s.anchors.insert(
+            "table.top".to_string(),
+            crate::types::AnchorFrame {
+                pos: [0.0, 0.0, 0.75],
+                normal: [0.0, 0.0, 1.0],
+                tangent: [1.0, 0.0, 0.0],
+                quat: [1.0, 0.0, 0.0, 0.0],
+            },
+        );
+        s
+    }
+
+    fn box_entity(name: &str, size: [f64; 3], mass: Option<f64>) -> EntitySpec {
+        EntitySpec {
+            name: name.to_string(),
+            primitive: GeometryPrimitive::Box { size },
+            is_static: false,
+            material: MaterialSpec::default(),
+            mass_override: mass,
+            inertia_override: None,
+            collider: Default::default(),
+            pose: Pose::from_pos([0.0, 0.0, 1.0]),
+            initial_vel: [0.0; 3],
+            initial_ang_vel: [0.0; 3],
+            probes: Vec::new(),
+            mount_parent: None,
+            actuator: None,
+            camera: None,
+            source_span: Some(crate::types::SourceSpan { line: 10, col: 1 }),
+            mesh_analysis: None,
+        }
+    }
+
+    #[test]
+    fn lint_catches_all_static_error_and_warn_codes() {
+        let cfg = LintConfig::default();
+
+        // PHY-E002: negative mass & triangle-inequality inertia violation
+        let mut s = base_scene();
+        s.entities
+            .push(box_entity("neg_mass", [0.1, 0.1, 0.1], Some(-2.0)));
+        let mut bad_i = box_entity("bad_inertia", [0.1, 0.1, 0.1], Some(1.0));
+        bad_i.inertia_override = Some([0.1, 0.1, 1.0]); // 0.1 + 0.1 < 1.0
+        s.entities.push(bad_i);
+        let r = lint_scene_static(&s, &cfg);
+        assert_eq!(
+            r.error_codes().iter().filter(|&&c| c == "PHY-E002").count(),
+            2
+        );
+
+        // PHY-E003: limit_min >= limit_max AND q0 out of range
+        let mut s = base_scene();
+        s.entities.push(box_entity("a", [0.1, 0.1, 0.1], Some(1.0)));
+        s.entities.push(box_entity("b", [0.1, 0.1, 0.1], Some(1.0)));
+        s.joints.push(JointSpec {
+            name: "j_inv".to_string(),
+            kind: JointKind::Hinge,
+            parent: "a".to_string(),
+            child: "b".to_string(),
+            anchor: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            limit_min: Some(1.0),
+            limit_max: Some(-1.0),
+            initial_q: 0.0,
+            damping: 0.1,
+            stiffness: 0.0,
+            armature: 0.0,
+            kp: None,
+            kd: None,
+            max_torque: None,
+            source_span: None,
+        });
+        s.joints.push(JointSpec {
+            name: "j_oob".to_string(),
+            kind: JointKind::Hinge,
+            parent: "a".to_string(),
+            child: "b".to_string(),
+            anchor: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            limit_min: Some(-0.5),
+            limit_max: Some(0.5),
+            initial_q: 1.2,
+            damping: 0.1,
+            stiffness: 0.0,
+            armature: 0.0,
+            kp: None,
+            kd: None,
+            max_torque: None,
+            source_span: None,
+        });
+        let r = lint_scene_static(&s, &cfg);
+        assert_eq!(
+            r.error_codes().iter().filter(|&&c| c == "PHY-E003").count(),
+            2
+        );
+
+        // PHY-E004: degenerate geometry
+        let mut s = base_scene();
+        s.entities
+            .push(box_entity("zero_box", [0.0, 0.1, 0.1], Some(1.0)));
+        let r = lint_scene_static(&s, &cfg);
+        assert!(r.error_codes().contains(&"PHY-E004"));
+
+        // PHY-E005: excessive timestep
+        let mut s = base_scene();
+        s.world.dt_s = 0.25;
+        let r = lint_scene_static(&s, &cfg);
+        assert!(r.error_codes().contains(&"PHY-E005"));
+
+        // PHY-E006: dangling reference with fuzzy suggestions
+        let mut s = base_scene();
+        s.unresolved_refs.push(crate::types::UnresolvedRef {
+            entity: "cup".to_string(),
+            kind: "on".to_string(),
+            target: "tabel.top".to_string(),
+            span: None,
+        });
+        let r = lint_scene_static(&s, &cfg);
+        assert!(r.error_codes().contains(&"PHY-E006"));
+        assert!(r.diagnostics[0].hint.contains("table.top"));
+
+        // PHY-E007: control rate not integer multiple of dt
+        let mut s = base_scene();
+        s.world.dt_s = 0.003;
+        s.world.control_rate_hz = Some(50.0); // 20ms / 3ms = 6.6667
+        let r = lint_scene_static(&s, &cfg);
+        assert!(r.error_codes().contains(&"PHY-E007"));
+
+        // PHY-W002 (mass ratio > 500:1), PHY-W005 (underdamped actuator), PHY-W006 (camera near clip)
+        let mut s = base_scene();
+        let heavy = box_entity("heavy", [0.5, 0.5, 0.5], Some(1000.0));
+        let mut light = box_entity("light", [0.05, 0.05, 0.05], Some(0.5));
+        light.actuator = Some(ActuatorSpec {
+            mode: "joint_pos".to_string(),
+            kp: 20.0,
+            kd: 0.001,
+            max_torque: 10.0,
+        });
+        s.entities.push(heavy);
+        s.entities.push(light);
+        s.joints.push(JointSpec {
+            name: "link".to_string(),
+            kind: JointKind::Hinge,
+            parent: "heavy".to_string(),
+            child: "light".to_string(),
+            anchor: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            limit_min: Some(-1.0),
+            limit_max: Some(1.0),
+            initial_q: 0.0,
+            damping: 0.0,
+            stiffness: 0.0,
+            armature: 0.0,
+            kp: None,
+            kd: None,
+            max_torque: None,
+            source_span: None,
+        });
+        let mut cam = box_entity("cam_wrist", [0.01, 0.01, 0.01], None);
+        cam.primitive = GeometryPrimitive::Camera;
+        cam.pose = Pose::from_pos([0.0, 0.0, 1.6]); // ~0.16m from heavy surface
+        cam.camera = Some(CameraSpec {
+            res: [224, 224],
+            fov_deg: 65.0,
+            channels: vec!["rgb".to_string()],
+            near: 0.5,
+            far: 2.0,
+        });
+        s.entities.push(cam);
+
+        let r = lint_scene_static(&s, &cfg);
+        assert!(
+            r.warn_codes().contains(&"PHY-W002"),
+            "missing PHY-W002: {:?}",
+            r.diagnostics
+        );
+        assert!(
+            r.warn_codes().contains(&"PHY-W005"),
+            "missing PHY-W005: {:?}",
+            r.diagnostics
+        );
+        assert!(
+            r.warn_codes().contains(&"PHY-W006"),
+            "missing PHY-W006: {:?}",
+            r.diagnostics
+        );
+
+        // PHY-W003 (concave single hull > 25% inflation) and PHY-W004 (non-watertight open mesh)
+        let mut s_mesh = base_scene();
+        let mut mesh_e = box_entity("mug", [0.1, 0.1, 0.1], Some(0.3));
+        mesh_e.collider.mode = ColliderMode::Hull;
+        mesh_e.mesh_analysis = Some(crate::types::MeshAnalysis {
+            vertex_count: 16,
+            triangle_count: 24,
+            open_boundary_edges: 4,
+            non_manifold_edges: 0,
+            is_watertight: false,
+            has_non_finite: false,
+            mesh_volume_m3: 0.0004,
+            single_hull_volume_m3: 0.0007,
+            hull_inflation_ratio: 0.75,
+            repaired: true,
+            mass_props: crate::types::MassProperties {
+                volume_m3: 0.0004,
+                mass_kg: 0.3,
+                com: [0.0; 3],
+                inertia_com: [[0.001, 0.0, 0.0], [0.0, 0.001, 0.0], [0.0, 0.0, 0.001]],
+                principal_inertia: [0.001, 0.001, 0.001],
+                is_valid: true,
+            },
+            hulls: Vec::new(),
+            cache_hit: false,
+            content_sha256: "test".to_string(),
+        });
+        s_mesh.entities.push(mesh_e);
+        let rm = lint_scene_static(&s_mesh, &cfg);
+        assert!(
+            rm.warn_codes().contains(&"PHY-W003"),
+            "missing PHY-W003: {:?}",
+            rm.diagnostics
+        );
+        assert!(
+            rm.warn_codes().contains(&"PHY-W004"),
+            "missing PHY-W004: {:?}",
+            rm.diagnostics
+        );
+    }
+}

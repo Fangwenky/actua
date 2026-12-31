@@ -1,0 +1,30 @@
+// Copyright 2026 Actua Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `actua-kernel`: Pluggable `SimKernel` trait, Physics Lint gate (7 ERROR + 6 WARN),
+//! CoW transactional commit/rollback, and STL/OBJ/GLB asset + convex decomposition pipeline.
+
+pub mod assets;
+pub mod kernel;
+pub mod lint;
+pub mod types;
+
+pub use assets::{
+    analyze_manifold, compute_convex_hull, compute_mass_properties, compute_mesh_cache_key,
+    decompose_convex, load_mesh_bytes, load_mesh_file, repair_mesh, AssetCache, AssetError,
+    MeshFormat,
+};
+pub use kernel::{
+    BodyState, ContactRecord, EnergySnapshot, EntityHandle, KernelError, KernelProvenance,
+    Perturbation, SimKernel, SimStateBlob, StructuralOp,
+};
+pub use lint::{
+    is_valid_principal_inertia, lint_scene_static, lint_zero_step_kernel, DefineOutcome,
+    LintConfig, LintReport, TransactionalWorld,
+};
+pub use types::{
+    ActuatorSpec, AnchorFrame, CameraSpec, ColliderMode, ColliderSpec, ConvexHullMesh, Diagnostic,
+    EntitySpec, GeometryPrimitive, GoalSpec, Integrator, JointKind, JointSpec, LintSeverity,
+    MassProperties, MaterialSpec, MeshAnalysis, ParamSpec, Pose, SceneSpec, SourceSpan,
+    StaticStabilityReport, TriangleMesh, UnresolvedRef, WorldConfig,
+};

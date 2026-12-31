@@ -1,0 +1,200 @@
+// Copyright 2026 Actua Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Pluggable `SimKernel` trait and runtime state/perturbation contracts.
+
+use crate::types::{EntitySpec, SceneSpec, StaticStabilityReport};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+/// Stable semantic handle into a kernel object (body, geom, joint, actuator, equality).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct EntityHandle(pub u32);
+
+/// Platform & engine provenance attached to authoritative runs and timeline roots.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KernelProvenance {
+    pub engine: String,
+    pub version: String,
+    /// e.g. `"linux-x86_64-mj4.2.0"` per `docs/alignment.md`.
+    pub platform_tag: String,
+    pub abi_hash: [u8; 32],
+}
+
+/// Serialized deterministic physics state blob (e.g. MuJoCo `mjSTATE_INTEGRATION`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimStateBlob {
+    pub bytes: Vec<u8>,
+}
+
+impl SimStateBlob {
+    pub fn sha256(&self) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(&self.bytes);
+        h.finalize().into()
+    }
+
+    pub fn sha256_hex(&self) -> String {
+        hex::encode(self.sha256())
+    }
+}
+
+/// Active contact pair read from the physics kernel.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContactRecord {
+    pub geom_a: String,
+    pub geom_b: String,
+    pub body_a: String,
+    pub body_b: String,
+    /// Signed distance in meters (`< 0.0` indicates penetration).
+    pub dist_m: f64,
+    pub pos: [f64; 3],
+    pub normal: [f64; 3],
+    pub normal_force_n: f64,
+    pub tangent_force_n: f64,
+}
+
+/// Dynamic or static rigid body state at the current simulation step.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BodyState {
+    pub name: String,
+    pub pos: [f64; 3],
+    pub quat: [f64; 4],
+    pub lin_vel: [f64; 3],
+    pub ang_vel: [f64; 3],
+    pub mass_kg: f64,
+    pub com: [f64; 3],
+    pub up_world: [f64; 3],
+}
+
+/// Mechanical energy snapshot at the current step.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct EnergySnapshot {
+    pub potential_j: f64,
+    pub kinetic_j: f64,
+    pub total_j: f64,
+}
+
+/// Sub-10us in-place runtime perturbations (zero recompilation).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Perturbation {
+    ApplyWrench {
+        body: EntityHandle,
+        force: [f64; 3],
+        torque: [f64; 3],
+    },
+    ClearWrench {
+        body: EntityHandle,
+    },
+    SetGeomFriction {
+        geom: EntityHandle,
+        friction: [f64; 3],
+    },
+    SetBodyMass {
+        body: EntityHandle,
+        mass_kg: f64,
+    },
+    SetBodyPose {
+        body: EntityHandle,
+        pos: [f64; 3],
+        quat: [f64; 4],
+    },
+    SetBodyVelocity {
+        body: EntityHandle,
+        lin_vel: [f64; 3],
+        ang_vel: [f64; 3],
+    },
+    SetEqualityActive {
+        equality: EntityHandle,
+        active: bool,
+    },
+    SetControl {
+        actuator: EntityHandle,
+        value: f64,
+    },
+}
+
+/// Structural scene mutations routed through `mjSpec` + `mj_recompile`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum StructuralOp {
+    AddEntity(Box<EntitySpec>),
+    RemoveEntity { name: String },
+    UpdateGeomSize { name: String, size: [f64; 3] },
+}
+
+/// Errors returned by `SimKernel` backends.
+#[derive(Debug, Error)]
+pub enum KernelError {
+    #[error("scene compilation failed: {0}")]
+    Compile(String),
+    #[error("structural recompilation failed: {0}")]
+    Recompile(String),
+    #[error("invalid handle or unknown entity: {0}")]
+    InvalidHandle(String),
+    #[error("state snapshot mismatch: expected {expected} bytes, got {actual}")]
+    StateSizeMismatch { expected: usize, actual: usize },
+    #[error("numerical divergence detected: {0}")]
+    Diverged(String),
+    #[error("backend error: {0}")]
+    Backend(String),
+}
+
+/// Pluggable physics engine abstraction (V1: MuJoCo 4.2.x via `actua-mj`).
+pub trait SimKernel {
+    fn provenance(&self) -> KernelProvenance;
+
+    fn step(&mut self) -> Result<(), KernelError>;
+
+    fn step_n(&mut self, steps: u64) -> Result<(), KernelError> {
+        for _ in 0..steps {
+            self.step()?;
+        }
+        Ok(())
+    }
+
+    fn forward(&mut self) -> Result<(), KernelError>;
+
+    fn sim_time(&self) -> f64;
+    fn dt(&self) -> f64;
+
+    fn nq(&self) -> usize;
+    fn nv(&self) -> usize;
+    fn nbody(&self) -> usize;
+    fn ngeom(&self) -> usize;
+    fn nu(&self) -> usize;
+
+    fn resolve_body(&self, name: &str) -> Option<EntityHandle>;
+    fn resolve_geom(&self, name: &str) -> Option<EntityHandle>;
+    fn resolve_joint(&self, name: &str) -> Option<EntityHandle>;
+    fn resolve_actuator(&self, name: &str) -> Option<EntityHandle>;
+
+    /// High-frequency in-place perturbation (`< 10 us` target, no recompilation).
+    fn apply_perturbation(&mut self, perturbation: &Perturbation) -> Result<(), KernelError>;
+
+    /// Structural scene edit preserving unremoved bodies' state via `mjSpec`/`mj_recompile`.
+    fn apply_structural_edit(&mut self, op: StructuralOp) -> Result<(), KernelError>;
+
+    /// Full deterministic state capture (`mjSTATE_INTEGRATION`).
+    fn capture_state(&self) -> Result<SimStateBlob, KernelError>;
+
+    /// Bit-exact state restoration.
+    fn restore_state(&mut self, state: &SimStateBlob) -> Result<(), KernelError>;
+
+    fn body_states(&self) -> Vec<BodyState>;
+    fn body_state(&self, name: &str) -> Option<BodyState>;
+    fn contacts(&self) -> Vec<ContactRecord>;
+    fn energy(&self) -> EnergySnapshot;
+    fn qpos(&self) -> Vec<f64>;
+    fn qvel(&self) -> Vec<f64>;
+    fn solver_max_iters(&self) -> u32;
+    fn has_non_finite_state(&self) -> bool;
+
+    fn static_stability(&self) -> Vec<StaticStabilityReport>;
+    fn to_mjcf_xml(&self) -> Result<String, KernelError>;
+
+    /// Rebuild a kernel instance from a `SceneSpec` (factory helper for transactions/replay).
+    fn compile_scene(scene: &SceneSpec) -> Result<Self, KernelError>
+    where
+        Self: Sized;
+}
