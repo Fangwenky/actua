@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark" data-mode="A" data-view="workspace">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Actua Studio — Precision Kinetic Instrument</title>
+  <script>
+    // Zero-flicker theme & standalone viewer bootstrap before first paint
+    (function () {
+      try {
+        var params = new URLSearchParams(window.location.search);
+        var urlTheme = params.get('theme');
+        var savedTheme = window.localStorage.getItem('actua.studio.theme');
+        var theme = (urlTheme === 'light' || urlTheme === 'dark')
+          ? urlTheme
+          : (savedTheme === 'light' || savedTheme === 'dark' ? savedTheme : 'dark');
+        document.documentElement.dataset.theme = theme;
+
+        var modeParam = (params.get('mode') || '').toLowerCase();
+        var standalone = params.get('standalone');
+        var viewParam = (params.get('view') || '').toLowerCase();
+        var isViewer = modeParam === 'viewer' || standalone === '1' || standalone === 'true' || viewParam === 'export' || viewParam === 'viewer';
+        document.documentElement.dataset.view = isViewer ? 'export' : 'workspace';
+
+        var sceneParam = (params.get('scene') || '').toUpperCase();
+        if (sceneParam === 'A' || sceneParam === 'B' || sceneParam === 'C') {
+          document.documentElement.dataset.mode = sceneParam;
+        }
+      } catch (_) {}
+    })();
+  </script>
+</head>
+<body>
+  <div id="app"></div>
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>
