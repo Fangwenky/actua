@@ -434,3 +434,447 @@ describe('ActuaWsClient Provenance, Arbiter State Machine & Socket Lifecycle', (
     vi.useRealTimers();
   });
 });
+
+describe('Phase 2 (M2) WS Protocol Backward Compatibility & New Embodied Frames', () => {
+  const validPngB64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+
+  it('remains 100% backward compatible with all 8 M1 server messages and 4 client messages', () => {
+    // 4 M1 client -> server messages
+    expect(
+      JSON.parse(
+        encodeClientMessage({
+          type: 'client_hello',
+          client_id: 'c1',
+          protocol_ver: '0.2.0',
+          capabilities: {
+            supports_handoff_blending: true,
+            default_handoff_blend_ms: 200,
+            supports_human_perturb: true,
+          },
+        })
+      ).type
+    ).toBe('client_hello');
+    expect(
+      JSON.parse(encodeClientMessage({ type: 'playback_cmd', action: 'play', branch_id: 'main' })).type
+    ).toBe('playback_cmd');
+    expect(
+      JSON.parse(
+        encodeClientMessage({
+          type: 'intervene_cmd',
+          action: 'fork',
+          branch: 'main',
+          at_step: 10,
+          actor: 'human:web_viewport',
+        })
+      ).type
+    ).toBe('intervene_cmd');
+    expect(JSON.parse(encodeClientMessage({ type: 'ping', client_ts_ms: 1234 })).type).toBe('ping');
+
+    // 8 M1 server -> studio messages
+    const m1Samples = [
+      {
+        type: 'session_hello',
+        protocol_ver: '0.1.0',
+        session_id: 's1',
+        scene_id: 'scene_a_inclined_plane',
+        scene_name: 'a',
+        authority: 'preview',
+        dt_ns: 2_000_000,
+        duration_s: 5.0,
+        control_state: 'IDLE',
+        active_branch_id: 'main',
+      },
+      {
+        type: 'pose_frame',
+        sim_step: 1,
+        sim_time_ns: 2_000_000,
+        branch_id: 'main',
+        authority: 'preview',
+        control_state: 'POLICY_AUTONOMOUS',
+        bodies: [makeBody('slider', 0)],
+        contacts: [],
+        telemetry: validTelemetry,
+      },
+      {
+        type: 'timeline_sync',
+        active_branch_id: 'main',
+        compare_branch_id: null,
+        branches: [
+          {
+            id: 'main',
+            name: 'main',
+            parent_id: null,
+            fork_step: 0,
+            fork_time_s: 0,
+            origin: 'baseline',
+            params: { friction: 0.25 },
+            perturbations: [],
+            takeover_spans: [],
+            markers: [],
+          },
+        ],
+        events: [],
+      },
+      {
+        type: 'control_state_change',
+        prev_state: 'IDLE',
+        new_state: 'POLICY_AUTONOMOUS',
+        sim_step: 1,
+        reset_action_chunk: false,
+        blend_duration_ms: 200,
+      },
+      {
+        type: 'authority_handoff',
+        from_authority: 'preview',
+        to_authority: 'native',
+        platform_tag: 'linux-x86_64-mj4.2.0',
+        sim_step: 2,
+        blend_duration_ms: 200,
+        authoritative_bodies: [makeBody('slider', 0.1)],
+      },
+      {
+        type: 'event_appended',
+        event: {
+          event_id: 'e1',
+          step: 2,
+          t_s: 0.02,
+          branch_id: 'main',
+          actor: 'agent',
+          actor_label: 'Agent',
+          category: 'agent',
+          kind: 'define_commit',
+          title: 'OK',
+          description: 'OK',
+        },
+      },
+      {
+        type: 'lint_diagnostics',
+        committed: true,
+        rolled_back: false,
+        diagnostics: [],
+      },
+      {
+        type: 'pong',
+        client_ts_ms: 10,
+        server_ts_ms: 12,
+      },
+    ];
+
+    for (const sample of m1Samples) {
+      const decoded = decodeServerMessage(JSON.stringify(sample));
+      expect(decoded?.type).toBe(sample.type);
+    }
+  });
+
+  it('decodes valid camera_pip_frame, joint_telemetry_frame, and policy_status messages', () => {
+    const camMsg = decodeServerMessage(
+      JSON.stringify({
+        type: 'camera_pip_frame',
+        camera_id: 'wrist',
+        encoding: 'depth16_png_b64',
+        width: 224,
+        height: 224,
+        sim_step: 42,
+        sim_time_ns: 84_000_000,
+        data_b64: validPngB64,
+        depth_min_m: 0.03,
+        depth_max_m: 1.5,
+      })
+    );
+    expect(camMsg?.type).toBe('camera_pip_frame');
+
+    const jointMsg = decodeServerMessage(
+      JSON.stringify({
+        type: 'joint_telemetry_frame',
+        sim_step: 42,
+        sim_time_ns: 84_000_000,
+        joints: [
+          {
+            name: 'shoulder_lift',
+            pos_rad: 0.45,
+            vel_rad_s: -0.12,
+            torque_nm: 10.5,
+            torque_limit_nm: 12.0,
+            limit_min_rad: -1.57,
+            limit_max_rad: 1.57,
+          },
+        ],
+        ee_pos_err_m: 0.0125,
+        grasp_slip_detected: true,
+        stage_progress: 0.65,
+      })
+    );
+    expect(jointMsg?.type).toBe('joint_telemetry_frame');
+
+    const policyMsg = decodeServerMessage(
+      JSON.stringify({
+        type: 'policy_status',
+        policy_name: 'pi0-fast-v2',
+        connected: true,
+        control_hz: 20,
+        p99_latency_ms: 14.8,
+        clock_mode: 'lockstep',
+        action_chunk_len: 16,
+        action_chunk_idx: 3,
+        reset_action_chunk_count: 1,
+      })
+    );
+    expect(policyMsg?.type).toBe('policy_status');
+  });
+
+  it('rejects malformed, out-of-range, non-finite, or bad-enum M2 payloads safely', () => {
+    const invalidPayloads = [
+      // camera_pip_frame: XSS camera_id
+      {
+        type: 'camera_pip_frame',
+        camera_id: '<img src=x>',
+        encoding: 'rgb8_png_b64',
+        width: 224,
+        height: 224,
+        sim_step: 1,
+        sim_time_ns: 1000,
+        data_b64: validPngB64,
+      },
+      // camera_pip_frame: invalid encoding enum
+      {
+        type: 'camera_pip_frame',
+        camera_id: 'wrist',
+        encoding: 'svg_xml',
+        width: 224,
+        height: 224,
+        sim_step: 1,
+        sim_time_ns: 1000,
+        data_b64: validPngB64,
+      },
+      // camera_pip_frame: bad base64 characters / injection
+      {
+        type: 'camera_pip_frame',
+        camera_id: 'wrist',
+        encoding: 'jpeg_b64',
+        width: 224,
+        height: 224,
+        sim_step: 1,
+        sim_time_ns: 1000,
+        data_b64: 'javascript:alert(1)',
+      },
+      // camera_pip_frame: depth_max_m <= depth_min_m
+      {
+        type: 'camera_pip_frame',
+        camera_id: 'wrist',
+        encoding: 'depth16_png_b64',
+        width: 224,
+        height: 224,
+        sim_step: 1,
+        sim_time_ns: 1000,
+        data_b64: validPngB64,
+        depth_min_m: 1.5,
+        depth_max_m: 1.0,
+      },
+      // camera_pip_frame: non-positive width
+      {
+        type: 'camera_pip_frame',
+        camera_id: 'wrist',
+        encoding: 'rgb8_png_b64',
+        width: 0,
+        height: 224,
+        sim_step: 1,
+        sim_time_ns: 1000,
+        data_b64: validPngB64,
+      },
+      // joint_telemetry_frame: torque_limit_nm <= 0
+      {
+        type: 'joint_telemetry_frame',
+        sim_step: 1,
+        sim_time_ns: 1000,
+        joints: [
+          {
+            name: 'j1',
+            pos_rad: 0,
+            vel_rad_s: 0,
+            torque_nm: 1,
+            torque_limit_nm: 0,
+            limit_min_rad: -1,
+            limit_max_rad: 1,
+          },
+        ],
+        ee_pos_err_m: 0.01,
+        grasp_slip_detected: false,
+        stage_progress: 0.5,
+      },
+      // joint_telemetry_frame: limit_max_rad <= limit_min_rad
+      {
+        type: 'joint_telemetry_frame',
+        sim_step: 1,
+        sim_time_ns: 1000,
+        joints: [
+          {
+            name: 'j1',
+            pos_rad: 0,
+            vel_rad_s: 0,
+            torque_nm: 1,
+            torque_limit_nm: 5,
+            limit_min_rad: 1,
+            limit_max_rad: -1,
+          },
+        ],
+        ee_pos_err_m: 0.01,
+        grasp_slip_detected: false,
+        stage_progress: 0.5,
+      },
+      // joint_telemetry_frame: stage_progress out of [0, 1]
+      {
+        type: 'joint_telemetry_frame',
+        sim_step: 1,
+        sim_time_ns: 1000,
+        joints: [],
+        ee_pos_err_m: 0.01,
+        grasp_slip_detected: false,
+        stage_progress: 1.25,
+      },
+      // policy_status: bad clock_mode enum
+      {
+        type: 'policy_status',
+        policy_name: 'pi0',
+        connected: true,
+        control_hz: 20,
+        p99_latency_ms: 10,
+        clock_mode: 'free_run',
+        action_chunk_len: 16,
+        action_chunk_idx: 0,
+        reset_action_chunk_count: 0,
+      },
+      // policy_status: action_chunk_len <= 0
+      {
+        type: 'policy_status',
+        policy_name: 'pi0',
+        connected: true,
+        control_hz: 20,
+        p99_latency_ms: 10,
+        clock_mode: 'paced',
+        action_chunk_len: 0,
+        action_chunk_idx: 0,
+        reset_action_chunk_count: 0,
+      },
+    ];
+
+    for (const payload of invalidPayloads) {
+      expect(decodeServerMessage(JSON.stringify(payload))).toBeNull();
+    }
+
+    // Non-finite numeric overflow in joint_telemetry_frame
+    expect(
+      decodeServerMessage(
+        '{"type":"joint_telemetry_frame","sim_step":1,"sim_time_ns":1000,"joints":[],"ee_pos_err_m":1e309,"grasp_slip_detected":false,"stage_progress":0.5}'
+      )
+    ).toBeNull();
+  });
+
+  it('stores latest M2 frames in ActuaWsClient, counts malformed drops, and clears state on disconnect', () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    let socket: MockWebSocket | null = null;
+    const receivedCams: string[] = [];
+    let receivedJoints = 0;
+    let receivedPolicy = 0;
+
+    const client = new ActuaWsClient({
+      wsFactory: () => {
+        socket = new MockWebSocket();
+        return socket;
+      },
+    });
+    client.setListeners({
+      onCameraPipFrame: (f) => receivedCams.push(f.camera_id),
+      onJointTelemetryFrame: () => {
+        receivedJoints += 1;
+      },
+      onPolicyStatus: () => {
+        receivedPolicy += 1;
+      },
+    });
+
+    client.connect();
+    socket!.open();
+
+    socket!.receive({
+      type: 'camera_pip_frame',
+      camera_id: 'wrist',
+      encoding: 'rgb8_png_b64',
+      width: 224,
+      height: 224,
+      sim_step: 5,
+      sim_time_ns: 10_000_000,
+      data_b64: validPngB64,
+    });
+    socket!.receive({
+      type: 'camera_pip_frame',
+      camera_id: 'third_person',
+      encoding: 'jpeg_b64',
+      width: 320,
+      height: 240,
+      sim_step: 5,
+      sim_time_ns: 10_000_000,
+      data_b64: validPngB64,
+    });
+    socket!.receive({
+      type: 'joint_telemetry_frame',
+      sim_step: 5,
+      sim_time_ns: 10_000_000,
+      joints: [
+        {
+          name: 'gripper',
+          pos_rad: 0.4,
+          vel_rad_s: 0.1,
+          torque_nm: 6.2,
+          torque_limit_nm: 6.0,
+          limit_min_rad: 0,
+          limit_max_rad: 1.1,
+        },
+      ],
+      ee_pos_err_m: 0.014,
+      grasp_slip_detected: true,
+      stage_progress: 0.45,
+    });
+    socket!.receive({
+      type: 'policy_status',
+      policy_name: 'pi0-fast',
+      connected: true,
+      control_hz: 20,
+      p99_latency_ms: 15.2,
+      clock_mode: 'lockstep',
+      action_chunk_len: 16,
+      action_chunk_idx: 7,
+      reset_action_chunk_count: 2,
+    });
+
+    // Malformed M2 frame increments droppedMessages without throwing
+    socket!.receive({
+      type: 'policy_status',
+      policy_name: 'pi0-fast',
+      connected: true,
+      control_hz: -5,
+      p99_latency_ms: 10,
+      clock_mode: 'bad_mode',
+      action_chunk_len: 16,
+      action_chunk_idx: 0,
+      reset_action_chunk_count: 0,
+    });
+
+    expect(receivedCams).toEqual(['wrist', 'third_person']);
+    expect(receivedJoints).toBe(1);
+    expect(receivedPolicy).toBe(1);
+    expect(client.getDroppedMessageCount()).toBe(1);
+    expect(client.getLatestCameraPipFrame('wrist')?.width).toBe(224);
+    expect(client.getLatestCameraPipFrame('third_person')?.encoding).toBe('jpeg_b64');
+    expect(client.getLatestJointTelemetry()?.grasp_slip_detected).toBe(true);
+    expect(client.getLatestPolicyStatus()?.action_chunk_idx).toBe(7);
+
+    // Switching back to offline demo clears all live embodied state
+    client.disconnectToOfflineDemo();
+    expect(client.getLatestCameraPipFrame('wrist')).toBeNull();
+    expect(client.getLatestCameraPipFrames().size).toBe(0);
+    expect(client.getLatestJointTelemetry()).toBeNull();
+    expect(client.getLatestPolicyStatus()).toBeNull();
+
+    warnSpy.mockRestore();
+  });
+});

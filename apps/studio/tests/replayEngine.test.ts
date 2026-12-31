@@ -69,4 +69,64 @@ describe('OfflineReplayEngine (Deterministic Physics & Multi-Branch Diff)', () =
     const diff = engine.computeBranchDiff(SCENE_C_TABLETOP_GRASP, pushed, main);
     expect(diff.maxDisplacementCm).toBeGreaterThan(5);
   });
+
+  it('P2-1: applies forked branch parameters strictly from fork_step onward with exact 0.0 pre-fork error', () => {
+    const engine = new OfflineReplayEngine();
+
+    for (const scene of [SCENE_A_INCLINED_PLANE, SCENE_B_BRACKET_DROP, SCENE_C_TABLETOP_GRASP]) {
+      const main = scene.initialBranches[0]!;
+      const forked = scene.initialBranches[1]!;
+      expect(forked.fork_step).toBeGreaterThan(0);
+
+      const mainFrames = engine.getTrajectory(scene, main, scene.initialBranches);
+      const forkedFrames = engine.getTrajectory(scene, forked, scene.initialBranches);
+      const primary = scene.primaryDynamicEntity;
+
+      // Every single step strictly before fork_step must have ZERO displacement error
+      for (let step = 0; step < forked.fork_step; step++) {
+        const mb = mainFrames[step]!.bodies.find((b) => b.entity === primary)!;
+        const fb = forkedFrames[step]!.bodies.find((b) => b.entity === primary)!;
+        const disp = Math.hypot(
+          fb.pos[0] - mb.pos[0],
+          fb.pos[1] - mb.pos[1],
+          fb.pos[2] - mb.pos[2]
+        );
+        expect(disp).toBe(0);
+      }
+
+      // After fork_step, the modified parameters/perturbations diverge from main
+      const postDiff = engine.computeBranchDiff(scene, forked, main, scene.initialBranches);
+      expect(postDiff.maxDisplacementCm).toBeGreaterThan(2);
+    }
+  });
+
+  it('P2-2: supports Scene C takeover_spans with synchronized control state, slip clearing, and joint/policy telemetry', () => {
+    const engine = new OfflineReplayEngine();
+    const pushed = SCENE_C_TABLETOP_GRASP.initialBranches[1]!;
+    expect(pushed.takeover_spans.length).toBeGreaterThan(0);
+    const span = pushed.takeover_spans[0]!;
+
+    // Before takeover (during slip window): slip detected and EE tracking error elevated
+    const preTakeover = engine.sampleAt(SCENE_C_TABLETOP_GRASP, pushed, 2.05);
+    expect(preTakeover.jointTelemetry?.grasp_slip_detected).toBe(true);
+    expect(preTakeover.jointTelemetry!.ee_pos_err_m).toBeGreaterThan(0.025);
+
+    // Inside takeover span: HUMAN_TAKEOVER cue active, slip cleared, EE error minimized
+    const midTakeover = engine.sampleAt(
+      SCENE_C_TABLETOP_GRASP,
+      pushed,
+      (span.start_s + span.end_s) / 2
+    );
+    expect(midTakeover.replayControlState).toBe('HUMAN_TAKEOVER');
+    expect(midTakeover.jointTelemetry?.grasp_slip_detected).toBe(false);
+    expect(midTakeover.jointTelemetry!.ee_pos_err_m).toBeLessThan(0.01);
+    expect(midTakeover.jointTelemetry?.joints.length).toBe(6);
+    expect(midTakeover.policyStatus?.clock_mode).toBe('paced');
+
+    // Immediately after takeover end within 200ms blend window: HANDOFF_BLENDING active
+    const duringBlend = engine.sampleAt(SCENE_C_TABLETOP_GRASP, pushed, span.end_s + 0.08);
+    expect(duringBlend.replayControlState).toBe('HANDOFF_BLENDING');
+    expect(duringBlend.policyStatus?.action_chunk_idx).toBe(0);
+    expect(duringBlend.policyStatus?.reset_action_chunk_count).toBeGreaterThanOrEqual(1);
+  });
 });

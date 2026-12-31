@@ -58,6 +58,7 @@ export class ParamSliderPanel {
       bound.valEl.textContent = val.toFixed(spec.precision);
       if (this.draggingKey !== spec.key) {
         bound.input.value = String(val);
+        bound.startVal = val;
       }
     }
   }

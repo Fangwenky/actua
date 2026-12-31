@@ -77,4 +77,59 @@ describe('TimelineDAGStore (Event-Sourced Branching)', () => {
     expect(withTakeover.takeover_spans[0]?.handoff_blend_ms).toBe(200);
     expect(store.getState().events.at(-1)?.payload?.reset_action_chunk).toBe(true);
   });
+
+  it('P2-3: never evicts a branch still referenced as parent_id when exceeding max lane cap', () => {
+    const store = new TimelineDAGStore(SCENE_A_INCLINED_PLANE);
+    // Create a chain of child forks: main -> f1 -> f2 -> f3 -> f4 -> f5
+    store.revertToMain();
+    store.setCurrentTime(0.4);
+    const f1 = store.forkBranch({ prefix: 'c1', origin: 'human' });
+    store.setCurrentTime(0.8);
+    const f2 = store.forkBranch({ prefix: 'c2', origin: 'human' });
+    store.setCurrentTime(1.2);
+    const f3 = store.forkBranch({ prefix: 'c3', origin: 'human' });
+    store.setCurrentTime(1.6);
+    const f4 = store.forkBranch({ prefix: 'c4', origin: 'human' });
+    store.setCurrentTime(2.0);
+    const f5 = store.forkBranch({ prefix: 'c5', origin: 'human' });
+
+    const branches = store.getState().branches;
+    const ids = new Set(branches.map((b) => b.id));
+
+    // Zero dangling parent_id references allowed in DAG
+    for (const br of branches) {
+      if (br.parent_id !== null) {
+        expect(ids.has(br.parent_id)).toBe(true);
+      }
+    }
+    // Active ancestor chain must remain intact
+    expect(ids.has('main')).toBe(true);
+    expect(ids.has(f1.id)).toBe(true);
+    expect(ids.has(f2.id)).toBe(true);
+    expect(ids.has(f3.id)).toBe(true);
+    expect(ids.has(f4.id)).toBe(true);
+    expect(ids.has(f5.id)).toBe(true);
+
+    // Leaf branches (b_human_low_mu, b_agent_sweep) were safely evicted first
+    expect(ids.has('b_human_low_mu')).toBe(false);
+    expect(ids.has('b_agent_sweep')).toBe(false);
+  });
+
+  it('P2-7: ignores NaN, Infinity, and -Infinity in setCurrentTime() and stepBy()', () => {
+    const store = new TimelineDAGStore(SCENE_A_INCLINED_PLANE);
+    store.setCurrentTime(1.75);
+    expect(store.getState().current_time_s).toBeCloseTo(1.75, 5);
+
+    store.setCurrentTime(Number.NaN);
+    expect(store.getState().current_time_s).toBeCloseTo(1.75, 5);
+
+    store.setCurrentTime(Number.POSITIVE_INFINITY);
+    expect(store.getState().current_time_s).toBeCloseTo(1.75, 5);
+
+    store.setCurrentTime(Number.NEGATIVE_INFINITY);
+    expect(store.getState().current_time_s).toBeCloseTo(1.75, 5);
+
+    expect(store.stepBy(Number.NaN)).toBeCloseTo(1.75, 5);
+    expect(store.stepBy(Number.POSITIVE_INFINITY)).toBeCloseTo(1.75, 5);
+  });
 });

@@ -105,4 +105,33 @@ describe('Standalone Viewer Mode URL Parsing & Export', () => {
     expect(singleFrameHtml).not.toContain('NaN');
     expect(singleFrameHtml).toContain('getFramePair');
   });
+
+  it('P2-5: uses explicit document.getElementById() with zero implicit global DOM ID references', () => {
+    const engine = new OfflineReplayEngine();
+    const main = SCENE_A_INCLINED_PLANE.initialBranches[0]!;
+    const human = SCENE_A_INCLINED_PLANE.initialBranches[1]!;
+    const html = generateStandaloneHtmlSnapshot({
+      scene: SCENE_A_INCLINED_PLANE,
+      theme: 'dark',
+      activeBranchName: human.name,
+      baselineBranchName: main.name,
+      activeFrames: engine.getTrajectory(SCENE_A_INCLINED_PLANE, human),
+      baselineFrames: engine.getTrajectory(SCENE_A_INCLINED_PLANE, main),
+      diff: engine.computeBranchDiff(SCENE_A_INCLINED_PLANE, human, main),
+    });
+
+    const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+    expect(scriptMatch).not.toBeNull();
+    const scriptBody = scriptMatch![1]!;
+
+    // Must explicitly fetch all interactive element IDs via document.getElementById
+    for (const id of ['c', 'clk', 'fil', 'bPlay', 'bMain', 'bBranch', 'bGhost', 'btnTheme', 'btnReset', 'trk']) {
+      expect(scriptBody).toContain(`document.getElementById('${id}')`);
+    }
+    // Must never rely on implicit window-scoped global ID variables
+    expect(scriptBody).not.toMatch(/\bbMain\./);
+    expect(scriptBody).not.toMatch(/\bbBranch\./);
+    expect(scriptBody).not.toMatch(/\bbGhost\./);
+    expect(scriptBody).not.toMatch(/\bbPlay\./);
+  });
 });

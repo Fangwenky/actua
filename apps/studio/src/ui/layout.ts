@@ -1,4 +1,7 @@
+import { StudioMode } from '../protocol/types';
+
 export interface ResponsiveLayoutSpec {
+  mode: StudioMode;
   topbarHeightPx: number;
   leftWidthPx: number;
   rightWidthPx: number;
@@ -13,11 +16,15 @@ export interface ResponsiveLayoutSpec {
 /**
  * Computes responsive workspace dimensions ensuring the central 3D viewport
  * strictly occupies >= 60% of the total window area at 1440x900, 1280x800,
- * and 1920x1080 (docs/design/actua-ui-ux-spec.md Section 0 & Section 2).
+ * and 1920x1080 across Modes A, B, and C (docs/design/actua-ui-ux-spec.md Section 0 & 2).
+ *
+ * In Mode C, Joint & Grasp Telemetry docks inside the existing right rail and
+ * Robot Camera PiP floats over the WebGL viewport canvas without reducing viewport bounds.
  */
 export function computeResponsiveWorkspaceLayout(
   windowWidth: number,
-  windowHeight: number
+  windowHeight: number,
+  mode: StudioMode = 'A'
 ): ResponsiveLayoutSpec {
   const w = Math.max(320, Math.floor(windowWidth));
   const h = Math.max(320, Math.floor(windowHeight));
@@ -39,8 +46,15 @@ export function computeResponsiveWorkspaceLayout(
     leftWidthPx = 224;
     rightWidthPx = 264;
     timelineHeightPx = 132;
-    defaultLeftCollapsed = false;
-    defaultRightCollapsed = true; // Secondary rail collapsed by default so 1440x900 viewport >= 60%
+    if (mode === 'C') {
+      // Mode C prioritizes the right rail (Joint & Grasp Telemetry + Sparklines)
+      // while collapsing the secondary left rail so viewport area stays strictly >= 60%.
+      defaultLeftCollapsed = true;
+      defaultRightCollapsed = false;
+    } else {
+      defaultLeftCollapsed = false;
+      defaultRightCollapsed = true; // Secondary rail collapsed by default so 1440x900 viewport >= 60%
+    }
   }
 
   const effectiveLeft = defaultLeftCollapsed ? 0 : leftWidthPx;
@@ -50,6 +64,7 @@ export function computeResponsiveWorkspaceLayout(
   const viewportAreaRatio = (viewportWidthPx * viewportHeightPx) / (w * h);
 
   return {
+    mode,
     topbarHeightPx,
     leftWidthPx,
     rightWidthPx,

@@ -151,7 +151,17 @@ export function generateStandaloneHtmlSnapshot(payload: StandaloneExportPayload)
 </div>
 <script>
 const DATA=${jsonSafe};
-const canvas=document.getElementById('c'),ctx=canvas.getContext('2d');
+const canvas=document.getElementById('c');
+const ctx=canvas.getContext('2d');
+const elClk=document.getElementById('clk');
+const elFil=document.getElementById('fil');
+const elPlay=document.getElementById('bPlay');
+const elMain=document.getElementById('bMain');
+const elBranch=document.getElementById('bBranch');
+const elGhost=document.getElementById('bGhost');
+const elTheme=document.getElementById('btnTheme');
+const elReset=document.getElementById('btnReset');
+const elTrk=document.getElementById('trk');
 let yaw=0.65,pitch=0.45,dist=2.4,playing=true,useMain=false,ghost=true,idx=0,drag=null;
 function proj(p,w,h){const cy=Math.cos(yaw),sy=Math.sin(yaw),cp=Math.cos(pitch),sp=Math.sin(pitch);const x1=p[0]*cy-p[2]*sy,z1=p[0]*sy+p[2]*cy,y2=(p[1]-0.24)*cp-z1*sp,z2=(p[1]-0.24)*sp+z1*cp+dist;if(z2<0.2)return null;const s=Math.min(w,h)*1.1/z2;return {x:w*0.5+x1*s,y:h*0.54-y2*s,s};}
 function getFramePair(index){
@@ -175,20 +185,20 @@ function render(){
   if(cur){for(const b of cur.bodies){const p=proj(b.p,w,h);if(!p)continue;const isPri=b.e===DATA.primaryEntity;ctx.fillStyle=isPri?'rgba(6,182,212,0.28)':'rgba(148,163,184,0.18)';ctx.strokeStyle=isPri?'#06B6D4':'rgba(148,163,184,0.55)';ctx.lineWidth=isPri?2:1;const r=isPri?16:8;ctx.beginPath();ctx.arc(p.x,p.y,r,0,Math.PI*2);ctx.fill();ctx.stroke();}}
   ctx.restore();
   const tVal=cur&&Number.isFinite(cur.t)?cur.t:0;
-  document.getElementById('clk').textContent=tVal.toFixed(3)+'s / '+DATA.duration_s.toFixed(2)+'s';
-  document.getElementById('fil').style.width=pair.pct.toFixed(2)+'%';
+  if(elClk)elClk.textContent=tVal.toFixed(3)+'s / '+DATA.duration_s.toFixed(2)+'s';
+  if(elFil)elFil.style.width=pair.pct.toFixed(2)+'%';
 }
 canvas.addEventListener('pointerdown',e=>{drag={x:e.clientX,y:e.clientY};});
 addEventListener('pointermove',e=>{if(!drag)return;yaw-=(e.clientX-drag.x)*0.008;pitch=Math.max(0.1,Math.min(1.4,pitch+(e.clientY-drag.y)*0.007));drag={x:e.clientX,y:e.clientY};});
 addEventListener('pointerup',()=>{drag=null;});
 canvas.addEventListener('wheel',e=>{dist=Math.max(1.0,Math.min(5.0,dist+e.deltaY*0.002));});
-document.getElementById('bPlay').onclick=()=>{playing=!playing;document.getElementById('bPlay').textContent=playing?'⏸':'▶';};
-document.getElementById('bMain').onclick=()=>{useMain=true;bMain.classList.add('active');bBranch.classList.remove('active');};
-document.getElementById('bBranch').onclick=()=>{useMain=false;bBranch.classList.add('active');bMain.classList.remove('active');};
-document.getElementById('bGhost').onclick=()=>{ghost=!ghost;bGhost.classList.toggle('active',ghost);};
-document.getElementById('btnTheme').onclick=()=>{const el=document.documentElement;el.dataset.theme=el.dataset.theme==='dark'?'light':'dark';};
-document.getElementById('btnReset').onclick=()=>{yaw=0.65;pitch=0.45;dist=2.4;};
-document.getElementById('trk').onclick=e=>{const r=e.currentTarget.getBoundingClientRect();if(r.width<=0||DATA.active.length<=1)return;const ratio=Math.max(0,Math.min(1,(e.clientX-r.left)/r.width));idx=Math.round(ratio*(DATA.active.length-1));};
+if(elPlay)elPlay.onclick=()=>{playing=!playing;elPlay.textContent=playing?'⏸':'▶';};
+if(elMain)elMain.onclick=()=>{useMain=true;elMain.classList.add('active');if(elBranch)elBranch.classList.remove('active');};
+if(elBranch)elBranch.onclick=()=>{useMain=false;elBranch.classList.add('active');if(elMain)elMain.classList.remove('active');};
+if(elGhost)elGhost.onclick=()=>{ghost=!ghost;elGhost.classList.toggle('active',ghost);};
+if(elTheme)elTheme.onclick=()=>{const el=document.documentElement;el.dataset.theme=el.dataset.theme==='dark'?'light':'dark';};
+if(elReset)elReset.onclick=()=>{yaw=0.65;pitch=0.45;dist=2.4;};
+if(elTrk)elTrk.onclick=e=>{const r=e.currentTarget.getBoundingClientRect();if(r.width<=0||DATA.active.length<=1)return;const ratio=Math.max(0,Math.min(1,(e.clientX-r.left)/r.width));idx=Math.round(ratio*(DATA.active.length-1));};
 let last=performance.now();
 function loop(ts){if(playing&&DATA.active.length>1&&ts-last>38){idx=(idx+1)%DATA.active.length;last=ts;}render();requestAnimationFrame(loop);}
 requestAnimationFrame(loop);

@@ -1,5 +1,9 @@
 import {
   ContactForceSample,
+  ControlState,
+  JointTelemetryFrameMsg,
+  JointTelemetrySample,
+  PolicyStatusMsg,
   Quat,
   RigidBodyPose,
   TimelineBranch,
@@ -26,11 +30,84 @@ function clamp(v: number, lo: number, hi: number): number {
   return Math.max(lo, Math.min(hi, v));
 }
 
-function hashBranchKey(sceneId: string, branch: TimelineBranch): string {
-  const paramSig = Object.keys(branch.params)
-    .sort()
-    .map((k) => `${k}:${(branch.params[k] ?? 0).toFixed(4)}`)
-    .join('|');
+function buildDefaultParams(scene: SceneDefinition): Record<string, number> {
+  const base: Record<string, number> = {};
+  for (const p of scene.params) {
+    base[p.key] = p.defaultValue;
+  }
+  const main = scene.initialBranches.find((b) => b.id === 'main') ?? scene.initialBranches[0];
+  if (main) {
+    Object.assign(base, main.params);
+  }
+  return base;
+}
+
+interface ParamSegment {
+  forkStep: number;
+  params: Record<string, number>;
+}
+
+function buildAncestorParamSegments(
+  scene: SceneDefinition,
+  branch: TimelineBranch,
+  allBranches?: readonly TimelineBranch[]
+): ParamSegment[] {
+  const byId = new Map<string, TimelineBranch>();
+  for (const b of scene.initialBranches) byId.set(b.id, b);
+  if (allBranches) {
+    for (const b of allBranches) byId.set(b.id, b);
+  }
+  byId.set(branch.id, branch);
+
+  const chain: TimelineBranch[] = [];
+  const visited = new Set<string>();
+  let cursor: TimelineBranch | undefined = branch;
+  while (cursor && !visited.has(cursor.id)) {
+    visited.add(cursor.id);
+    chain.push(cursor);
+    cursor = cursor.parent_id ? byId.get(cursor.parent_id) : undefined;
+  }
+  chain.reverse();
+
+  const segments: ParamSegment[] = [];
+  const firstFork = chain[0]?.fork_step ?? 0;
+  if (firstFork > 0) {
+    segments.push({ forkStep: 0, params: buildDefaultParams(scene) });
+  }
+  for (const node of chain) {
+    segments.push({
+      forkStep: Math.max(0, Math.round(node.fork_step)),
+      params: node.params,
+    });
+  }
+  return segments;
+}
+
+function resolveParamsForStep(segments: readonly ParamSegment[], step: number): Record<string, number> {
+  let chosen = segments[0]!.params;
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i]!;
+    if (step >= seg.forkStep) {
+      chosen = seg.params;
+    }
+  }
+  return chosen;
+}
+
+function hashBranchKey(
+  sceneId: string,
+  branch: TimelineBranch,
+  segments: readonly ParamSegment[]
+): string {
+  const segSig = segments
+    .map((seg) => {
+      const paramSig = Object.keys(seg.params)
+        .sort()
+        .map((k) => `${k}:${(seg.params[k] ?? 0).toFixed(4)}`)
+        .join('|');
+      return `@${seg.forkStep}[${paramSig}]`;
+    })
+    .join('>');
   const perturbSig = branch.perturbations
     .map((p) => {
       const dp = p.delta_pos ? p.delta_pos.map((n) => n.toFixed(4)).join(',') : '';
@@ -39,9 +116,9 @@ function hashBranchKey(sceneId: string, branch: TimelineBranch): string {
     })
     .join(';');
   const takeoverSig = branch.takeover_spans
-    .map((s) => `${s.start_step}-${s.end_step}`)
+    .map((s) => `${s.start_step}-${s.end_step}:${s.handoff_blend_ms}`)
     .join(',');
-  return `${sceneId}::${branch.id}::${paramSig}::${perturbSig}::${takeoverSig}`;
+  return `${sceneId}::${branch.id}::${branch.fork_step}::${segSig}::${perturbSig}::${takeoverSig}`;
 }
 
 /**
@@ -59,18 +136,23 @@ export class OfflineReplayEngine {
     this.cache.clear();
   }
 
-  getTrajectory(scene: SceneDefinition, branch: TimelineBranch): SimFrame[] {
-    const key = hashBranchKey(scene.id, branch);
+  getTrajectory(
+    scene: SceneDefinition,
+    branch: TimelineBranch,
+    allBranches?: readonly TimelineBranch[]
+  ): SimFrame[] {
+    const segments = buildAncestorParamSegments(scene, branch, allBranches);
+    const key = hashBranchKey(scene.id, branch, segments);
     const cached = this.cache.get(key);
     if (cached) return cached;
 
     let frames: SimFrame[];
     if (scene.id === 'scene_a_inclined_plane') {
-      frames = this.simulateSceneA(scene, branch);
+      frames = this.simulateSceneA(scene, branch, segments);
     } else if (scene.id === 'scene_b_bracket_drop') {
-      frames = this.simulateSceneB(scene, branch);
+      frames = this.simulateSceneB(scene, branch, segments);
     } else {
-      frames = this.simulateSceneC(scene, branch);
+      frames = this.simulateSceneC(scene, branch, segments);
     }
 
     // Bounded cache to avoid unbounded memory growth on heavy slider scrubbing
@@ -82,8 +164,13 @@ export class OfflineReplayEngine {
     return frames;
   }
 
-  sampleAt(scene: SceneDefinition, branch: TimelineBranch, time_s: number): SimFrame {
-    const frames = this.getTrajectory(scene, branch);
+  sampleAt(
+    scene: SceneDefinition,
+    branch: TimelineBranch,
+    time_s: number,
+    allBranches?: readonly TimelineBranch[]
+  ): SimFrame {
+    const frames = this.getTrajectory(scene, branch, allBranches);
     const totalSteps = frames.length - 1;
     const clampedT = clamp(time_s, 0, scene.duration_s);
     const idx = clamp(Math.round(clampedT / scene.dt_s), 0, totalSteps);
@@ -93,14 +180,15 @@ export class OfflineReplayEngine {
   sampleTelemetrySeries(
     scene: SceneDefinition,
     branch: TimelineBranch,
-    samples = 72
+    samples = 72,
+    allBranches?: readonly TimelineBranch[]
   ): {
     times: number[];
     m1: number[];
     m2: number[];
     m3: number[];
   } {
-    const frames = this.getTrajectory(scene, branch);
+    const frames = this.getTrajectory(scene, branch, allBranches);
     const times: number[] = [];
     const m1: number[] = [];
     const m2: number[] = [];
@@ -123,10 +211,11 @@ export class OfflineReplayEngine {
   computeBranchDiff(
     scene: SceneDefinition,
     activeBranch: TimelineBranch,
-    baselineBranch: TimelineBranch
+    baselineBranch: TimelineBranch,
+    allBranches?: readonly TimelineBranch[]
   ): BranchDiffSummary {
-    const activeFrames = this.getTrajectory(scene, activeBranch);
-    const baseFrames = this.getTrajectory(scene, baselineBranch);
+    const activeFrames = this.getTrajectory(scene, activeBranch, allBranches);
+    const baseFrames = this.getTrajectory(scene, baselineBranch, allBranches);
     const count = Math.min(activeFrames.length, baseFrames.length);
     const primary = scene.primaryDynamicEntity;
 
@@ -224,21 +313,15 @@ export class OfflineReplayEngine {
    * True 1D+lateral coupled slope kinematics with Coulomb friction, elastic rubber bumper rebound,
    * secondary counter-block momentum transfer, and human impulse / drag perturbations.
    */
-  private simulateSceneA(scene: SceneDefinition, branch: TimelineBranch): SimFrame[] {
+  private simulateSceneA(
+    scene: SceneDefinition,
+    branch: TimelineBranch,
+    segments: readonly ParamSegment[]
+  ): SimFrame[] {
     const dt = scene.dt_s;
     const steps = Math.round(scene.duration_s / dt);
-    const g = branch.params.gravity ?? 9.81;
-    const slopeDeg = clamp(branch.params.slope_deg ?? 25.0, 10, 45);
-    const mu = clamp(branch.params.friction ?? 0.25, 0.01, 1.5);
-    const e = clamp(branch.params.restitution ?? 0.65, 0, 0.98);
-    const mass = clamp(branch.params.mass ?? 0.5, 0.05, 5.0);
-
-    const theta = (slopeDeg * Math.PI) / 180;
-    const sinT = Math.sin(theta);
-    const cosT = Math.cos(theta);
     const rampLen = 1.6;
     const rampTopX = -0.76;
-    const rampTopY = rampLen * sinT + 0.04;
 
     // Along-slope coordinate s in [0.14, rampLen - 0.14], lateral z in [-0.15, 0.15]
     let s = 0.20;
@@ -260,12 +343,24 @@ export class OfflineReplayEngine {
     }
 
     const frames: SimFrame[] = [];
-    const rampQuat = eulerXYZToQuat(0, 0, -theta);
-    const bumperX = rampTopX + rampLen * cosT + 0.03;
-    const bumperY = 0.095;
 
     for (let step = 0; step <= steps; step++) {
       const t_s = step * dt;
+      // P2-1: Forked parameters take effect strictly from fork_step onward
+      const p = resolveParamsForStep(segments, step);
+      const g = p.gravity ?? 9.81;
+      const slopeDeg = clamp(p.slope_deg ?? 25.0, 10, 45);
+      const mu = clamp(p.friction ?? 0.25, 0.01, 1.5);
+      const e = clamp(p.restitution ?? 0.65, 0, 0.98);
+      const mass = clamp(p.mass ?? 0.5, 0.05, 5.0);
+
+      const theta = (slopeDeg * Math.PI) / 180;
+      const sinT = Math.sin(theta);
+      const cosT = Math.cos(theta);
+      const rampTopY = rampLen * sinT + 0.04;
+      const rampQuat = eulerXYZToQuat(0, 0, -theta);
+      const bumperX = rampTopX + rampLen * cosT + 0.03;
+      const bumperY = 0.095;
       let bumperImpactForce = 0;
 
       // Apply exact step-aligned interventions
@@ -494,15 +589,16 @@ export class OfflineReplayEngine {
    * pitch/roll rocking dynamics driven by CoM offset, lateral friction sliding,
    * and companion steel counterweight pin drop.
    */
-  private simulateSceneB(scene: SceneDefinition, branch: TimelineBranch): SimFrame[] {
+  private simulateSceneB(
+    scene: SceneDefinition,
+    branch: TimelineBranch,
+    segments: readonly ParamSegment[]
+  ): SimFrame[] {
     const dt = scene.dt_s;
     const steps = Math.round(scene.duration_s / dt);
-    const g = branch.params.gravity ?? 9.81;
-    const dropHeight = clamp(branch.params.drop_height ?? 0.8, 0.15, 1.8);
-    const dropPitchRad = (clamp(branch.params.drop_pitch ?? 15, 0, 60) * Math.PI) / 180;
-    const mu = clamp(branch.params.friction ?? 0.45, 0.02, 1.4);
-    const e = clamp(branch.params.restitution ?? 0.22, 0, 0.9);
-    const mass = clamp(branch.params.mass ?? 0.85, 0.1, 5.0);
+    const initParams = resolveParamsForStep(segments, 0);
+    const dropHeight = clamp(initParams.drop_height ?? 0.8, 0.15, 1.8);
+    const dropPitchRad = (clamp(initParams.drop_pitch ?? 15, 0, 60) * Math.PI) / 180;
 
     const floorY = 0.025;
     const baseHalfH = 0.115;
@@ -537,6 +633,12 @@ export class OfflineReplayEngine {
 
     for (let step = 0; step <= steps; step++) {
       const t_s = step * dt;
+      // P2-1: Forked parameters take effect strictly from fork_step onward
+      const p = resolveParamsForStep(segments, step);
+      const g = p.gravity ?? 9.81;
+      const mu = clamp(p.friction ?? 0.45, 0.02, 1.4);
+      const e = clamp(p.restitution ?? 0.22, 0, 0.9);
+      const mass = clamp(p.mass ?? 0.85, 0.1, 5.0);
       let impactForce = 0;
       let inContact = false;
 
@@ -707,36 +809,72 @@ export class OfflineReplayEngine {
 
   /**
    * Example C: Tabletop VLA Grasp (Mode C Embodied Preview)
-   * Supports human push perturbation, friction changes, and Takeover/Handoff visualization.
+   * Supports fork_step causality, human push perturbation, friction changes,
+   * recorded takeover_spans with 200ms HANDOFF_BLENDING, and synchronized
+   * 6-DoF joint telemetry & policy status synthesis.
    */
-  private simulateSceneC(scene: SceneDefinition, branch: TimelineBranch): SimFrame[] {
+  private simulateSceneC(
+    scene: SceneDefinition,
+    branch: TimelineBranch,
+    segments: readonly ParamSegment[]
+  ): SimFrame[] {
     const dt = scene.dt_s;
     const steps = Math.round(scene.duration_s / dt);
-    const mu = clamp(branch.params.friction ?? 0.65, 0.05, 1.4);
-    const g = branch.params.gravity ?? 9.81;
-    const mass = clamp(branch.params.mass ?? 0.28, 0.08, 2.0);
     const tableTopY = 0.025;
-
-    let cumDx = 0;
-    let cumDz = 0;
-    let perturbStartT = 99;
-    for (const p of branch.perturbations) {
-      if (p.delta_pos) {
-        cumDx += p.delta_pos[0];
-        cumDz += p.delta_pos[2];
-        perturbStartT = Math.min(perturbStartT, p.t_s);
-      } else if (p.impulse_ns) {
-        cumDx += p.impulse_ns[0] * 0.22;
-        cumDz += p.impulse_ns[2] * 0.22;
-        perturbStartT = Math.min(perturbStartT, p.t_s);
-      }
-    }
+    const sortedSpans = branch.takeover_spans
+      .slice()
+      .sort((a, b) => a.start_s - b.start_s);
 
     const frames: SimFrame[] = [];
-    const fScale = clamp(0.65 / Math.max(0.12, mu), 0.35, 1.9);
 
     for (let step = 0; step <= steps; step++) {
       const t = step * dt;
+      // P2-1: Forked parameters take effect strictly from fork_step onward
+      const p = resolveParamsForStep(segments, step);
+      const mu = clamp(p.friction ?? 0.65, 0.05, 1.4);
+      const g = p.gravity ?? 9.81;
+      const mass = clamp(p.mass ?? 0.28, 0.08, 2.0);
+      const fScale = clamp(0.65 / Math.max(0.12, mu), 0.35, 1.9);
+
+      // Accumulate only causal perturbations up to the current step
+      let cumDx = 0;
+      let cumDz = 0;
+      let perturbStartT = 99;
+      for (const op of branch.perturbations) {
+        if (op.step > step) continue;
+        if (op.delta_pos) {
+          cumDx += op.delta_pos[0];
+          cumDz += op.delta_pos[2];
+          perturbStartT = Math.min(perturbStartT, op.t_s);
+        } else if (op.impulse_ns) {
+          cumDx += op.impulse_ns[0] * 0.22;
+          cumDz += op.impulse_ns[2] * 0.22;
+          perturbStartT = Math.min(perturbStartT, op.t_s);
+        }
+      }
+
+      // P2-2: Evaluate recorded takeover_spans & post-takeover HANDOFF_BLENDING windows
+      let inTakeover = false;
+      let inHandoffBlend = false;
+      let hadTakeoverByNow = false;
+      let completedTakeovers = 0;
+      let takeoverProgress = 0;
+      for (const span of sortedSpans) {
+        const blendS = Math.max(0.1, Math.min(0.5, span.handoff_blend_ms / 1000));
+        if (t >= span.start_s && t <= span.end_s) {
+          inTakeover = true;
+          hadTakeoverByNow = true;
+          const dur = Math.max(0.05, span.end_s - span.start_s);
+          takeoverProgress = clamp((t - span.start_s) / dur, 0, 1);
+        } else if (t > span.end_s) {
+          hadTakeoverByNow = true;
+          completedTakeovers += 1;
+          if (t <= span.end_s + blendS) {
+            inHandoffBlend = true;
+          }
+        }
+      }
+
       let mugX = 0.24;
       let mugY = tableTopY + 0.065;
       let mugZ = 0.02;
@@ -767,18 +905,27 @@ export class OfflineReplayEngine {
         gripperOpen = 0.88;
       } else if (t < 2.65) {
         const k = (t - 1.4) / 1.25;
-        const lag = isPerturbed ? 0.72 : 1.0;
+        const lag = isPerturbed && !inTakeover ? 0.72 : 1.0;
         const tx = 0.24 + (mugX - 0.24) * Math.min(1, k * lag * 1.15);
         const tz = 0.02 + (mugZ - 0.02) * Math.min(1, k * lag * 1.15);
         eeX = 0.24 + (tx - 0.24) * k;
         eeY = 0.28 - 0.13 * Math.sin(k * Math.PI * 0.5);
         eeZ = 0.02 + (tz - 0.02) * k;
         gripperOpen = Math.max(0.22, 0.88 - k * 0.66);
+
+        // During human takeover, smoothly re-center EE directly onto the displaced mug
+        if (inTakeover) {
+          const blend = takeoverProgress * takeoverProgress * (3 - 2 * takeoverProgress);
+          eeX = eeX + (mugX - eeX) * (0.55 + 0.45 * blend);
+          eeZ = eeZ + (mugZ - eeZ) * (0.55 + 0.45 * blend);
+          gripperOpen = clamp(0.42 - 0.20 * blend, 0.20, 0.65);
+        }
       } else {
         const k = Math.min(1, (t - 2.65) / 2.2);
         const s = k * k * (3 - 2 * k);
-        const sx = isPerturbed ? 0.24 + (mugX - 0.24) * 0.94 : 0.24;
-        const sz = isPerturbed ? 0.02 + (mugZ - 0.02) * 0.94 : 0.02;
+        const alignFactor = isPerturbed ? (hadTakeoverByNow ? 1.0 : 0.94) : 1.0;
+        const sx = 0.24 + (mugX - 0.24) * alignFactor;
+        const sz = 0.02 + (mugZ - 0.02) * alignFactor;
         eeX = sx + (-0.16 - sx) * s;
         eeY = 0.15 + 0.24 * Math.sin(s * Math.PI * 0.85);
         eeZ = sz + (0.22 - sz) * s;
@@ -791,7 +938,7 @@ export class OfflineReplayEngine {
       const baseContact = mass * g;
       const graspSpike =
         t > 1.8 && t < 2.95
-          ? (isPerturbed ? 11.4 : 6.8) * Math.sin(((t - 1.8) / 1.15) * Math.PI)
+          ? (isPerturbed && !inTakeover ? 11.4 : 6.8) * Math.sin(((t - 1.8) / 1.15) * Math.PI)
           : 0;
       const pushSpike =
         isPerturbed && Math.abs(t - perturbStartT) < 0.35
@@ -801,13 +948,134 @@ export class OfflineReplayEngine {
       const eeSpeed =
         0.14 +
         0.34 * Math.abs(Math.sin(t * 1.5)) +
-        (isPerturbed && t > 1.4 && t < 2.6 ? 0.19 : 0);
-      const progress = clamp(
-        Math.round((t / scene.duration_s) * 100 * (isPerturbed && t < 2.5 ? 0.82 : 1.0)),
+        (isPerturbed && !inTakeover && t > 1.4 && t < 2.6 ? 0.19 : 0);
+      const stageProgress = clamp(
+        (t / scene.duration_s) * (isPerturbed && !hadTakeoverByNow && t < 2.5 ? 0.82 : 1.0),
         0,
-        100
+        1
       );
-      const slip = isPerturbed && t > 1.9 && t < 2.55;
+      const progress = Math.round(stageProgress * 100);
+      // Human takeover clears tangential slip immediately upon re-centering
+      const slip = isPerturbed && !inTakeover && !hadTakeoverByNow && t > 1.88 && t < 2.55;
+
+      const replayControlState: ControlState = inTakeover
+        ? 'HUMAN_TAKEOVER'
+        : inHandoffBlend
+          ? 'HANDOFF_BLENDING'
+          : isPerturbed && Math.abs(t - perturbStartT) < 0.55
+            ? 'POLICY_UNDER_PERTURBATION'
+            : 'POLICY_AUTONOMOUS';
+
+      // Synthesize 6-DoF so_arm100 joint telemetry synchronized with EE kinematics & slip
+      const armBaseX = -0.36;
+      const armBaseZ = -0.16;
+      const dxArm = eeX - armBaseX;
+      const dzArm = eeZ - armBaseZ;
+      const reachR = Math.hypot(dxArm, dzArm);
+      const shoulderPan = clamp(Math.atan2(dzArm, Math.max(0.05, dxArm)), -1.9, 1.9);
+      const shoulderLift = clamp(0.95 - (eeY - 0.15) * 2.1 + (reachR - 0.45) * 0.7, -1.45, 1.45);
+      const elbowFlex = clamp(-1.35 + (reachR - 0.35) * 1.85, -2.15, 0.25);
+      const wristPitch = clamp(-0.55 - (shoulderLift + elbowFlex) * 0.45, -1.65, 1.65);
+      const wristRoll = clamp(0.25 * Math.sin(t * 1.8) + (isPerturbed ? 0.22 : 0), -2.4, 2.4);
+      const gripperRad = clamp((1 - gripperOpen) * 0.95, 0.0, 1.05);
+
+      const loadScale = (mass / 0.28) * (g / 9.81);
+      const liftTorque =
+        (3.8 + Math.max(0, Math.sin(t * 1.1)) * 4.4) * loadScale +
+        (slip ? 3.9 : inTakeover ? 0.8 : 0);
+      const gripperTorque =
+        (t > 1.75 ? 3.2 : 0.7) * loadScale +
+        (slip ? 3.4 : isPerturbed && t > 1.75 && t < 2.6 ? 1.8 : 0);
+
+      const joints: JointTelemetrySample[] = [
+        {
+          name: 'shoulder_pan',
+          pos_rad: Number(shoulderPan.toFixed(4)),
+          vel_rad_s: Number((0.42 * Math.cos(t * 1.4)).toFixed(3)),
+          torque_nm: Number((2.4 + Math.abs(Math.sin(t * 1.6)) * 3.1).toFixed(2)),
+          torque_limit_nm: 12.0,
+          limit_min_rad: -2.0,
+          limit_max_rad: 2.0,
+        },
+        {
+          name: 'shoulder_lift',
+          pos_rad: Number(shoulderLift.toFixed(4)),
+          vel_rad_s: Number((-0.38 * Math.sin(t * 1.2)).toFixed(3)),
+          torque_nm: Number(liftTorque.toFixed(2)),
+          torque_limit_nm: 12.0,
+          limit_min_rad: -1.57,
+          limit_max_rad: 1.57,
+        },
+        {
+          name: 'elbow_flex',
+          pos_rad: Number(elbowFlex.toFixed(4)),
+          vel_rad_s: Number((0.55 * Math.cos(t * 1.1)).toFixed(3)),
+          torque_nm: Number(((2.9 + (t > 2.65 ? 3.6 : 1.5)) * loadScale + (slip ? 2.4 : 0)).toFixed(2)),
+          torque_limit_nm: 10.0,
+          limit_min_rad: -2.25,
+          limit_max_rad: 0.35,
+        },
+        {
+          name: 'wrist_pitch',
+          pos_rad: Number(wristPitch.toFixed(4)),
+          vel_rad_s: Number((0.28 * Math.sin(t * 2.0)).toFixed(3)),
+          torque_nm: Number(((1.2 + (t > 2.5 ? 1.8 : 0.6)) * loadScale).toFixed(2)),
+          torque_limit_nm: 6.0,
+          limit_min_rad: -1.75,
+          limit_max_rad: 1.75,
+        },
+        {
+          name: 'wrist_roll',
+          pos_rad: Number(wristRoll.toFixed(4)),
+          vel_rad_s: Number((0.45 * Math.cos(t * 1.8)).toFixed(3)),
+          torque_nm: Number((0.75 + Math.abs(Math.sin(t * 2.2)) * 1.1).toFixed(2)),
+          torque_limit_nm: 5.0,
+          limit_min_rad: -2.6,
+          limit_max_rad: 2.6,
+        },
+        {
+          name: 'gripper',
+          pos_rad: Number(gripperRad.toFixed(4)),
+          vel_rad_s: Number((t > 1.4 && t < 2.65 ? 0.52 : 0.04).toFixed(3)),
+          torque_nm: Number(gripperTorque.toFixed(2)),
+          torque_limit_nm: 6.0,
+          limit_min_rad: 0.0,
+          limit_max_rad: 1.1,
+        },
+      ];
+
+      const eePosErrM = inTakeover
+        ? 0.0042 + 0.0012 * Math.abs(Math.sin(t * 4))
+        : slip
+          ? 0.0365 + 0.008 * Math.abs(Math.sin(t * 6))
+          : isPerturbed && t > perturbStartT && t < 2.65
+            ? 0.022 + 0.005 * Math.abs(Math.sin(t * 3))
+            : 0.0055 + 0.002 * Math.abs(Math.sin(t * 2.5));
+
+      const simTimeNs = Math.round(t * 1e9);
+      const jointTelemetry: JointTelemetryFrameMsg = {
+        type: 'joint_telemetry_frame',
+        sim_step: step,
+        sim_time_ns: simTimeNs,
+        joints,
+        ee_pos_err_m: Number(eePosErrM.toFixed(5)),
+        grasp_slip_detected: slip,
+        stage_progress: Number(stageProgress.toFixed(4)),
+      };
+
+      const actionChunkLen = 16;
+      const controlCycle = Math.floor(t * 20);
+      const policyStatus: PolicyStatusMsg = {
+        type: 'policy_status',
+        policy_name: 'π0-fast',
+        connected: !inTakeover,
+        control_hz: inTakeover ? 0 : 20,
+        p99_latency_ms: Number((17.4 + 1.8 * Math.abs(Math.sin(t * 1.9))).toFixed(1)),
+        clock_mode: inTakeover ? 'paced' : 'lockstep',
+        action_chunk_len: actionChunkLen,
+        action_chunk_idx: inHandoffBlend ? 0 : controlCycle % actionChunkLen,
+        reset_action_chunk_count: completedTakeovers + (inTakeover ? 1 : 0),
+      };
 
       const bodies: RigidBodyPose[] = [
         {
@@ -889,6 +1157,9 @@ export class OfflineReplayEngine {
         },
         eePos: [eeX, eeY, eeZ],
         gripperOpen,
+        replayControlState,
+        jointTelemetry,
+        policyStatus,
       });
     }
 
