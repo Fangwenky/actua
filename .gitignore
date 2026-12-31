@@ -1,0 +1,30 @@
+# Rust workspace
+/target/
+**/*.rs.bk
+
+# Web Studio (Vite / TypeScript / Node)
+**/node_modules/
+**/dist/
+**/.vite/
+*.tsbuildinfo
+
+# Python SDK
+**/.venv/
+**/__pycache__/
+*.pyc
+*.pyo
+*.pyd
+**/.pytest_cache/
+**/*.egg-info/
+
+# Actua runtime & convex decomposition cache
+.actua-cache/
+
+# Environment & secrets
+.env
+.env.local
+.env.*.local
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
