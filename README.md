@@ -1,83 +1,282 @@
 # Actua
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Status: Phase 0 Baseline](https://img.shields.io/badge/Status-Phase_0_Baseline-06B6D4.svg)](docs/alignment.md)
+[![Release: v0.1.0](https://img.shields.io/badge/Release-v0.1.0-06B6D4.svg)](CHANGELOG.md)
+[![Rust 1.87+](https://img.shields.io/badge/Rust-1.87%2B-orange.svg)](Cargo.toml)
+[![MuJoCo 4.2.0](https://img.shields.io/badge/MuJoCo-4.2.0_Apache--2.0-22C55E.svg)](crates/actua-mujoco-sys/build.rs)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](packages/actua-py/pyproject.toml)
+[![Web Studio](https://img.shields.io/badge/Studio-Vite_%2B_Three.js_%2B_WS_0.3.0-8B5CF6.svg)](apps/studio/package.json)
 
 > **Actual** (real-world physics) + **Actuate** (embodied control)  
-> An **agent-native, lightweight, deterministic real-world physics & embodied AI simulation platform**.
+> An **agent-native, lightweight, deterministic real-world physics & embodied AI simulation platform** built in Rust on Apache-2.0 MuJoCo 4.2.0.
 
-Actua brings the declarative, low-token, transactional workflow to physical experimentation, CAD/mechanism validation, and closed-loop embodied AI (VLA/RL) evaluation—without multi-GB installs, brittle hand-written XML/quaternions, or bloated 50-tool MCP schemas.
+Actua converges interactive physics experimentation, CAD/mechanism validation, and closed-loop embodied AI (VLA/RL) with human-in-the-loop demonstration capture onto a single deterministic `DSL -> SimKernel -> Event-Sourced DAG` pipeline—without multi-GB installs, `libosmesa`, hand-written XML/quaternions, or bloated 50-tool MCP schemas.
 
 ---
 
-## One Engine, Three Unified Scenarios
+## One Engine, Three Unified Pillars
 
-Actua converges three traditionally fragmented workflows onto a single `World -> SimKernel -> Timeline` pipeline:
-
-| Scenario | Focus | Capabilities |
+| Pillar | Workflow | Shipped Capabilities (`v0.1.0`) |
 | :--- | :--- | :--- |
-| **A — Interactive Physics Lab** | Scientific & educational experimentation | Built-in geometric primitives (`box`, `sphere`, `cyl`, `ramp`), preset material library, probes, event breakpoints, parameter sweeps, and energy/force verification. |
-| **B — CAD / Mechanism Verification** | Fast structural & mechanical validation | External mesh import (`STL`/`GLB`/`OBJ`) with manifold checks, signed-tetrahedron mass/CoM/inertia integration, support-polygon static stability, cached automatic convex decomposition (`VHACD`/`CoACD` under `.actua-cache/`), and multi-pose drop/mechanism tests. |
-| **C — Embodied AI / VLA Closed-Loop & Human-in-the-Loop Perturbation** | Policy evaluation, adversarial stress-testing & DAgger data loops | URDF/MJCF robots, headless wrist & third-person RGB-D cameras, high-frequency Policy Bridge, real-time human dragging/impulse perturbations, zero-jump human takeover (`HANDOFF_BLENDING`), structured `Human Diff` feedback to agents, and dataset export. |
+| **Scenario A — Interactive Physics Workbench** | Scientific experimentation, sweeps & agent iteration | Declarative **Actua DSL v0.1** (degree-first rotations, semantic spatial anchors `on()`/`at()`/`mount()`, embedded GBNF grammar), **18 built-in materials**, **7 ERROR + 6 WARN Physics Lint** with Copy-on-Write (CoW) transactional rollback, and an **Event-Sourced DAG timeline** with keyframe snapshots, branch forking, and A/B diff. |
+| **Scenario B — Structural & CAD Mesh Validation** | Rapid mechanical, drop & stability verification | External **`STL` / `OBJ` / `GLB`** mesh import with manifold checks & auto-repair, exact signed-tetrahedron volume / CoM / 3×3 inertia tensor integration, pure-Rust convex decomposition (`VHACD`/`CoACD`) cached by asset SHA-256 in `.actua-cache/`, and multi-pose goal verification. |
+| **Scenario C — Embodied Closed-Loop & Human-in-the-Loop Data** | VLA/RL evaluation, adversarial stress-testing & DAgger datasets | **URDF / MJCF** robot import with semantic joint groups & grippers, headless **`wgpu`** + pure-Rust CPU metric **RGB-D + segmentation** cameras, high-frequency **`ACTB` v1 Policy Bridge** + HTTP VLA adapter + Python SDK (`actua-py`), virtual spring-damper perturbation, **6-DoF DLS Drag-IK takeover** + **200 ms smoothstep `HANDOFF_BLENDING`** + **Shadow Observe**, `.actuabundle` deterministic offline replay, and **LeRobot v2** (zero-extra-dep pure-Rust Parquet v1 writer) & **RLDS** export. |
 
 ---
 
-## Core Architecture Pillars
+## Architecture
 
-- **MuJoCo 4.2 Native Kernel + Dual-Track WASM**
-  - Pluggable Rust `SimKernel` backed by **MuJoCo 4.2.x (Apache-2.0)** via a minimal pure Apache-2.0 **`actua-mujoco-sys`** FFI layer (~80 core C API symbols, statically linked for single-binary distribution).
-  - Sub-10 µs in-place `mjModel`/`mjData` updates for forces, friction, and constraint toggling; coalesced `mjSpec` + `mj_recompile` for structural edits with stable semantic handle mapping.
-  - **Dual-track WASM**: lightweight pure-Rust `actua-dsl-wasm` (`< 500 KB`) for DSL/Lint/transactions alongside official DeepMind `@mujoco/mujoco` 4.2.x (`~2.79 MB` gzip) in a browser Web Worker for zero-latency `preview` interaction, while authoritative engineering verdicts and trajectory hashes are signed by native Rust nodes with platform provenance tags (e.g., `linux-x86_64-mj4.2.0`).
-- **Actua DSL v0.1 + Physics Lint**
-  - Pipe-oriented declarative scene language designed for high first-pass LLM reliability: semantic path addressing (zero raw indices), degree-first rotations (`rot(rx, ry, rz)`), and relative spatial anchors (`on(surface)`, `at(...)`, `mount(parent.anchor)`).
-  - Pre-commit **Physics Lint** catches interpenetration, invalid mass/inertia, joint limit violations, and unstable timesteps—automatically rolling back via Copy-on-Write (CoW) transactions with entity-level fix suggestions.
-- **Minimal 5-Primitive MCP (`actua-mcp`)**
-  - Control plane compressed into exactly 5 composable tools: **`define`**, **`simulate`**, **`observe`**, **`intervene`**, and **`export`**—keeping the total `tools/list` JSON schema strictly **`< 1,000` `o200k` tokens**.
-  - CoW commits, timeline branching/rollback, and structured `Human Diff` polling live cleanly inside `define` and `intervene`.
-- **High-Frequency Policy Bridge + Headless `wgpu` RGB-D**
-  - Strict control-plane / data-plane separation: binary UDS/WebSocket Policy Bridge (`20–500 Hz`) plus HTTP/gRPC VLA adapters and a Gymnasium-compatible Python SDK (`actua-py`), supporting both deterministic lockstep and paced real-time clocks.
-  - **Zero-OSMesa headless rendering**: Phase 1 ships an embedded `< 100 KB` zero-dependency pure-Rust CPU rasterizer so `observe` produces multi-view diagnostic renders in any headless container; Phase 2 adds trimmed Rust **`wgpu`** (Vulkan/Metal/DX12 or Mesa Lavapipe software fallback at `120–500 FPS` for `224×224`) outputting synchronized `Rgba8UnormSrgb` + `Depth32Float` + instance segmentation IDs while sharing WGSL shaders with the WebGPU viewport.
-- **Event-Sourced Deterministic Timeline & Human-in-the-Loop Arbitration**
-  - Bit-exact same-platform replay from `(DSL, seed, InterventionLog)`, keyframe snapshots, Git-like timeline forks, and ghost A/B trajectory comparison.
-  - 7-state control arbitration mapped 1:1 to semantic viewport indicators (`POLICY_AUTONOMOUS`, `POLICY_UNDER_PERTURBATION`, `HUMAN_TAKEOVER`, `HANDOFF_BLENDING` defaulting to `200 ms` with mandatory `reset_action_chunk=true` to flush stale VLA action chunks).
+```mermaid
+flowchart LR
+    Inputs["Actua DSL v0.1 / URDF / MJCF / STL-OBJ-GLB"] --> DSL["actua-dsl & actua-kernel (18 Materials, 13-Rule Physics Lint, CoW Rollback, CoACD Cache)"]
+    DSL --> MJ["actua-mj (MuJoCo 4.2.0 via pure Apache-2.0 actua-mujoco-sys)"]
+    MJ --> DAG["actua-timeline (Event-Sourced DAG, Fork / A-B Diff, Deterministic Replay)"]
+
+    DAG --> MCP["actua-mcp (5 Primitives, 670 o200k Tokens, --root Sandbox)"]
+    DAG --> Server["actua-server (WS 0.3.0, Spring Drag, 6-DoF DLS Drag-IK)"]
+    Server --> Studio["apps/studio (Three.js 3D Viewport, Timeline DAG, PiP RGB-D)"]
+    DAG --> Bridge["actua-bridge (ACTB v1 UDS/TCP + VLA HTTP Chunk Client)"]
+    Bridge --> PySDK["packages/actua-py (ActuaEnv, VlaClient, actua.datasets DAgger)"]
+    MJ --> Render["actua-render (Headless wgpu / CPU Metric RGB-D & Seg)"]
+    DAG --> Export["Exporters (.actuabundle ZIP, LeRobot v2 Parquet, RLDS)"]
+```
 
 ---
 
-## Architecture & Phase 0 Baseline Docs
+## Verified Benchmarks
 
-All frozen Phase 0 specifications, architectural rulings, technology benchmarks, and UI/UX designs live in [`docs/`](docs/):
+All measurements below are real, reproducible results from Actua's verification suites (no synthetic estimates):
 
-- [**Phase 0 Cross-Team Alignment & Frozen Baseline**](docs/alignment.md) — Cross-team architectural decisions (MuJoCo 4.2 FFI & dual-track WASM, 5-primitive MCP naming, OSMesa-free rendering tiers, takeover arbitration parameters, and convex decomposition caching).
-- [**V1 PRD & Core Protocols (`Actua DSL v0.1`, MCP, Policy Bridge, Timeline)**](docs/prd/actua-v1-prd-and-protocols.md) — Complete product specification, acceptance criteria (`V1`–`V3`), DSL grammar & examples, MCP schema, Policy Bridge protocol, and Event-Sourced timeline data model.
-- [**Phase 0 Technical & Competitive Research**](docs/research/actua-phase0-tech-research.md) — Deep-dive benchmarks comparing MuJoCo 4.2, Rapier3D, Jolt, Avian, headless `wgpu`/Lavapipe rendering, WASM feasibility, and existing simulation/MCP ecosystems.
-- [**Web 3D Viewport UI/UX & Design Specification**](docs/design/actua-ui-ux-spec.md) — *Precision Kinetic Instrument* design system, semantic color coding, dark/light tokens, A/B/C mode layouts, and human-in-the-loop interaction flows.
-- [**Interactive Web Viewport Concept Prototype**](docs/design/actua-viewport-concept.html) — Standalone single-file interactive HTML concept demonstrating dark/light themes, A/B/C modes, perturbation controls, and export views.
+| Benchmark / Gate | Measured Result | Acceptance Gate |
+| :--- | :--- | :--- |
+| **MCP `tools/list` Schema Budget** (`5` primitives: `define`, `simulate`, `observe`, `intervene`, `export`) | **`670 / 1,000`** `o200k_base` tokens | `< 1,000` tokens |
+| **`intervene(action="poll_human")` Human Diff** | **`114–115 / 300`** `o200k_base` tokens | `< 300` tokens |
+| **`observe(detail="summary")` Digest** | **`268–302`** `o200k_base` tokens | `150–350` tokens |
+| **Policy Bridge — Proprioceptive Closed-Loop** (`--release` UDS) | **`2,392–5,845 Hz`** (`P99 < 0.8 ms`) | `>= 200 Hz`, `P99 < 3.0 ms` |
+| **Policy Bridge — Dual `224×224` RGB-D Closed-Loop** (`--release` UDS, pure-Rust CPU fallback) | **`187–211 Hz`** | `>= 30 Hz` |
+| **Multi-View Metric Depth Reprojection Error** | **`<= 0.73 mm`** (`Depth32Float` max `0.31 mm`, `Depth16` max `0.73 mm`) | `< 2.0 mm` |
+| **Wrist Camera Extrinsic Sync vs. `mjData`** | **`6.4e-17 m`** | Sub-millimeter |
+| **Takeover & `200 ms` `HANDOFF_BLENDING` Smoothness** | Peak `\|Δqvel\| = 0.0301 rad/s`, peak `\|qacc\| = 16.20 rad/s²` | `< 0.15 rad/s`, `< 60.0 rad/s²` |
+| **Shadow Observe & Stale Chunk Flush** | **`0`** leaked policy actions during takeover; **`100%`** chunk flush (`reset_action_chunk=true`) | `0` leaks, `100%` flush |
+| **Bit-Exact Determinism & Offline Replay** | **`100/100`** bit-exact replay; `.actuabundle` offline replay **`0.0`** L∞ error | `100/100`, `0.0` error |
+| **Zero-Dep Pure-Rust Parquet v1 Writer** (LeRobot v2) | Verified by `pyarrow.parquet.read_table()` | Valid PAR1 + schema |
+| **In-Place Perturbation Latency** (`20,000` ops avg) | **`~0.47 µs`** | `< 10 µs` |
 
 ---
 
-## Roadmap
+## 5-Minute Quickstart
 
-### Phase 1 (V1) — Deterministic Core + Scenarios A & B
-- `SimKernel` trait + native MuJoCo 4.2 backend (`actua-mujoco-sys` / `actua-mj`) and `actua-dsl-wasm`.
-- Actua DSL v0.1 parser, spatial layout solver, 15+ preset materials, Physics Lint gate, and CoW transaction rollback.
-- `STL`/`GLB`/`OBJ` import pipeline with exact inertia integration and `.actua-cache/` SHA-256 convex decomposition cache.
-- 5-primitive stdio MCP server (`define`, `simulate`, `observe`, `intervene`, `export`) + zero-dependency CPU multi-view debug renderer.
-- Event-Sourced timeline (record, keyframe, fork, replay, A/B diff) and initial Web 3D Studio viewport.
+### Step 1: Prerequisites & Build
 
-### Phase 2 (V2) — Embodied AI Closed-Loop (Scenario C)
-- URDF/MJCF robot assembly importer with semantic joint groups, end-effector anchors, and actuator abstractions.
-- Headless `wgpu` RGB-D + instance segmentation pipeline (`actua-render`) for wrist and fixed cameras.
-- High-frequency Policy Bridge (`actua-bridge`: `>= 200 Hz` proprioceptive, `>= 30 Hz` dual `224×224` RGB-D) and Gymnasium Python SDK (`actua-py`).
-- Embodied semantic metrics in `observe` (grasp slip, EE tracking error, torque saturation) and Studio PiP camera + joint telemetry panels.
+- **Rust `1.87+`** (`cargo`, `rustc`) and a C11 compiler (`cc`)
+- **Python `3.10+`** (for `packages/actua-py` and benchmark harnesses; stdlib-only core)
+- **Node.js `22+`** (optional, for `apps/studio` Web 3D Studio)
 
-### Phase 3 (V3) — Human-in-the-Loop Adversarial Perturbation & Data Loop
-- Real-time spring-damper object dragging, directed impulse forces, and live friction/mass hot-edits logged at exact `sim_step` boundaries.
-- Smooth human takeover (`Drag-IK` / keyboard / gamepad / SpaceMouse) and `HANDOFF_BLENDING` return-to-policy with VLA chunk flushing.
-- Structured `Human Diff` (`intervene`) feeding failure attribution back to MCP agents in `< 300` tokens.
-- Standard **LeRobot** (Parquet + MP4), **RLDS**, and **HDF5** episode/demonstration export with `is_human_intervention` masks for DAgger fine-tuning.
+Build the release CLI binary:
+
+```bash
+cargo build --release -p actua-cli
+./target/release/actua --version
+```
+
+> **Automatic MuJoCo 4.2.0 Resolution**: On first build, `crates/actua-mujoco-sys/build.rs` automatically downloads the official Apache-2.0 **MuJoCo 4.2.0** prebuilt archive, verifies its pinned **SHA-256** digest, caches it in `~/.cache/actua/mujoco-4.2.0` (overridable via `ACTUA_MUJOCO_CACHE_DIR`), and embeds the shared-library `rpath` so `./target/release/actua` runs out-of-the-box without setting `LD_LIBRARY_PATH`.  
+> For air-gapped or single-binary builds, set `MUJOCO_DIR=/path/to/mujoco-4.2.0` (dynamic) or `MUJOCO_STATIC_DIR=/path/to/mujoco-static` (static).
+
+---
+
+### Step 2: Run Scenarios A, B, and C via CLI
+
+```bash
+# Scenario A — Inclined ramp slider collision: evaluate, run with summary + 4-view PNGs
+./target/release/actua eval examples/scenario_a_ramp.actua
+./target/release/actua run examples/scenario_a_ramp.actua --duration-s 2.0 --summary --render /tmp/actua-demo/views
+
+# Scenario B — Concave STL L-bracket: strict Physics Lint (JSON) + 5-run bit-exact replay
+./target/release/actua lint --strict --format json examples/scenario_b_drop.actua
+./target/release/actua replay examples/scenario_b_drop.actua --duration-s 1.0 --determinism-runs 5
+
+# Scenario C — 6-DOF URDF arm + dual RGB-D cameras + ceramic mug grasp
+./target/release/actua eval examples/scenario_c_grasp.actua
+./target/release/actua run examples/scenario_c_grasp.actua --steps 200 --summary
+```
+
+---
+
+### Step 3: Connect to AI Agents (MCP)
+
+Actua exposes a newline-delimited JSON-RPC 2.0 stdio MCP server (`actua mcp`) with exactly **5 primitives** (`define`, `simulate`, `observe`, `intervene`, `export` — `670` `o200k_base` tokens total) plus the read-only `actua://spec/dsl` grammar resource, strictly confined to `--root` (or `ACTUA_MCP_ROOT`).
+
+Add Actua to **Claude Code**, **Cursor**, or **Codex** MCP settings:
+
+```json
+{
+  "mcpServers": {
+    "actua": {
+      "command": "/absolute/path/to/actua/target/release/actua",
+      "args": ["mcp", "--root", "."]
+    }
+  }
+}
+```
+
+Quick stdio smoke test:
+
+```bash
+printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"cli","version":"0.1.0"}}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n' \
+  | ./target/release/actua mcp --root .
+```
+
+---
+
+### Step 4: Launch Live Web 3D Studio
+
+Terminal 1 — start `actua-server` (WebSocket Protocol **`0.3.0`** on `ws://127.0.0.1:7310/ws/studio`, backward-compatible with `0.1.0` & `0.2.0`):
+
+```bash
+./target/release/actua serve examples/scenario_c_grasp.actua --port 7310 --root .
+```
+
+Terminal 2 — start `apps/studio`:
+
+```bash
+cd apps/studio
+npm ci
+npm run dev
+```
+
+Open `http://localhost:5173/`. Studio supports dual-source **Offline Preview** and **Native Authority** handoff, timeline branching & ghost A/B overlays, live **Robot Camera PiP** (`RGB` + metric `Depth`), virtual spring-damper object dragging, **6-DoF DLS Drag-IK** human takeover with `200 ms` smoothstep `HANDOFF_BLENDING`, `< 300`-token `Human Diff` inspection, and one-click `.actuabundle` / LeRobot v2 / RLDS export.
+
+---
+
+### Step 5: Embodied Policy Bridge & Demonstration Dataset Export
+
+#### A. Closed-Loop Policy Bridge (`ACTB` v1 + `actua-py` + Mock VLA HTTP)
+
+Terminal 1 — start the native `ACTB` v1 Policy Bridge:
+
+```bash
+./target/release/actua bridge examples/scenario_c_grasp.actua \
+  --uds /tmp/actua-bridge.sock \
+  --clock lockstep \
+  --hz 50 \
+  --depth-format Depth16
+```
+
+Terminal 2 (optional) — start the deterministic Mock VLA HTTP action-chunk server:
+
+```bash
+python3 tests/embodied_bench/mock_vla_server.py \
+  --host 127.0.0.1 --port 8000 --chunk-size 16 --dof 7
+```
+
+Terminal 3 — install `actua-py` and run closed-loop Scenario C evaluation (or connect directly via `ActuaEnv`):
+
+```bash
+python3 -m pip install -e packages/actua-py
+python3 -m actua_py.eval_scenario_c \
+  --endpoint unix:///tmp/actua-bridge.sock \
+  --vla-url http://127.0.0.1:8000 \
+  --steps 40 \
+  --rollout-out /tmp/actua-rollout.json
+```
+
+Minimal Gymnasium-style Python loop using `actua.connect`:
+
+```python
+import actua
+
+with actua.connect("unix:///tmp/actua-bridge.sock", cameras=["cam_wrist", "cam_front"]) as env:
+    obs, info = env.reset(seed=2026)
+    for _ in range(20):
+        obs, reward, terminated, truncated, info = env.step(obs["proprio"]["qpos"])
+        if terminated or truncated:
+            break
+```
+
+#### B. Export `.actuabundle`, LeRobot v2 (Parquet), and RLDS + Extract DAgger Corrections
+
+```bash
+mkdir -p /tmp/actua-demo
+
+# Deterministic offline replay archive (.actuabundle) with adversarial spring-drag demo
+./target/release/actua export examples/scenario_c_grasp.actua \
+  --steps 200 --adversarial-demo --format actuabundle \
+  --out /tmp/actua-demo/scenario_c.actuabundle
+./target/release/actua replay --bundle /tmp/actua-demo/scenario_c.actuabundle
+
+# LeRobot v2 (pure-Rust Parquet v1) & RLDS demonstration datasets with human-takeover handoff masks
+./target/release/actua export examples/scenario_c_grasp.actua \
+  --steps 200 --simulate-handoff --format lerobot \
+  --out /tmp/actua-demo/lerobot_v2
+./target/release/actua export examples/scenario_c_grasp.actua \
+  --steps 200 --simulate-handoff --format rlds \
+  --out /tmp/actua-demo/rlds
+```
+
+Validate all three artifacts and extract contiguous human-correction segments for DAgger fine-tuning in Python:
+
+```python
+from actua.datasets import (
+    extract_dagger_interventions,
+    load_rlds,
+    validate_actuabundle,
+    validate_lerobot,
+    validate_rlds,
+)
+
+assert validate_actuabundle("/tmp/actua-demo/scenario_c.actuabundle").passed
+assert validate_lerobot("/tmp/actua-demo/lerobot_v2").passed
+assert validate_rlds("/tmp/actua-demo/rlds").passed
+
+dataset = load_rlds("/tmp/actua-demo/rlds")
+segments = extract_dagger_interventions(dataset, context_before=2, context_after=2)
+print(f"Extracted {len(segments)} DAgger segment(s); first span={segments[0].start_frame}..{segments[0].end_frame}")
+```
+
+---
+
+## Workspace Layout & Crates Overview
+
+| Path | Component | Role |
+| :--- | :--- | :--- |
+| [`crates/actua-mujoco-sys`](crates/actua-mujoco-sys) | `actua-mujoco-sys` | Pure Apache-2.0 thin C FFI bindings to MuJoCo 4.2.0 core C API with SHA-256 prebuilt cache & `MUJOCO_DIR`/`MUJOCO_STATIC_DIR` overrides. |
+| [`crates/actua-kernel`](crates/actua-kernel) | `actua-kernel` | Backend-agnostic `SimKernel` trait, 13-rule Physics Lint gate (`7` ERROR + `6` WARN), STL/OBJ/GLB exact tetrahedral inertia + CoACD cache, and recursive URDF/MJCF XML sanitizer. |
+| [`crates/actua-mj`](crates/actua-mj) | `actua-mj` | MuJoCo 4.2.0 `SimKernel` implementation: `mjVFS` asset preloading, `< 10 µs` in-place perturbations, `mjSpec` coalesced recompilation, and 6-DoF DLS Drag-IK via `mj_jacSite`. |
+| [`crates/actua-dsl`](crates/actua-dsl) | `actua-dsl` | Actua DSL v0.1 lexer, parser, semantic anchor layout solver, 18 calibrated physical materials, and embedded `actua.gbnf` grammar. |
+| [`crates/actua-timeline`](crates/actua-timeline) | `actua-timeline` | Event-Sourced deterministic timeline DAG, keyframe snapshots, fork/A-B diff, `< 300`-token `Human Diff`, `.actuabundle` ZIP archive, zero-dep pure-Rust Parquet v1 writer, and LeRobot v2 / RLDS exporters. |
+| [`crates/actua-render`](crates/actua-render) | `actua-render` | Headless `wgpu` offscreen RGB-D + segmentation renderer (zero `libosmesa`) with metric-depth pure-Rust CPU fallback and 4-view debug PNG sheets. |
+| [`crates/actua-bridge`](crates/actua-bridge) | `actua-bridge` | High-frequency `ACTB` v1 binary Policy Bridge (UDS/TCP), lockstep/paced clocks, Shadow Observe + 200 ms `HANDOFF_BLENDING` arbitration, VLA HTTP client, and detached rollout replay. |
+| [`crates/actua-mcp`](crates/actua-mcp) | `actua-mcp` | Minimal 5-primitive stdio MCP server (`define`, `simulate`, `observe`, `intervene`, `export`), `16 MiB` frame cap, and canonicalized `--root` symlink sandbox. |
+| [`crates/actua-server`](crates/actua-server) | `actua-server` | Local HTTP + WebSocket (`0.3.0`) simulation server backing Actua Web Studio with pose streaming, spring drag, Drag-IK, `human_diff_ready`, and sandboxed dataset export. |
+| [`crates/actua-cli`](crates/actua-cli) | `actua` CLI | Unified binary: `eval`, `lint`, `run`, `replay`, `export`, `serve`, `mcp`, `bridge`, `rollout`, and `depth-fixture`. |
+| [`packages/actua-py`](packages/actua-py) | `actua-py` | Zero-heavy-dependency Python 3.10+ SDK: `ActuaBridgeClient`, Gymnasium `ActuaEnv`, `VlaClient`, `eval_scenario_c`, and `actua.datasets` (LeRobot/RLDS/`.actuabundle` validators & DAgger extractor). |
+| [`apps/studio`](apps/studio) | `@actua/studio` | Vite + TypeScript + Three.js Web 3D interactive studio: timeline DAG, ghost A/B overlay, PiP RGB-D cameras, joint telemetry, Drag-IK takeover, and zero-chrome Standalone Viewer. |
+| [`examples/`](examples/) | Benchmark Scenes | Official Scenarios A (`scenario_a_ramp.actua`), B (`scenario_b_drop.actua`), and C (`scenario_c_grasp.actua`) with Apache-2.0 meshes and URDF assets. |
+
+---
+
+## Security Highlights
+
+Actua treats scenes, meshes, robot XMLs, bundles, and local IPC as untrusted inputs by default:
+
+- **Canonicalized `--root` Symlink Sandbox**: All MCP file reads/exports and Studio `export_dataset` outputs canonicalize against configured `--root` directories, blocking `..` traversals as well as dangling file and directory symlinks pointing outside allowed roots.
+- **Recursive URDF/MJCF XML Sanitization & `mjVFS` Preloading**: Rejects `<!DOCTYPE`, `<!ENTITY`, oversized (> 16 MiB) or deeply nested XMLs, and host-escaping `<include>`/`<mesh>`/`<texture>`/`<hfield>`/`<skin>`/`<flexcomp>`/`<model>`/`package://` paths before preloading every verified asset into MuJoCo's in-memory `mjVFS` so MuJoCo never falls back to host `fopen()`.
+- **Hardened Deterministic `.actuabundle` Archives**: STORE-only ZIP archives with a SHA-256 `manifest.json` verified on load; strictly rejects UNIX symlinks, duplicate member names, unsigned/smuggled extra members, absolute paths / Windows drive prefixes, `..` zip-slip paths, and zip-bomb size ratios.
+- **Localhost IPC & WebSocket Hardening**: `actua-server` enforces localhost-only WebSocket `Origin` validation against CSWSH (`localhost`, `127.0.0.1`, `[::1]`) and explicit `WebSocketConfig` frame/message caps (`1 MiB` / `4 MiB`); `actua-bridge` secures UDS listeners with `0o600` permissions and `is_socket()` verification before unlinking stale paths, while `actua-py` bounds `ACTB` header payload sizes and Thrift metadata recursion/element budgets.
+
+---
+
+## Documentation & Specifications
+
+- [Changelog (`v0.1.0`)](CHANGELOG.md)
+- [Cross-Team Architecture Alignment](docs/alignment.md)
+- [V1 PRD & Core Protocols (DSL v0.1, MCP, Policy Bridge, Timeline)](docs/prd/actua-v1-prd-and-protocols.md)
+- [Technical Research & Benchmarks](docs/research/actua-phase0-tech-research.md)
+- [Web 3D Viewport UI/UX Specification](docs/design/actua-ui-ux-spec.md)
+- [Exit Checklists: M1](tests/M1_EXIT_CHECKLIST.md) · [M2](tests/M2_EXIT_CHECKLIST.md) · [M3](tests/M3_EXIT_CHECKLIST.md)
 
 ---
 
 ## License
 
-Actua is licensed under the **Apache License, Version 2.0**. See [LICENSE](LICENSE) for the full text.
+Actua is licensed exclusively under the **Apache License, Version 2.0** ([LICENSE](LICENSE)) — zero `mujoco-rs`, zero `libosmesa`, and zero copyleft dependencies.

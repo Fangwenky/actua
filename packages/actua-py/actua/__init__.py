@@ -40,7 +40,7 @@ from actua.protocol import (
 )
 from actua.vla import VlaActionChunk, VlaClient
 
-__version__ = "0.2.0"
+__version__ = "0.1.0"
 
 __all__ = [
     "__version__",

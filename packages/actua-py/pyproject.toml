@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "actua-py"
-version = "0.2.0"
+version = "0.1.0"
 description = "Zero-heavy-dependency Python Gymnasium & VLA Policy Bridge SDK for Actua"
 readme = "README.md"
 license = { text = "Apache-2.0" }
