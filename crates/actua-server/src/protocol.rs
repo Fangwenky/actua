@@ -1,7 +1,7 @@
 // Copyright 2026 Actua Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Exact wire-compatible Rust mirror of `apps/studio/src/protocol/types.ts` (SimWeb PR #2).
+//! Exact wire-compatible Rust mirror of `apps/studio/src/protocol/types.ts` (SimWeb PR #2 & PR #6, v0.2.0).
 //!
 //! Note on quaternion layout:
 //! - MuJoCo / `actua-kernel` uses `[w, x, y, z]`
@@ -12,10 +12,53 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const STUDIO_PROTOCOL_VERSION: &str = "0.1.0";
+pub const STUDIO_PROTOCOL_VERSION: &str = "0.2.0";
 pub const DEFAULT_HANDOFF_BLEND_MS: u64 = 200;
 pub const MIN_HANDOFF_BLEND_MS: u64 = 100;
 pub const MAX_HANDOFF_BLEND_MS: u64 = 500;
+
+pub const MAX_CAMERA_PIP_DIMENSION: u32 = 4096;
+pub const MAX_CAMERA_PIP_B64_LENGTH: usize = 4 * 1024 * 1024;
+pub const MAX_JOINT_TELEMETRY_COUNT: usize = 128;
+
+/// Validate `camera_id` matches Studio regex `/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/`.
+pub fn is_safe_camera_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    if !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'.' | b'-'))
+}
+
+/// Pure-Rust RFC 4648 standard Base64 encoder (strict `[A-Za-z0-9+/]+={0,2}` with len % 4 == 0).
+pub fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
 
 pub type Vec3 = [f64; 3];
 /// Studio unit quaternion `[x, y, z, w]`.
@@ -186,6 +229,32 @@ pub struct DiagnosticEnvelope {
     pub hint: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraPipEncoding {
+    Rgb8PngB64,
+    Depth16PngB64,
+    JpegB64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyClockMode {
+    Lockstep,
+    Paced,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JointTelemetrySample {
+    pub name: String,
+    pub pos_rad: f64,
+    pub vel_rad_s: f64,
+    pub torque_nm: f64,
+    pub torque_limit_nm: f64,
+    pub limit_min_rad: f64,
+    pub limit_max_rad: f64,
+}
+
 // ---- SERVER -> STUDIO MESSAGES ----
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -255,6 +324,37 @@ pub enum ServerToClientMessage {
     Pong {
         client_ts_ms: u64,
         server_ts_ms: u64,
+    },
+    CameraPipFrame {
+        camera_id: String,
+        encoding: CameraPipEncoding,
+        width: u32,
+        height: u32,
+        sim_step: u64,
+        sim_time_ns: u64,
+        data_b64: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        depth_min_m: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        depth_max_m: Option<f64>,
+    },
+    JointTelemetryFrame {
+        sim_step: u64,
+        sim_time_ns: u64,
+        joints: Vec<JointTelemetrySample>,
+        ee_pos_err_m: f64,
+        grasp_slip_detected: bool,
+        stage_progress: f64,
+    },
+    PolicyStatus {
+        policy_name: String,
+        connected: bool,
+        control_hz: f64,
+        p99_latency_ms: f64,
+        clock_mode: PolicyClockMode,
+        action_chunk_len: u32,
+        action_chunk_idx: u32,
+        reset_action_chunk_count: u64,
     },
 }
 

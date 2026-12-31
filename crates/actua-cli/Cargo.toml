@@ -12,6 +12,7 @@ name = "actua"
 path = "src/main.rs"
 
 [dependencies]
+actua-bridge.workspace = true
 actua-dsl.workspace = true
 actua-kernel.workspace = true
 actua-mcp.workspace = true

@@ -331,6 +331,66 @@ impl MuJoCoKernel {
         }
     }
 
+    /// Resolve `(qpos_adr, dof_adr)` for a 1-DOF hinge/slide joint (zero-alloc hot-path lookup).
+    pub fn resolve_joint_qpos_dof(&self, name: &str) -> Option<(usize, usize)> {
+        let cname = CString::new(name).ok()?;
+        let id = unsafe { sys::mj_name2id(self.model, sys::mjOBJ_JOINT, cname.as_ptr()) };
+        if id < 0 {
+            return None;
+        }
+        unsafe {
+            let qadr = *sys::actua_mj_model_jnt_qposadr(self.model).add(id as usize);
+            let dadr = *sys::actua_mj_model_jnt_dofadr(self.model).add(id as usize);
+            if qadr >= 0 && dadr >= 0 {
+                Some((qadr as usize, dadr as usize))
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Resolve raw MuJoCo site ID for zero-alloc hot-path `read_site_pose_fast`.
+    pub fn resolve_site_id(&self, name: &str) -> Option<usize> {
+        let cname = CString::new(name).ok()?;
+        let id = unsafe { sys::mj_name2id(self.model, sys::mjOBJ_SITE, cname.as_ptr()) };
+        if id >= 0 {
+            Some(id as usize)
+        } else {
+            None
+        }
+    }
+
+    /// Zero-alloc read of `(qpos, qvel, qfrc_actuator)` for a pre-resolved 1-DOF joint.
+    #[inline]
+    pub fn read_joint_fast(&self, qadr: usize, dadr: usize) -> (f64, f64, f64) {
+        unsafe {
+            let q = *sys::actua_mj_data_qpos(self.data).add(qadr);
+            let v = *sys::actua_mj_data_qvel(self.data).add(dadr);
+            let f = *sys::actua_mj_data_qfrc_actuator(self.data).add(dadr);
+            (q, v, f)
+        }
+    }
+
+    /// Zero-alloc read of `[x, y, z, qw, qx, qy, qz]` for a pre-resolved MuJoCo site ID.
+    #[inline]
+    pub fn read_site_pose_fast(&self, site_id: usize) -> [f64; 7] {
+        unsafe {
+            let xpos = sys::actua_mj_data_site_xpos(self.data);
+            let xmat = sys::actua_mj_data_site_xmat(self.data);
+            let m = std::slice::from_raw_parts(xmat.add(site_id * 9), 9);
+            let q = xmat_row_major_to_quat_wxyz(m);
+            [
+                *xpos.add(site_id * 3),
+                *xpos.add(site_id * 3 + 1),
+                *xpos.add(site_id * 3 + 2),
+                q[0],
+                q[1],
+                q[2],
+                q[3],
+            ]
+        }
+    }
+
     fn to_mjcf_xml_with_initial_cap(&self, initial_cap: usize) -> Result<String, KernelError> {
         const MAX_XML_BYTES: usize = 64 * 1024 * 1024;
         unsafe {

@@ -862,3 +862,155 @@ async fn p2_3_overlapping_perturbations_max_clear_step_and_long_wrench_not_cut_o
     ));
     assert_eq!(session.control_state, ControlState::PolicyAutonomous);
 }
+
+#[tokio::test]
+async fn ws_0_2_0_embodied_camera_pip_joint_telemetry_and_policy_status() {
+    let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let sc_path = repo_root.join("examples").join("scenario_c_grasp.actua");
+    let src = std::fs::read_to_string(&sc_path).unwrap();
+    let base_dir = sc_path.parent().unwrap().to_path_buf();
+    let opts = CompileOptions {
+        base_dir: Some(base_dir.clone()),
+        cache_dir: Some(std::env::temp_dir().join("actua-server-m2-test-cache")),
+        sandbox_roots: vec![std::fs::canonicalize(&base_dir).unwrap()],
+        load_meshes: true,
+        ..Default::default()
+    };
+    let scene = compile_dsl(&src, &opts).unwrap();
+    let mut session =
+        StudioSession::from_scene("scene_c_tabletop_grasp", "Scenario C", src, scene).unwrap();
+    let _ = session.update_policy_status(
+        "mock-vla-chunk16",
+        true,
+        50.0,
+        1.42,
+        actua_server::PolicyClockMode::Lockstep,
+        16,
+        3,
+        1,
+    );
+    let server = spawn_server("127.0.0.1:0", session).await.unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(server.ws_url())
+        .await
+        .unwrap();
+
+    ws.send(Message::Text(
+        serde_json::to_string(&ClientToServerMessage::ClientHello {
+            client_id: "studio-m2-test".into(),
+            protocol_ver: "0.2.0".into(),
+            capabilities: ClientCapabilities {
+                supports_handoff_blending: true,
+                default_handoff_blend_ms: 200,
+                supports_human_perturb: true,
+            },
+        })
+        .unwrap(),
+    ))
+    .await
+    .unwrap();
+
+    // Expect M1 4-frame handshake first (protocol_ver == "0.2.0")
+    match recv_msg(&mut ws).await {
+        ServerToClientMessage::SessionHello { protocol_ver, .. } => {
+            assert_eq!(protocol_ver, STUDIO_PROTOCOL_VERSION);
+            assert_eq!(protocol_ver, "0.2.0");
+        }
+        other => panic!("expected SessionHello, got {other:?}"),
+    }
+    let _ = recv_msg(&mut ws).await; // authority_handoff
+    let _ = recv_msg(&mut ws).await; // timeline_sync
+    let _ = recv_msg(&mut ws).await; // pose_frame
+
+    // Next come M2 v0.2.0 frames: joint_telemetry_frame, 4x camera_pip_frame (wrist+third_person RGB+Depth), policy_status
+    let mut saw_joint_telemetry = false;
+    let mut pip_keys: Vec<(String, actua_server::CameraPipEncoding)> = Vec::new();
+    let mut saw_policy_status = false;
+
+    for _ in 0..6 {
+        match recv_msg(&mut ws).await {
+            ServerToClientMessage::JointTelemetryFrame {
+                joints,
+                ee_pos_err_m,
+                stage_progress,
+                ..
+            } => {
+                saw_joint_telemetry = true;
+                assert!(
+                    !joints.is_empty() && joints.len() <= actua_server::MAX_JOINT_TELEMETRY_COUNT
+                );
+                for j in &joints {
+                    assert!(!j.name.trim().is_empty() && j.name.len() <= 64);
+                    assert!(j.torque_limit_nm > 0.0);
+                    assert!(j.limit_max_rad > j.limit_min_rad);
+                }
+                assert!(ee_pos_err_m >= 0.0);
+                assert!((0.0..=1.0).contains(&stage_progress));
+            }
+            ServerToClientMessage::CameraPipFrame {
+                camera_id,
+                encoding,
+                width,
+                height,
+                data_b64,
+                depth_min_m,
+                depth_max_m,
+                ..
+            } => {
+                assert!(actua_server::is_safe_camera_id(&camera_id));
+                assert!((1..=actua_server::MAX_CAMERA_PIP_DIMENSION).contains(&width));
+                assert!((1..=actua_server::MAX_CAMERA_PIP_DIMENSION).contains(&height));
+                assert!(!data_b64.is_empty() && data_b64.len() % 4 == 0);
+                assert!(data_b64.len() <= actua_server::MAX_CAMERA_PIP_B64_LENGTH);
+                if encoding == actua_server::CameraPipEncoding::Depth16PngB64 {
+                    let lo = depth_min_m.expect("depth_min_m");
+                    let hi = depth_max_m.expect("depth_max_m");
+                    assert!(lo >= 0.0 && hi > lo);
+                }
+                pip_keys.push((camera_id, encoding));
+            }
+            ServerToClientMessage::PolicyStatus {
+                policy_name,
+                connected,
+                control_hz,
+                p99_latency_ms,
+                action_chunk_len,
+                action_chunk_idx,
+                reset_action_chunk_count,
+                ..
+            } => {
+                saw_policy_status = true;
+                assert_eq!(policy_name, "mock-vla-chunk16");
+                assert!(connected);
+                assert!(control_hz >= 0.0 && p99_latency_ms >= 0.0);
+                assert!(action_chunk_len >= 1);
+                assert_eq!(action_chunk_idx, 3);
+                assert_eq!(reset_action_chunk_count, 1);
+            }
+            other => panic!("unexpected M2 stream frame: {other:?}"),
+        }
+    }
+
+    assert!(saw_joint_telemetry);
+    assert!(saw_policy_status);
+    assert_eq!(pip_keys.len(), 4);
+    assert!(pip_keys.contains(&("wrist".into(), actua_server::CameraPipEncoding::Rgb8PngB64)));
+    assert!(pip_keys.contains(&(
+        "wrist".into(),
+        actua_server::CameraPipEncoding::Depth16PngB64
+    )));
+    assert!(pip_keys.contains(&(
+        "third_person".into(),
+        actua_server::CameraPipEncoding::Rgb8PngB64
+    )));
+    assert!(pip_keys.contains(&(
+        "third_person".into(),
+        actua_server::CameraPipEncoding::Depth16PngB64
+    )));
+
+    server.shutdown();
+}

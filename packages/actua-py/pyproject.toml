@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "actua-py"
+version = "0.2.0"
+description = "Zero-heavy-dependency Python Gymnasium & VLA Policy Bridge SDK for Actua"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+authors = [{ name = "Actua Contributors" }]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0"]
+test = ["pytest>=7.0"]
+numpy = ["numpy>=1.24"]
+
+[project.scripts]
+actua-eval-scenario-c = "actua.eval_scenario_c:main"
+
+[tool.setuptools]
+packages = ["actua", "actua_py"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -3,9 +3,30 @@
 version = 4
 
 [[package]]
+name = "actua-bridge"
+version = "0.1.0"
+dependencies = [
+ "actua-dsl",
+ "actua-kernel",
+ "actua-mj",
+ "actua-render",
+ "actua-timeline",
+ "futures-util",
+ "glam",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.28",
+ "tokio",
+ "tokio-tungstenite",
+]
+
+[[package]]
 name = "actua-cli"
 version = "0.1.0"
 dependencies = [
+ "actua-bridge",
  "actua-dsl",
  "actua-kernel",
  "actua-mcp",
@@ -106,6 +127,7 @@ dependencies = [
  "actua-kernel",
  "actua-mj",
  "actua-mujoco-sys",
+ "actua-render",
  "actua-timeline",
  "futures-util",
  "serde",

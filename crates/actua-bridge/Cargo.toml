@@ -1,0 +1,29 @@
+[package]
+name = "actua-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "High-frequency Policy Bridge (ACTB v1 over UDS/TCP/Binary WS), VLA HTTP action-chunk adapter, and deterministic rollout replay"
+
+[dependencies]
+actua-kernel.workspace = true
+actua-mj.workspace = true
+actua-render.workspace = true
+actua-timeline.workspace = true
+futures-util.workspace = true
+glam.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+
+[dev-dependencies]
+actua-dsl.workspace = true
+
+[lints]
+workspace = true

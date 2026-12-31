@@ -4,17 +4,20 @@
 //! Stateful native MuJoCo simulation session managed by `actua-server`.
 
 use crate::protocol::{
-    clamp_handoff_blend_ms, mujoco_quat_to_studio, studio_quat_to_mujoco, AuthoritySource,
-    ClientInterveneAction, ClientToServerMessage, ContactForceSample, ControlState, GoalStatus,
-    PerturbationOp, PlaybackAction, RigidBodyPose, ServerToClientMessage, SimEventRecord,
-    TakeoverSpan, TelemetrySnapshot, TimelineBranch, TimelineMarker, DEFAULT_HANDOFF_BLEND_MS,
-    STUDIO_PROTOCOL_VERSION,
+    clamp_handoff_blend_ms, encode_base64, is_safe_camera_id, mujoco_quat_to_studio,
+    studio_quat_to_mujoco, AuthoritySource, CameraPipEncoding, ClientInterveneAction,
+    ClientToServerMessage, ContactForceSample, ControlState, GoalStatus, JointTelemetrySample,
+    PerturbationOp, PlaybackAction, PolicyClockMode, RigidBodyPose, ServerToClientMessage,
+    SimEventRecord, TakeoverSpan, TelemetrySnapshot, TimelineBranch, TimelineMarker,
+    DEFAULT_HANDOFF_BLEND_MS, MAX_CAMERA_PIP_B64_LENGTH, MAX_CAMERA_PIP_DIMENSION,
+    MAX_JOINT_TELEMETRY_COUNT, STUDIO_PROTOCOL_VERSION,
 };
 use actua_kernel::{
-    canonical_pair, evaluate_goal_expression, validate_and_normalize_quat, GoalEvalContext,
-    SceneSpec, SimKernel, SimStateBlob,
+    canonical_pair, compute_embodied_metrics, evaluate_goal_expression,
+    validate_and_normalize_quat, GoalEvalContext, SceneSpec, SimKernel, SimStateBlob,
 };
 use actua_mj::MuJoCoKernel;
+use actua_render::{RgbdCamera, RgbdRenderer};
 use actua_timeline::{
     replay_from_root, ActorKind, ArbiterState, InterventionEvent, InterventionKind,
     InterventionPayload, TimelineStore,
@@ -54,6 +57,16 @@ pub struct StudioSession {
     branch_meta: BTreeMap<String, TimelineBranch>,
     events_log: Vec<SimEventRecord>,
     next_evt_seq: u64,
+    // Phase 2 (M2) embodied PiP camera & Policy Bridge telemetry state
+    rgbd_renderer: Option<RgbdRenderer>,
+    pub policy_name: String,
+    pub policy_connected: bool,
+    pub policy_control_hz: f64,
+    pub policy_p99_latency_ms: f64,
+    pub policy_clock_mode: PolicyClockMode,
+    pub action_chunk_len: u32,
+    pub action_chunk_idx: u32,
+    pub reset_action_chunk_count: u64,
 }
 
 impl StudioSession {
@@ -129,6 +142,15 @@ impl StudioSession {
             branch_meta,
             events_log: Vec::new(),
             next_evt_seq: 1,
+            rgbd_renderer: None,
+            policy_name: "actua-local-pd".to_string(),
+            policy_connected: false,
+            policy_control_hz: 0.0,
+            policy_p99_latency_ms: 0.0,
+            policy_clock_mode: PolicyClockMode::Lockstep,
+            action_chunk_len: 1,
+            action_chunk_idx: 0,
+            reset_action_chunk_count: 0,
         })
     }
 
@@ -186,6 +208,177 @@ impl StudioSession {
             branches: self.branch_meta.values().cloned().collect(),
             events: self.events_log.clone(),
         }
+    }
+
+    pub fn has_embodied_stream(&self) -> bool {
+        self.scene
+            .entities
+            .iter()
+            .any(|e| e.robot.is_some() || e.camera.is_some())
+    }
+
+    /// Update external Policy Bridge status (emitted via WS 0.2.0 `policy_status`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_policy_status(
+        &mut self,
+        policy_name: impl Into<String>,
+        connected: bool,
+        control_hz: f64,
+        p99_latency_ms: f64,
+        clock_mode: PolicyClockMode,
+        action_chunk_len: u32,
+        action_chunk_idx: u32,
+        reset_action_chunk_count: u64,
+    ) -> ServerToClientMessage {
+        let name: String = policy_name.into().trim().chars().take(128).collect();
+        self.policy_name = if name.is_empty() {
+            "actua-policy".to_string()
+        } else {
+            name
+        };
+        self.policy_connected = connected;
+        self.policy_control_hz = if control_hz.is_finite() {
+            control_hz.max(0.0)
+        } else {
+            0.0
+        };
+        self.policy_p99_latency_ms = if p99_latency_ms.is_finite() {
+            p99_latency_ms.max(0.0)
+        } else {
+            0.0
+        };
+        self.policy_clock_mode = clock_mode;
+        self.action_chunk_len = action_chunk_len.max(1);
+        self.action_chunk_idx = action_chunk_idx;
+        self.reset_action_chunk_count = reset_action_chunk_count;
+        self.build_policy_status()
+    }
+
+    pub fn build_policy_status(&self) -> ServerToClientMessage {
+        ServerToClientMessage::PolicyStatus {
+            policy_name: self.policy_name.clone(),
+            connected: self.policy_connected,
+            control_hz: self.policy_control_hz.max(0.0),
+            p99_latency_ms: self.policy_p99_latency_ms.max(0.0),
+            clock_mode: self.policy_clock_mode,
+            action_chunk_len: self.action_chunk_len.max(1),
+            action_chunk_idx: self.action_chunk_idx,
+            reset_action_chunk_count: self.reset_action_chunk_count,
+        }
+    }
+
+    pub fn build_joint_telemetry_frame(&mut self) -> Option<ServerToClientMessage> {
+        let goals_map = self.collect_goals();
+        let goal_bools: BTreeMap<String, bool> =
+            goals_map.iter().map(|(k, g)| (k.clone(), g.met)).collect();
+        let kernel = self.kernels.get(&self.active_branch_id)?;
+        let emb = compute_embodied_metrics(&self.scene, kernel, &goal_bools);
+        if !emb.has_robot {
+            return None;
+        }
+        let step = self.current_step();
+        let joints: Vec<JointTelemetrySample> = emb
+            .joints
+            .into_iter()
+            .take(MAX_JOINT_TELEMETRY_COUNT)
+            .map(|j| JointTelemetrySample {
+                name: j.name,
+                pos_rad: j.pos_rad,
+                vel_rad_s: j.vel_rad_s,
+                torque_nm: j.torque_nm,
+                torque_limit_nm: j.torque_limit_nm.max(1e-3),
+                limit_min_rad: j.limit_min_rad,
+                limit_max_rad: if j.limit_max_rad > j.limit_min_rad {
+                    j.limit_max_rad
+                } else {
+                    j.limit_min_rad + 1e-3
+                },
+            })
+            .collect();
+        Some(ServerToClientMessage::JointTelemetryFrame {
+            sim_step: step,
+            sim_time_ns: step * self.dt_ns,
+            joints,
+            ee_pos_err_m: emb.ee_pos_err_m.max(0.0),
+            grasp_slip_detected: emb.grasp_slip_detected,
+            stage_progress: emb.stage_progress.clamp(0.0, 1.0),
+        })
+    }
+
+    pub fn build_camera_pip_frames(&mut self) -> Vec<ServerToClientMessage> {
+        let Some(kernel) = self.kernels.get(&self.active_branch_id) else {
+            return Vec::new();
+        };
+        let snap = kernel.render_snapshot();
+        if snap.cameras.is_empty() {
+            return Vec::new();
+        }
+        let step = self.current_step();
+        let sim_time_ns = step * self.dt_ns;
+        let renderer = self.rgbd_renderer.get_or_insert_with(RgbdRenderer::new);
+        let mut out = Vec::with_capacity(snap.cameras.len() * 2);
+
+        for ext in &snap.cameras {
+            let studio_cam_id = match ext.name.as_str() {
+                "cam_wrist" => "wrist".to_string(),
+                "cam_front" => "third_person".to_string(),
+                other => other.to_string(),
+            };
+            if !is_safe_camera_id(&studio_cam_id) {
+                continue;
+            }
+            let mut cam = RgbdCamera::from_extrinsics(ext);
+            cam.width = cam.width.clamp(1, MAX_CAMERA_PIP_DIMENSION);
+            cam.height = cam.height.clamp(1, MAX_CAMERA_PIP_DIMENSION);
+            cam.render_seg = false;
+            let frame = renderer.render_rgbd(&snap, &cam);
+
+            let rgb_b64 = encode_base64(&frame.to_rgb_png());
+            if !rgb_b64.is_empty() && rgb_b64.len() <= MAX_CAMERA_PIP_B64_LENGTH {
+                out.push(ServerToClientMessage::CameraPipFrame {
+                    camera_id: studio_cam_id.clone(),
+                    encoding: CameraPipEncoding::Rgb8PngB64,
+                    width: frame.width,
+                    height: frame.height,
+                    sim_step: step,
+                    sim_time_ns,
+                    data_b64: rgb_b64,
+                    depth_min_m: None,
+                    depth_max_m: None,
+                });
+            }
+
+            let d_min = cam.near.max(0.0);
+            let d_max = cam.far.max(d_min + 0.05);
+            let depth_b64 = encode_base64(&frame.to_depth_png(d_min as f32, d_max as f32));
+            if !depth_b64.is_empty() && depth_b64.len() <= MAX_CAMERA_PIP_B64_LENGTH {
+                out.push(ServerToClientMessage::CameraPipFrame {
+                    camera_id: studio_cam_id,
+                    encoding: CameraPipEncoding::Depth16PngB64,
+                    width: frame.width,
+                    height: frame.height,
+                    sim_step: step,
+                    sim_time_ns,
+                    data_b64: depth_b64,
+                    depth_min_m: Some(d_min),
+                    depth_max_m: Some(d_max),
+                });
+            }
+        }
+        out
+    }
+
+    pub fn build_embodied_stream_frames(&mut self) -> Vec<ServerToClientMessage> {
+        if !self.has_embodied_stream() {
+            return Vec::new();
+        }
+        let mut msgs = Vec::new();
+        if let Some(jtf) = self.build_joint_telemetry_frame() {
+            msgs.push(jtf);
+        }
+        msgs.extend(self.build_camera_pip_frames());
+        msgs.push(self.build_policy_status());
+        msgs
     }
 
     pub fn build_pose_frame(&mut self) -> ServerToClientMessage {
@@ -378,12 +571,13 @@ impl StudioSession {
         match msg {
             ClientToServerMessage::ClientHello { capabilities, .. } => {
                 let blend_ms = clamp_handoff_blend_ms(Some(capabilities.default_handoff_blend_ms));
-                let direct = vec![
+                let mut direct = vec![
                     self.build_session_hello(),
                     self.build_authority_handoff(blend_ms),
                     self.build_timeline_sync(),
                     self.build_pose_frame(),
                 ];
+                direct.extend(self.build_embodied_stream_frames());
                 (direct, Vec::new())
             }
             ClientToServerMessage::Ping { client_ts_ms } => (
@@ -497,6 +691,7 @@ impl StudioSession {
                             msgs.push(rec);
                         }
                         msgs.push(self.build_pose_frame());
+                        msgs.extend(self.build_embodied_stream_frames());
                         msgs
                     }
                     Err(_) => vec![],

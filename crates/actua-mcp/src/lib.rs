@@ -607,4 +607,56 @@ f 3 1 4
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn scenario_c_embodied_observe_summary_reports_metrics_compactly() {
+        let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let examples_dir = repo_root.join("examples");
+        let sc_src = std::fs::read_to_string(examples_dir.join("scenario_c_grasp.actua")).unwrap();
+        let sb = Sandbox::new(vec![examples_dir]).unwrap();
+        let mut session = McpSession::new(sb);
+
+        let def = session
+            .dispatch_tool("define", &json!({ "code": sc_src, "strict": true }))
+            .unwrap();
+        assert_eq!(
+            def.json["committed"], true,
+            "Scenario C define: {}",
+            def.json
+        );
+
+        let sim = session
+            .dispatch_tool("simulate", &json!({ "steps": 50 }))
+            .unwrap();
+        assert_eq!(sim.json["status"], "completed");
+
+        let obs = session
+            .dispatch_tool("observe", &json!({ "detail": "summary" }))
+            .unwrap();
+        let emb = &obs.json["embodied"];
+        assert!(
+            emb.is_object(),
+            "expected embodied metrics block: {}",
+            obs.json
+        );
+        assert!(emb["grasp_slip_detected"].is_boolean());
+        assert!(emb["ee_pos_err_m"].as_f64().unwrap() >= 0.0);
+        assert!(emb["ee_rot_err_rad"].as_f64().unwrap() >= 0.0);
+        assert!(emb["torque_saturation_pct"].as_f64().unwrap() >= 0.0);
+        assert!(emb["saturated_joints"].is_array());
+        let progress = emb["stage_progress"].as_f64().unwrap();
+        assert!((0.0..=1.0).contains(&progress));
+        assert!(emb["stages"]["grasped"].is_boolean());
+        assert!(emb["stages"]["lifted"].is_boolean());
+        assert!(emb["stages"]["placed"].is_boolean());
+        // Raw intermediate robot link bodies must be omitted from summary final_states to stay lean
+        let fs_map = obs.json["final_states"].as_object().unwrap();
+        assert!(fs_map.contains_key("cup"));
+        assert!(!fs_map.contains_key("arm.upper_arm_link"));
+    }
 }
