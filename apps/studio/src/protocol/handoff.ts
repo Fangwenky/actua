@@ -15,12 +15,34 @@ export interface HandoffState {
   fromAuthority: AuthoritySource;
   toAuthority: AuthoritySource;
   resetActionChunk: boolean;
+  simulated: boolean;
+}
+
+const IDENTITY_QUAT: Quat = [0, 0, 0, 1];
+const QUAT_EPS = 1e-8;
+
+function safeNormalizeQuat(q: Quat): Quat {
+  if (
+    !Number.isFinite(q[0]) ||
+    !Number.isFinite(q[1]) ||
+    !Number.isFinite(q[2]) ||
+    !Number.isFinite(q[3])
+  ) {
+    return [...IDENTITY_QUAT];
+  }
+  const len = Math.hypot(q[0], q[1], q[2], q[3]);
+  if (!Number.isFinite(len) || len < QUAT_EPS) {
+    return [...IDENTITY_QUAT];
+  }
+  const inv = 1 / len;
+  return [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv];
 }
 
 /**
  * Smooth cubic interpolation curve (C1 continuous, zero velocity jerk at endpoints)
  */
 export function smoothstep01(t: number): number {
+  if (!Number.isFinite(t)) return 0;
   const x = Math.max(0, Math.min(1, t));
   return x * x * (3 - 2 * x);
 }
@@ -35,13 +57,18 @@ export function lerpVec3(a: Vec3, b: Vec3, alpha: number): Vec3 {
 
 /**
  * Shortest-path quaternion spherical linear interpolation [x, y, z, w]
+ * with zero-vector / near-zero-norm division guard returning identity [0, 0, 0, 1].
  */
 export function slerpQuat(a: Quat, b: Quat, alpha: number): Quat {
-  let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
-  let bx = b[0];
-  let by = b[1];
-  let bz = b[2];
-  let bw = b[3];
+  const na = safeNormalizeQuat(a);
+  const nb = safeNormalizeQuat(b);
+  const t = Number.isFinite(alpha) ? Math.max(0, Math.min(1, alpha)) : 0;
+
+  let dot = na[0] * nb[0] + na[1] * nb[1] + na[2] * nb[2] + na[3] * nb[3];
+  let bx = nb[0];
+  let by = nb[1];
+  let bz = nb[2];
+  let bw = nb[3];
 
   if (dot < 0) {
     dot = -dot;
@@ -52,27 +79,36 @@ export function slerpQuat(a: Quat, b: Quat, alpha: number): Quat {
   }
 
   if (dot > 0.9995) {
-    const rx = a[0] + (bx - a[0]) * alpha;
-    const ry = a[1] + (by - a[1]) * alpha;
-    const rz = a[2] + (bz - a[2]) * alpha;
-    const rw = a[3] + (bw - a[3]) * alpha;
-    const invLen = 1 / Math.hypot(rx, ry, rz, rw);
-    return [rx * invLen, ry * invLen, rz * invLen, rw * invLen];
+    return safeNormalizeQuat([
+      na[0] + (bx - na[0]) * t,
+      na[1] + (by - na[1]) * t,
+      na[2] + (bz - na[2]) * t,
+      na[3] + (bw - na[3]) * t,
+    ]);
   }
 
   const theta0 = Math.acos(Math.max(-1, Math.min(1, dot)));
-  const theta = theta0 * alpha;
-  const sinTheta = Math.sin(theta);
   const sinTheta0 = Math.sin(theta0);
+  if (!Number.isFinite(sinTheta0) || Math.abs(sinTheta0) < QUAT_EPS) {
+    return safeNormalizeQuat([
+      na[0] + (bx - na[0]) * t,
+      na[1] + (by - na[1]) * t,
+      na[2] + (bz - na[2]) * t,
+      na[3] + (bw - na[3]) * t,
+    ]);
+  }
+
+  const theta = theta0 * t;
+  const sinTheta = Math.sin(theta);
   const s0 = Math.cos(theta) - (dot * sinTheta) / sinTheta0;
   const s1 = sinTheta / sinTheta0;
 
-  return [
-    a[0] * s0 + bx * s1,
-    a[1] * s0 + by * s1,
-    a[2] * s0 + bz * s1,
-    a[3] * s0 + bw * s1,
-  ];
+  return safeNormalizeQuat([
+    na[0] * s0 + bx * s1,
+    na[1] * s0 + by * s1,
+    na[2] * s0 + bz * s1,
+    na[3] * s0 + bw * s1,
+  ]);
 }
 
 /**
@@ -85,8 +121,9 @@ export class HandoffBlender {
   private startMs = 0;
   private durationMs = DEFAULT_HANDOFF_BLEND_MS;
   private fromAuthority: AuthoritySource = 'preview';
-  private toAuthority: AuthoritySource = 'native';
+  private toAuthority: AuthoritySource = 'preview';
   private resetActionChunk = true;
+  private simulated = false;
   private snapshotByEntity = new Map<string, RigidBodyPose>();
 
   start(options: {
@@ -96,6 +133,7 @@ export class HandoffBlender {
     toAuthority: AuthoritySource;
     durationMs?: number;
     resetActionChunk?: boolean;
+    simulated?: boolean;
   }): void {
     this.snapshotByEntity.clear();
     for (const body of options.fromBodies) {
@@ -113,11 +151,17 @@ export class HandoffBlender {
     this.fromAuthority = options.fromAuthority;
     this.toAuthority = options.toAuthority;
     this.resetActionChunk = options.resetActionChunk ?? true;
+    this.simulated = options.simulated ?? false;
     this.active = true;
+  }
+
+  isActive(): boolean {
+    return this.active;
   }
 
   cancel(): void {
     this.active = false;
+    this.simulated = false;
     this.snapshotByEntity.clear();
   }
 
@@ -131,13 +175,17 @@ export class HandoffBlender {
         fromAuthority: this.fromAuthority,
         toAuthority: this.toAuthority,
         resetActionChunk: false,
+        simulated: false,
       };
     }
 
     const elapsed = Math.max(0, nowMs - this.startMs);
     const rawProgress = Math.min(1, elapsed / this.durationMs);
     if (rawProgress >= 1) {
+      const wasSimulated = this.simulated;
+      const hadReset = this.resetActionChunk;
       this.active = false;
+      this.simulated = false;
       this.snapshotByEntity.clear();
       return {
         active: false,
@@ -146,7 +194,8 @@ export class HandoffBlender {
         durationMs: this.durationMs,
         fromAuthority: this.fromAuthority,
         toAuthority: this.toAuthority,
-        resetActionChunk: this.resetActionChunk,
+        resetActionChunk: hadReset,
+        simulated: wasSimulated,
       };
     }
 
@@ -158,6 +207,7 @@ export class HandoffBlender {
       fromAuthority: this.fromAuthority,
       toAuthority: this.toAuthority,
       resetActionChunk: this.resetActionChunk,
+      simulated: this.simulated,
     };
   }
 

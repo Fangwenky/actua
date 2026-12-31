@@ -22,7 +22,7 @@ export type SceneId = 'scene_a_inclined_plane' | 'scene_b_bracket_drop' | 'scene
 /**
  * Authority source for physics state:
  * - 'preview': Browser local / WASM interactive zero-latency preview
- * - 'native':  Authoritative Rust MuJoCo 4.2.x node (carries platform_tag)
+ * - 'native':  Authoritative Rust MuJoCo 4.2.x node (must carry non-empty platform_tag)
  */
 export type AuthoritySource = 'preview' | 'native';
 
@@ -45,7 +45,7 @@ export type VisualControlCue =
   | 'takeover'      // Cyan 2px viewport frame #06B6D4
   | 'blending'      // Cyan -> Violet 200ms transition
   | 'fault'         // Crimson #EF4444
-  | 'idle';
+  | 'idle';         // Neutral gray
 
 export function mapControlStateToVisualCue(state: ControlState): VisualControlCue {
   switch (state) {
@@ -350,19 +350,173 @@ export type ClientToServerMessage =
   | PingMsg;
 
 /* =========================================================
- * CODEC HELPERS
+ * STRICT RUNTIME PAYLOAD VALIDATORS & CODEC HELPERS
  * ========================================================= */
 
-const VALID_SERVER_TYPES = new Set<ServerToClientMessage['type']>([
-  'session_hello',
-  'pose_frame',
-  'timeline_sync',
-  'control_state_change',
-  'authority_handoff',
-  'event_appended',
-  'lint_diagnostics',
-  'pong',
+const VALID_CONTROL_STATES = new Set<ControlState>([
+  'IDLE',
+  'POLICY_AUTONOMOUS',
+  'POLICY_UNDER_PERTURBATION',
+  'HUMAN_PAUSED_EDIT',
+  'HUMAN_TAKEOVER',
+  'HANDOFF_BLENDING',
+  'FAULT_ESTOP',
 ]);
+
+const VALID_EVENT_CATEGORIES = new Set<EventCategory>(['agent', 'human', 'force', 'alert']);
+const VALID_BRANCH_ORIGINS = new Set<TimelineBranch['origin']>(['baseline', 'human', 'agent']);
+const VALID_MARKER_KINDS = new Set<TimelineMarkerKind>([
+  'keyframe',
+  'agent',
+  'impulse',
+  'param',
+  'alert',
+  'ok',
+]);
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function isFiniteNum(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v);
+}
+
+function isNonEmptyString(v: unknown): v is string {
+  return typeof v === 'string' && v.length > 0;
+}
+
+function isOptionalString(v: unknown): boolean {
+  return v === undefined || typeof v === 'string';
+}
+
+function isVec3(v: unknown): v is Vec3 {
+  return Array.isArray(v) && v.length === 3 && isFiniteNum(v[0]) && isFiniteNum(v[1]) && isFiniteNum(v[2]);
+}
+
+function isQuat(v: unknown): v is Quat {
+  return (
+    Array.isArray(v) &&
+    v.length === 4 &&
+    isFiniteNum(v[0]) &&
+    isFiniteNum(v[1]) &&
+    isFiniteNum(v[2]) &&
+    isFiniteNum(v[3])
+  );
+}
+
+function isValidAuthority(v: unknown): v is AuthoritySource {
+  return v === 'preview' || v === 'native';
+}
+
+function isValidControlState(v: unknown): v is ControlState {
+  return typeof v === 'string' && VALID_CONTROL_STATES.has(v as ControlState);
+}
+
+function isValidRigidBodyPose(v: unknown): v is RigidBodyPose {
+  if (!isRecord(v)) return false;
+  if (!isNonEmptyString(v.entity)) return false;
+  if (!isVec3(v.pos) || !isQuat(v.quat) || !isVec3(v.lin_vel) || !isVec3(v.ang_vel) || !isVec3(v.com_world)) {
+    return false;
+  }
+  if (v.mass_kg !== undefined && !isFiniteNum(v.mass_kg)) return false;
+  if (v.sleeping !== undefined && typeof v.sleeping !== 'boolean') return false;
+  return true;
+}
+
+function isValidContactSample(v: unknown): v is ContactForceSample {
+  if (!isRecord(v)) return false;
+  if (!Array.isArray(v.pair) || v.pair.length !== 2 || typeof v.pair[0] !== 'string' || typeof v.pair[1] !== 'string') {
+    return false;
+  }
+  if (!isVec3(v.point) || !isVec3(v.normal)) return false;
+  if (!isFiniteNum(v.normal_force_n) || !isFiniteNum(v.tangent_force_n) || !isFiniteNum(v.penetration_m)) {
+    return false;
+  }
+  if (v.overload !== undefined && typeof v.overload !== 'boolean') return false;
+  return true;
+}
+
+function isValidTelemetrySnapshot(v: unknown): v is TelemetrySnapshot {
+  if (!isRecord(v)) return false;
+  return (
+    isFiniteNum(v.contact_force_n) &&
+    isFiniteNum(v.speed_mps) &&
+    isFiniteNum(v.mechanical_energy_j) &&
+    isFiniteNum(v.kinetic_energy_j) &&
+    isFiniteNum(v.potential_energy_j) &&
+    isFiniteNum(v.stability_margin_pct) &&
+    isFiniteNum(v.tilt_deg) &&
+    isFiniteNum(v.grasp_progress_pct) &&
+    typeof v.slip_detected === 'boolean'
+  );
+}
+
+function isValidSimEventRecord(v: unknown): v is SimEventRecord {
+  if (!isRecord(v)) return false;
+  return (
+    isNonEmptyString(v.event_id) &&
+    isFiniteNum(v.step) &&
+    isFiniteNum(v.t_s) &&
+    typeof v.branch_id === 'string' &&
+    typeof v.actor === 'string' &&
+    typeof v.actor_label === 'string' &&
+    typeof v.category === 'string' &&
+    VALID_EVENT_CATEGORIES.has(v.category as EventCategory) &&
+    typeof v.kind === 'string' &&
+    typeof v.title === 'string' &&
+    typeof v.description === 'string' &&
+    isOptionalString(v.entity)
+  );
+}
+
+function isValidTimelineMarker(v: unknown): v is TimelineMarker {
+  if (!isRecord(v)) return false;
+  return (
+    typeof v.id === 'string' &&
+    isFiniteNum(v.step) &&
+    isFiniteNum(v.t_s) &&
+    typeof v.kind === 'string' &&
+    VALID_MARKER_KINDS.has(v.kind as TimelineMarkerKind) &&
+    typeof v.label === 'string'
+  );
+}
+
+function isValidTakeoverSpan(v: unknown): v is TakeoverSpan {
+  if (!isRecord(v)) return false;
+  return (
+    isFiniteNum(v.start_s) &&
+    isFiniteNum(v.end_s) &&
+    isFiniteNum(v.start_step) &&
+    isFiniteNum(v.end_step) &&
+    isFiniteNum(v.handoff_blend_ms)
+  );
+}
+
+function isValidTimelineBranch(v: unknown): v is TimelineBranch {
+  if (!isRecord(v)) return false;
+  if (
+    !isNonEmptyString(v.id) ||
+    typeof v.name !== 'string' ||
+    !(v.parent_id === null || typeof v.parent_id === 'string') ||
+    !isFiniteNum(v.fork_step) ||
+    !isFiniteNum(v.fork_time_s) ||
+    typeof v.origin !== 'string' ||
+    !VALID_BRANCH_ORIGINS.has(v.origin as TimelineBranch['origin']) ||
+    !isRecord(v.params) ||
+    !Array.isArray(v.perturbations) ||
+    !Array.isArray(v.takeover_spans) ||
+    !Array.isArray(v.markers)
+  ) {
+    return false;
+  }
+  for (const val of Object.values(v.params)) {
+    if (!isFiniteNum(val)) return false;
+  }
+  if (!v.takeover_spans.every(isValidTakeoverSpan)) return false;
+  if (!v.markers.every(isValidTimelineMarker)) return false;
+  return true;
+}
 
 export function encodeClientMessage(msg: ClientToServerMessage): string {
   return JSON.stringify(msg);
@@ -371,13 +525,110 @@ export function encodeClientMessage(msg: ClientToServerMessage): string {
 export function decodeServerMessage(raw: string): ServerToClientMessage | null {
   try {
     const parsed: unknown = JSON.parse(raw);
-    if (typeof parsed !== 'object' || parsed === null) return null;
-    const candidate = parsed as Record<string, unknown>;
-    if (typeof candidate.type !== 'string') return null;
-    if (!VALID_SERVER_TYPES.has(candidate.type as ServerToClientMessage['type'])) {
-      return null;
+    if (!isRecord(parsed) || typeof parsed.type !== 'string') return null;
+
+    switch (parsed.type) {
+      case 'session_hello': {
+        if (
+          typeof parsed.protocol_ver !== 'string' ||
+          !isNonEmptyString(parsed.session_id) ||
+          !isNonEmptyString(parsed.scene_id) ||
+          typeof parsed.scene_name !== 'string' ||
+          !isValidAuthority(parsed.authority) ||
+          !isOptionalString(parsed.platform_tag) ||
+          !isFiniteNum(parsed.dt_ns) ||
+          parsed.dt_ns <= 0 ||
+          !isFiniteNum(parsed.duration_s) ||
+          parsed.duration_s <= 0 ||
+          !isValidControlState(parsed.control_state) ||
+          !isNonEmptyString(parsed.active_branch_id)
+        ) {
+          return null;
+        }
+        return parsed as unknown as SessionHelloMsg;
+      }
+      case 'pose_frame': {
+        if (
+          !isFiniteNum(parsed.sim_step) ||
+          !isFiniteNum(parsed.sim_time_ns) ||
+          !isNonEmptyString(parsed.branch_id) ||
+          !isValidAuthority(parsed.authority) ||
+          !isOptionalString(parsed.platform_tag) ||
+          !isValidControlState(parsed.control_state) ||
+          !Array.isArray(parsed.bodies) ||
+          !parsed.bodies.every(isValidRigidBodyPose) ||
+          !Array.isArray(parsed.contacts) ||
+          !parsed.contacts.every(isValidContactSample) ||
+          !isValidTelemetrySnapshot(parsed.telemetry)
+        ) {
+          return null;
+        }
+        return parsed as unknown as PoseFrameMsg;
+      }
+      case 'timeline_sync': {
+        if (
+          !isNonEmptyString(parsed.active_branch_id) ||
+          !(parsed.compare_branch_id === null || typeof parsed.compare_branch_id === 'string') ||
+          !Array.isArray(parsed.branches) ||
+          !parsed.branches.every(isValidTimelineBranch) ||
+          !Array.isArray(parsed.events) ||
+          !parsed.events.every(isValidSimEventRecord)
+        ) {
+          return null;
+        }
+        return parsed as unknown as TimelineSyncMsg;
+      }
+      case 'control_state_change': {
+        if (
+          !isValidControlState(parsed.prev_state) ||
+          !isValidControlState(parsed.new_state) ||
+          !isFiniteNum(parsed.sim_step) ||
+          typeof parsed.reset_action_chunk !== 'boolean' ||
+          !isFiniteNum(parsed.blend_duration_ms) ||
+          !isOptionalString(parsed.reason)
+        ) {
+          return null;
+        }
+        return parsed as unknown as ControlStateChangeMsg;
+      }
+      case 'authority_handoff': {
+        if (
+          !isValidAuthority(parsed.from_authority) ||
+          !isValidAuthority(parsed.to_authority) ||
+          !isOptionalString(parsed.platform_tag) ||
+          !isFiniteNum(parsed.sim_step) ||
+          !isFiniteNum(parsed.blend_duration_ms) ||
+          (parsed.reset_action_chunk !== undefined && typeof parsed.reset_action_chunk !== 'boolean') ||
+          !Array.isArray(parsed.authoritative_bodies) ||
+          !parsed.authoritative_bodies.every(isValidRigidBodyPose)
+        ) {
+          return null;
+        }
+        return parsed as unknown as AuthorityHandoffMsg;
+      }
+      case 'event_appended': {
+        if (!isValidSimEventRecord(parsed.event)) return null;
+        return parsed as unknown as EventAppendedMsg;
+      }
+      case 'lint_diagnostics': {
+        if (
+          typeof parsed.committed !== 'boolean' ||
+          typeof parsed.rolled_back !== 'boolean' ||
+          !Array.isArray(parsed.diagnostics)
+        ) {
+          return null;
+        }
+        return parsed as unknown as LintDiagnosticsMsg;
+      }
+      case 'pong': {
+        if (!isFiniteNum(parsed.client_ts_ms) || !isFiniteNum(parsed.server_ts_ms)) {
+          return null;
+        }
+        return parsed as unknown as PongMsg;
+      }
+      default:
+        return null;
     }
-    return parsed as ServerToClientMessage;
   } catch {
     return null;
   }

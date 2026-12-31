@@ -32,6 +32,48 @@ interface EntityMeshRecord {
   ghostEdgeMat?: THREE.LineBasicMaterial;
 }
 
+interface PooledArrow {
+  group: THREE.Group;
+  shaft: THREE.Mesh;
+  head: THREE.Mesh;
+  material: THREE.MeshBasicMaterial;
+}
+
+const UP_AXIS = new THREE.Vector3(0, 1, 0);
+
+/**
+ * Recursively disposes BufferGeometries and Materials owned by an Object3D subtree.
+ * Accepts optional skip sets for shared pooled geometries/materials/textures.
+ */
+export function disposeObject3D(
+  root: THREE.Object3D,
+  options?: {
+    skipGeometries?: Set<THREE.BufferGeometry>;
+    skipMaterials?: Set<THREE.Material>;
+  }
+): void {
+  const skipGeo = options?.skipGeometries;
+  const skipMat = options?.skipMaterials;
+
+  root.traverse((obj) => {
+    if (obj instanceof THREE.Mesh || obj instanceof THREE.Line || obj instanceof THREE.LineSegments) {
+      if (obj.geometry && (!skipGeo || !skipGeo.has(obj.geometry))) {
+        obj.geometry.dispose();
+      }
+      const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+      for (const m of mats) {
+        if (m && (!skipMat || !skipMat.has(m))) {
+          m.dispose();
+        }
+      }
+    } else if (obj instanceof THREE.Sprite) {
+      if (obj.material && (!skipMat || !skipMat.has(obj.material))) {
+        obj.material.dispose();
+      }
+    }
+  });
+}
+
 function createCoMTexture(accentHex: string): THREE.CanvasTexture {
   const c = document.createElement('canvas');
   c.width = 64;
@@ -117,7 +159,6 @@ function buildShapeMeshGroup(
       break;
     }
     case 'l_bracket': {
-      // Compound L-shaped CAD part: horizontal base + vertical upright + triangular gusset
       addPart(new THREE.BoxGeometry(size[0], 0.045, size[2]), [0, -size[1] * 0.5 + 0.0225, 0]);
       addPart(
         new THREE.BoxGeometry(0.055, size[1] - 0.045, size[2]),
@@ -147,7 +188,6 @@ function buildShapeMeshGroup(
       break;
     }
     case 'robot_arm': {
-      // Base pedestal only; links are dynamically positioned in updateRobotArm()
       addPart(new THREE.CylinderGeometry(0.075, 0.085, 0.09, 20), [0, 0.045, 0]);
       break;
     }
@@ -164,12 +204,9 @@ function buildShapeMeshGroup(
 /**
  * Three.js WebGL 3D Viewport for Actua Studio.
  *
- * Implements:
- * - Fading metric grid (0.1m minor / 1.0m major) & XYZ origin axes
- * - Rigid-body mesh rendering + Ghost baseline comparison + displacement ruler
- * - Toggleable CoM target + plumb line, Contact force arrows, Velocity arrows, Trajectory ribbons
- * - Smooth OrbitControls + camera presets/reset
- * - Raycast selection + human drag perturbation & impulse arrow pulling
+ * Uses an instance-owned pooled vector arrow system (never touching
+ * THREE.ArrowHelper's module-shared geometry) and explicit recursive
+ * GPU resource disposal to guarantee zero WebGL leaks.
  */
 export class ThreeViewport {
   private host: HTMLElement;
@@ -180,6 +217,7 @@ export class ThreeViewport {
   private scene = new THREE.Scene();
   private camera: THREE.PerspectiveCamera;
   private controls: OrbitControls | null = null;
+  private pointerAbort = new AbortController();
 
   private ambientLight: THREE.AmbientLight;
   private keyLight: THREE.DirectionalLight;
@@ -190,6 +228,7 @@ export class ThreeViewport {
   private entityGroup = new THREE.Group();
   private ghostGroup = new THREE.Group();
   private overlayGroup = new THREE.Group();
+  private arrowPoolGroup = new THREE.Group();
   private robotArmGroup = new THREE.Group();
   private interactionGroup = new THREE.Group();
 
@@ -208,7 +247,13 @@ export class ThreeViewport {
     ghost: true,
   };
 
-  // Overlay pools & cached GPU assets
+  // Instance-owned non-shared arrow geometries & reusable pool
+  private readonly arrowShaftGeo: THREE.CylinderGeometry;
+  private readonly arrowHeadGeo: THREE.ConeGeometry;
+  private arrowPool: PooledArrow[] = [];
+  private activeArrowCount = 0;
+
+  // Cached GPU texture for CoM targets
   private comTexture: THREE.CanvasTexture | null = null;
   private comTextureColor = '';
   private pulseRing: { mesh: THREE.Mesh; startMs: number } | null = null;
@@ -230,7 +275,7 @@ export class ThreeViewport {
     currentWorld: THREE.Vector3;
   } | null = null;
   private dragHelperLine: THREE.Line | null = null;
-  private dragForceArrow: THREE.ArrowHelper | null = null;
+  private dragForceArrow: PooledArrow | null = null;
   private latestFrame: SimFrame | null = null;
 
   private resizeObserver: ResizeObserver | null = null;
@@ -240,6 +285,11 @@ export class ThreeViewport {
     this.host = host;
     this.impulseHudEl = impulseHudEl;
     this.callbacks = callbacks;
+
+    this.arrowShaftGeo = new THREE.CylinderGeometry(0.007, 0.007, 1, 8);
+    this.arrowShaftGeo.translate(0, 0.5, 0);
+    this.arrowHeadGeo = new THREE.ConeGeometry(0.022, 1, 12);
+    this.arrowHeadGeo.translate(0, 0.5, 0);
 
     const w = Math.max(300, host.clientWidth);
     const h = Math.max(240, host.clientHeight);
@@ -260,6 +310,7 @@ export class ThreeViewport {
       this.ghostGroup,
       this.robotArmGroup,
       this.overlayGroup,
+      this.arrowPoolGroup,
       this.interactionGroup
     );
 
@@ -268,6 +319,53 @@ export class ThreeViewport {
     this.buildAxes();
     this.initRobotArmMeshes();
     this.bindResize();
+  }
+
+  private createArrowMesh(hexColor: string): PooledArrow {
+    const material = new THREE.MeshBasicMaterial({ color: new THREE.Color(hexColor) });
+    const shaft = new THREE.Mesh(this.arrowShaftGeo, material);
+    const head = new THREE.Mesh(this.arrowHeadGeo, material);
+    const group = new THREE.Group();
+    group.add(shaft, head);
+    return { group, shaft, head, material };
+  }
+
+  private configureArrow(
+    arrow: PooledArrow,
+    origin: THREE.Vector3,
+    dir: THREE.Vector3,
+    length: number,
+    headLength: number,
+    colorHex: string
+  ): void {
+    const safeLen = Math.max(0.02, length);
+    const safeHead = Math.min(headLength, safeLen * 0.45);
+    const shaftLen = Math.max(0.005, safeLen - safeHead);
+
+    arrow.group.visible = true;
+    arrow.group.position.copy(origin);
+    arrow.group.quaternion.setFromUnitVectors(UP_AXIS, dir);
+    arrow.shaft.scale.set(1, shaftLen, 1);
+    arrow.head.position.set(0, shaftLen, 0);
+    arrow.head.scale.set(1, safeHead, 1);
+    arrow.material.color.set(colorHex);
+  }
+
+  private acquirePooledArrow(): PooledArrow {
+    if (this.activeArrowCount < this.arrowPool.length) {
+      return this.arrowPool[this.activeArrowCount++]!;
+    }
+    const created = this.createArrowMesh('#F59E0B');
+    this.arrowPoolGroup.add(created.group);
+    this.arrowPool.push(created);
+    this.activeArrowCount += 1;
+    return created;
+  }
+
+  private resetPooledArrows(): void {
+    for (let i = this.activeArrowCount; i < this.arrowPool.length; i++) {
+      this.arrowPool[i]!.group.visible = false;
+    }
   }
 
   private initRenderer(w: number, h: number): void {
@@ -319,12 +417,14 @@ export class ThreeViewport {
   }
 
   private buildFadingMetricGrid(): void {
+    disposeObject3D(this.gridGroup);
     this.gridGroup.clear();
+
     const isLight = document.documentElement.dataset.theme === 'light';
     const majorColor = new THREE.Color(isLight ? '#0F172A' : '#FFFFFF');
     const minorColor = new THREE.Color(isLight ? '#334155' : '#94A3B8');
 
-    const extent = 3.0; // meters
+    const extent = 3.0;
     const step = 0.1;
     const halfSteps = Math.round(extent / step);
     const segments = 24;
@@ -381,7 +481,9 @@ export class ThreeViewport {
   }
 
   private buildAxes(): void {
+    disposeObject3D(this.axesGroup);
     this.axesGroup.clear();
+
     const len = 0.42;
     const makeAxis = (dir: Vec3, cssVarName: string, fallback: string) => {
       const color = new THREE.Color(readCssToken(cssVarName, fallback));
@@ -400,6 +502,7 @@ export class ThreeViewport {
   }
 
   private initRobotArmMeshes(): void {
+    disposeObject3D(this.robotArmGroup);
     this.robotArmGroup.clear();
     this.armLinks = [];
     this.armJoints = [];
@@ -439,7 +542,10 @@ export class ThreeViewport {
     this.currentScene = sceneDef;
     this.currentSlopeDeg = slopeDeg;
     this.hiddenEntities.clear();
+
+    disposeObject3D(this.entityGroup);
     this.entityGroup.clear();
+    disposeObject3D(this.ghostGroup);
     this.ghostGroup.clear();
     this.entities.clear();
 
@@ -510,7 +616,13 @@ export class ThreeViewport {
 
     const rampRec = this.entities.get('ramp');
     if (!rampRec) return;
+
+    // Dispose old ramp geometries while preserving shared fillMat/edgeMat
     this.entityGroup.remove(rampRec.group);
+    disposeObject3D(rampRec.group, {
+      skipMaterials: new Set<THREE.Material>([rampRec.fillMat, rampRec.edgeMat]),
+    });
+
     const rebuilt = buildShapeMeshGroup(
       'ramp',
       rampRec.spec.size,
@@ -620,9 +732,6 @@ export class ThreeViewport {
     this.controls.update();
   }
 
-  /**
-   * Updates all rigid bodies, Ghost baseline bodies, robot arm links, and 3D overlays.
-   */
   renderFrame(options: {
     activeFrame: SimFrame;
     baselineFrame: SimFrame | null;
@@ -636,7 +745,6 @@ export class ThreeViewport {
     this.latestFrame = options.activeFrame;
     const activeBodies = options.activeBodiesOverride ?? options.activeFrame.bodies;
 
-    // 1. Active rigid bodies
     for (const pose of activeBodies) {
       const rec = this.entities.get(pose.entity);
       if (!rec) continue;
@@ -645,7 +753,6 @@ export class ThreeViewport {
       rec.group.visible = !this.hiddenEntities.has(pose.entity);
     }
 
-    // 2. Mode C robot arm kinematics
     if (this.currentScene?.id === 'scene_c_tabletop_grasp' && options.activeFrame.eePos) {
       this.updateRobotArm(
         options.activeFrame.eePos,
@@ -654,7 +761,6 @@ export class ThreeViewport {
       );
     }
 
-    // 3. Ghost baseline bodies & displacement ruler
     const showGhost = this.overlays.ghost && options.showGhostDiff && options.baselineFrame !== null;
     this.ghostGroup.visible = showGhost;
     if (showGhost && options.baselineFrame) {
@@ -667,7 +773,6 @@ export class ThreeViewport {
       }
     }
 
-    // 4. Physics Overlays (CoM, Forces, Velocity, Trajectories, Ghost Ruler)
     this.updateOverlays(
       activeBodies,
       options.activeFrame,
@@ -708,7 +813,7 @@ export class ThreeViewport {
       const len = Math.max(0.01, dir.length());
       link.position.copy(a).addScaledVector(dir, 0.5);
       link.scale.set(1, len, 1);
-      link.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize());
+      link.quaternion.setFromUnitVectors(UP_AXIS, dir.normalize());
       joint.position.copy(b);
       (joint.material as THREE.MeshStandardMaterial).color.copy(jointColor);
     }
@@ -718,19 +823,6 @@ export class ThreeViewport {
       this.armGripperLeft.position.set(eeVec.x - spread, eeVec.y + 0.015, eeVec.z);
       this.armGripperRight.position.set(eeVec.x + spread, eeVec.y + 0.015, eeVec.z);
     }
-  }
-
-  private disposeTransientGroup(group: THREE.Group): void {
-    group.traverse((obj) => {
-      if (obj instanceof THREE.Mesh || obj instanceof THREE.Line || obj instanceof THREE.LineSegments) {
-        obj.geometry.dispose();
-        const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
-        for (const m of mats) m.dispose();
-      } else if (obj instanceof THREE.Sprite) {
-        obj.material.dispose();
-      }
-    });
-    group.clear();
   }
 
   private getCoMTexture(hex: string): THREE.CanvasTexture {
@@ -749,8 +841,9 @@ export class ThreeViewport {
     baselineTrail: Vec3[],
     nowMs: number
   ): void {
-    // Dispose transient overlay geometries/materials cleanly to prevent GPU leaks
-    this.disposeTransientGroup(this.overlayGroup);
+    disposeObject3D(this.overlayGroup);
+    this.overlayGroup.clear();
+    this.activeArrowCount = 0;
 
     const comHex = readCssToken('--sem-com', '#FDE047');
     const forceHex = readCssToken('--sem-force', '#F59E0B');
@@ -791,20 +884,21 @@ export class ThreeViewport {
       }
     }
 
-    // Contact force vectors
+    // Contact force vectors (pooled non-shared arrows)
     if (this.overlays.forces) {
       for (const c of frame.contacts) {
         if (c.normal_force_n < 0.1) continue;
-        const dir = new THREE.Vector3(c.normal[0], c.normal[1], c.normal[2]).normalize();
+        const dir = new THREE.Vector3(c.normal[0], c.normal[1], c.normal[2]);
+        if (dir.lengthSq() < 1e-8) continue;
+        dir.normalize();
         const origin = new THREE.Vector3(c.point[0], c.point[1], c.point[2]);
         const len = Math.min(0.68, 0.1 + Math.log1p(c.normal_force_n) * 0.14);
-        const color = new THREE.Color(c.overload ? alertHex : forceHex).getHex();
-        const arrow = new THREE.ArrowHelper(dir, origin, len, color, 0.065, 0.036);
-        this.overlayGroup.add(arrow);
+        const arrow = this.acquirePooledArrow();
+        this.configureArrow(arrow, origin, dir, len, 0.065, c.overload ? alertHex : forceHex);
       }
     }
 
-    // Velocity vectors
+    // Velocity vectors (pooled non-shared arrows)
     if (this.overlays.vel) {
       for (const pose of activeBodies) {
         const speed = Math.hypot(pose.lin_vel[0], pose.lin_vel[1], pose.lin_vel[2]);
@@ -812,17 +906,12 @@ export class ThreeViewport {
         const dir = new THREE.Vector3(pose.lin_vel[0], pose.lin_vel[1], pose.lin_vel[2]).normalize();
         const origin = new THREE.Vector3(pose.pos[0], pose.pos[1], pose.pos[2]);
         const len = Math.min(0.62, 0.08 + speed * 0.18);
-        const arrow = new THREE.ArrowHelper(
-          dir,
-          origin,
-          len,
-          new THREE.Color(velHex).getHex(),
-          0.055,
-          0.032
-        );
-        this.overlayGroup.add(arrow);
+        const arrow = this.acquirePooledArrow();
+        this.configureArrow(arrow, origin, dir, len, 0.055, velHex);
       }
     }
+
+    this.resetPooledArrows();
 
     // Trajectory ribbons
     if (this.overlays.traj && activeTrail.length >= 2) {
@@ -881,10 +970,7 @@ export class ThreeViewport {
     if (this.pulseRing) {
       const age = nowMs - this.pulseRing.startMs;
       if (age > 450) {
-        this.interactionGroup.remove(this.pulseRing.mesh);
-        this.pulseRing.mesh.geometry.dispose();
-        (this.pulseRing.mesh.material as THREE.Material).dispose();
-        this.pulseRing = null;
+        this.disposePulseRing();
       } else {
         const p = age / 450;
         const scale = 1 + p * 3.8;
@@ -894,10 +980,16 @@ export class ThreeViewport {
     }
   }
 
+  private disposePulseRing(): void {
+    if (!this.pulseRing) return;
+    this.interactionGroup.remove(this.pulseRing.mesh);
+    this.pulseRing.mesh.geometry.dispose();
+    (this.pulseRing.mesh.material as THREE.Material).dispose();
+    this.pulseRing = null;
+  }
+
   private spawnPulseRing(pos: THREE.Vector3): void {
-    if (this.pulseRing) {
-      this.interactionGroup.remove(this.pulseRing.mesh);
-    }
+    this.disposePulseRing();
     const geo = new THREE.RingGeometry(0.045, 0.06, 28);
     geo.rotateX(-Math.PI / 2);
     const mat = new THREE.MeshBasicMaterial({
@@ -935,14 +1027,18 @@ export class ThreeViewport {
   }
 
   private bindPointerEvents(dom: HTMLCanvasElement): void {
-    const updateNdc = (e: PointerEvent) => {
+    const signal = this.pointerAbort.signal;
+
+    const updateNdc = (e: PointerEvent): boolean => {
       const rect = dom.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return false;
       this.pointerNdc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
       this.pointerNdc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+      return true;
     };
 
     const pickDynamicEntity = (e: PointerEvent): { entityId: string; point: THREE.Vector3 } | null => {
-      updateNdc(e);
+      if (!updateNdc(e)) return null;
       this.raycaster.setFromCamera(this.pointerNdc, this.camera);
       const targets: THREE.Object3D[] = [];
       for (const rec of this.entities.values()) {
@@ -956,54 +1052,62 @@ export class ThreeViewport {
       return null;
     };
 
-    dom.addEventListener('pointerdown', (e) => {
-      if (e.button !== 0) return;
-      const isExportView = document.documentElement.dataset.view === 'export';
-      const picked = pickDynamicEntity(e);
-      if (!picked) return;
+    dom.addEventListener(
+      'pointerdown',
+      (e) => {
+        if (e.button !== 0) return;
+        const isExportView = document.documentElement.dataset.view === 'export';
+        const picked = pickDynamicEntity(e);
+        if (!picked) return;
 
-      this.selectedEntityId = picked.entityId;
-      this.callbacks.onSelectEntity(picked.entityId);
-      this.refreshSelectionStyles();
-
-      if (isExportView) return;
-
-      const forceMode = this.tool === 'force' || e.altKey;
-      const dragMode = this.tool === 'push' || this.tool === 'select';
-      if (!forceMode && !dragMode) return;
-
-      const mode = forceMode ? 'force' : 'drag';
-      this.dragPlane.setFromNormalAndCoplanarPoint(new THREE.Vector3(0, 1, 0), picked.point);
-      this.dragState = {
-        mode,
-        entityId: picked.entityId,
-        startWorld: picked.point.clone(),
-        currentWorld: picked.point.clone(),
-      };
-      if (this.controls) this.controls.enabled = false;
-      this.host.classList.add('dragging');
-      this.callbacks.onInteractionStateChange?.(true, mode);
-    });
-
-    dom.addEventListener('pointermove', (e) => {
-      if (this.dragState) {
-        updateNdc(e);
-        this.raycaster.setFromCamera(this.pointerNdc, this.camera);
-        const intersection = new THREE.Vector3();
-        if (this.raycaster.ray.intersectPlane(this.dragPlane, intersection)) {
-          this.dragState.currentWorld.copy(intersection);
-          this.renderInteractionGizmo(e);
-        }
-        return;
-      }
-
-      const picked = pickDynamicEntity(e);
-      const nextHover = picked?.entityId ?? null;
-      if (nextHover !== this.hoveredEntityId) {
-        this.hoveredEntityId = nextHover;
+        this.selectedEntityId = picked.entityId;
+        this.callbacks.onSelectEntity(picked.entityId);
         this.refreshSelectionStyles();
-      }
-    });
+
+        if (isExportView) return;
+
+        const forceMode = this.tool === 'force' || e.altKey;
+        const dragMode = this.tool === 'push' || this.tool === 'select';
+        if (!forceMode && !dragMode) return;
+
+        const mode = forceMode ? 'force' : 'drag';
+        this.dragPlane.setFromNormalAndCoplanarPoint(UP_AXIS, picked.point);
+        this.dragState = {
+          mode,
+          entityId: picked.entityId,
+          startWorld: picked.point.clone(),
+          currentWorld: picked.point.clone(),
+        };
+        if (this.controls) this.controls.enabled = false;
+        this.host.classList.add('dragging');
+        this.callbacks.onInteractionStateChange?.(true, mode);
+      },
+      { signal }
+    );
+
+    dom.addEventListener(
+      'pointermove',
+      (e) => {
+        if (this.dragState) {
+          if (!updateNdc(e)) return;
+          this.raycaster.setFromCamera(this.pointerNdc, this.camera);
+          const intersection = new THREE.Vector3();
+          if (this.raycaster.ray.intersectPlane(this.dragPlane, intersection)) {
+            this.dragState.currentWorld.copy(intersection);
+            this.renderInteractionGizmo(e);
+          }
+          return;
+        }
+
+        const picked = pickDynamicEntity(e);
+        const nextHover = picked?.entityId ?? null;
+        if (nextHover !== this.hoveredEntityId) {
+          this.hoveredEntityId = nextHover;
+          this.refreshSelectionStyles();
+        }
+      },
+      { signal }
+    );
 
     const finishDrag = () => {
       if (!this.dragState) return;
@@ -1036,8 +1140,8 @@ export class ThreeViewport {
       }
     };
 
-    dom.addEventListener('pointerup', finishDrag);
-    dom.addEventListener('pointercancel', finishDrag);
+    dom.addEventListener('pointerup', finishDrag, { signal });
+    dom.addEventListener('pointercancel', finishDrag, { signal });
   }
 
   private renderInteractionGizmo(e: PointerEvent): void {
@@ -1052,15 +1156,16 @@ export class ThreeViewport {
       const magNs = len * 2.6;
       const isHigh = magNs > 2.0;
       const colorHex = readCssToken(isHigh ? '--sem-alert' : '--sem-force', '#F59E0B');
-      this.dragForceArrow = new THREE.ArrowHelper(
-        delta.clone().normalize(),
+      this.dragForceArrow = this.createArrowMesh(colorHex);
+      this.configureArrow(
+        this.dragForceArrow,
         startWorld,
+        delta.clone().normalize(),
         Math.min(1.1, len),
-        new THREE.Color(colorHex).getHex(),
         0.09,
-        0.05
+        colorHex
       );
-      this.interactionGroup.add(this.dragForceArrow);
+      this.interactionGroup.add(this.dragForceArrow.group);
 
       if (this.impulseHudEl) {
         const rect = this.host.getBoundingClientRect();
@@ -1096,10 +1201,13 @@ export class ThreeViewport {
   private clearInteractionGizmo(): void {
     if (this.dragHelperLine) {
       this.interactionGroup.remove(this.dragHelperLine);
+      this.dragHelperLine.geometry.dispose();
+      (this.dragHelperLine.material as THREE.Material).dispose();
       this.dragHelperLine = null;
     }
     if (this.dragForceArrow) {
-      this.interactionGroup.remove(this.dragForceArrow);
+      this.interactionGroup.remove(this.dragForceArrow.group);
+      this.dragForceArrow.material.dispose();
       this.dragForceArrow = null;
     }
     if (this.impulseHudEl) {
@@ -1112,10 +1220,29 @@ export class ThreeViewport {
   }
 
   dispose(): void {
-    this.disposeTransientGroup(this.overlayGroup);
+    this.pointerAbort.abort();
+    this.clearInteractionGizmo();
+    this.disposePulseRing();
+
+    const sharedGeos = new Set<THREE.BufferGeometry>([this.arrowShaftGeo, this.arrowHeadGeo]);
+    disposeObject3D(this.gridGroup);
+    disposeObject3D(this.axesGroup);
+    disposeObject3D(this.entityGroup);
+    disposeObject3D(this.ghostGroup);
+    disposeObject3D(this.robotArmGroup);
+    disposeObject3D(this.overlayGroup);
+    disposeObject3D(this.arrowPoolGroup, { skipGeometries: sharedGeos });
+    disposeObject3D(this.interactionGroup, { skipGeometries: sharedGeos });
+
+    this.arrowShaftGeo.dispose();
+    this.arrowHeadGeo.dispose();
+    this.arrowPool = [];
+
     this.comTexture?.dispose();
+    this.comTexture = null;
     this.resizeObserver?.disconnect();
     this.controls?.dispose();
     this.renderer?.dispose();
+    this.renderer = null;
   }
 }

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { OfflineReplayEngine } from '../src/sim/replayEngine';
 import { SCENE_A_INCLINED_PLANE } from '../src/sim/scenes';
-import { generateStandaloneHtmlSnapshot } from '../src/viewer/exporter';
+import { downsampleFrames, generateStandaloneHtmlSnapshot } from '../src/viewer/exporter';
 import { buildViewerShareUrl, parseViewerConfig } from '../src/viewer/viewerMode';
 
 describe('Standalone Viewer Mode URL Parsing & Export', () => {
@@ -25,7 +25,6 @@ describe('Standalone Viewer Mode URL Parsing & Export', () => {
     expect(cfg.ghost).toBe(false);
     expect(cfg.wsUrl).toBe('ws://127.0.0.1:7310/ws/studio');
 
-    // Rejects non-ws schemes
     expect(parseViewerConfig('?ws=http://evil.example').wsUrl).toBeNull();
   });
 
@@ -44,27 +43,66 @@ describe('Standalone Viewer Mode URL Parsing & Export', () => {
     expect(parsed.ghost).toBe(true);
   });
 
-  it('generates a zero-dependency self-contained interactive HTML snapshot', () => {
+  it('embeds honest Preview / Native provenance badge and escapes XSS strings (P1-3, P1-8)', () => {
     const engine = new OfflineReplayEngine();
     const main = SCENE_A_INCLINED_PLANE.initialBranches[0]!;
     const human = SCENE_A_INCLINED_PLANE.initialBranches[1]!;
     const diff = engine.computeBranchDiff(SCENE_A_INCLINED_PLANE, human, main);
+    const activeFrames = engine.getTrajectory(SCENE_A_INCLINED_PLANE, human);
+    const baselineFrames = engine.getTrajectory(SCENE_A_INCLINED_PLANE, main);
 
-    const html = generateStandaloneHtmlSnapshot({
+    // Offline / missing platformTag -> strictly Preview
+    const previewHtml = generateStandaloneHtmlSnapshot({
       scene: SCENE_A_INCLINED_PLANE,
       theme: 'dark',
-      activeBranchName: human.name,
+      authority: 'native',
+      platformTag: '',
+      activeBranchName: '"><script>alert(1)</script>',
       baselineBranchName: main.name,
-      activeFrames: engine.getTrajectory(SCENE_A_INCLINED_PLANE, human),
-      baselineFrames: engine.getTrajectory(SCENE_A_INCLINED_PLANE, main),
+      activeFrames,
+      baselineFrames,
       diff,
     });
+    expect(previewHtml).toContain('data-provenance="Preview"');
+    expect(previewHtml).not.toContain('<script>alert(1)</script>');
+    expect(previewHtml).toContain('&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;');
+    expect(previewHtml).not.toMatch(/https?:\/\/cdn\./);
 
-    expect(html).toContain('<!DOCTYPE html>');
-    expect(html).toContain('data-theme="dark"');
-    expect(html).toContain('Actua Standalone Interactive Replay');
-    expect(html).toContain('Main Baseline');
-    expect(html).toContain('Overlay Ghost');
-    expect(html).not.toMatch(/https?:\/\/cdn\./);
+    // Authoritative native with platform_tag -> Native · <platform_tag>
+    const nativeHtml = generateStandaloneHtmlSnapshot({
+      scene: SCENE_A_INCLINED_PLANE,
+      theme: 'light',
+      authority: 'native',
+      platformTag: 'linux-x86_64-mj4.2.0',
+      activeBranchName: human.name,
+      baselineBranchName: main.name,
+      activeFrames,
+      baselineFrames,
+      diff,
+    });
+    expect(nativeHtml).toContain('data-provenance="Native · linux-x86_64-mj4.2.0"');
+    expect(nativeHtml).toContain('data-theme="light"');
+  });
+
+  it('handles single-frame, empty, and unequal-length trajectories without NaN (P2)', () => {
+    const engine = new OfflineReplayEngine();
+    const main = SCENE_A_INCLINED_PLANE.initialBranches[0]!;
+    const frames = engine.getTrajectory(SCENE_A_INCLINED_PLANE, main);
+    const diff = engine.computeBranchDiff(SCENE_A_INCLINED_PLANE, main, main);
+
+    expect(downsampleFrames([], 120)).toEqual([]);
+    expect(downsampleFrames([frames[0]!], 120)).toHaveLength(1);
+
+    const singleFrameHtml = generateStandaloneHtmlSnapshot({
+      scene: SCENE_A_INCLINED_PLANE,
+      theme: 'dark',
+      activeBranchName: 'single',
+      baselineBranchName: 'main',
+      activeFrames: [frames[0]!],
+      baselineFrames: frames.slice(0, 5),
+      diff,
+    });
+    expect(singleFrameHtml).not.toContain('NaN');
+    expect(singleFrameHtml).toContain('getFramePair');
   });
 });

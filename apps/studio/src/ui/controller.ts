@@ -23,6 +23,16 @@ import {
   ThreeViewport,
   ViewportTool,
 } from '../viewport/threeViewport';
+import { computeResponsiveWorkspaceLayout } from './layout';
+import { ParamSliderPanel } from './paramSliders';
+import {
+  canExecuteShortcut,
+  escapeHtml,
+  formatProvenanceLabel,
+  formatSafeTime,
+  sanitizeEventCategory,
+  sanitizeOrigin,
+} from './sanitize';
 import { ThemeManager } from './theme';
 
 const MODE_DEFAULT_OVERLAYS: Record<StudioMode, PhysicsOverlayFlags> = {
@@ -38,19 +48,11 @@ const MODE_DEFAULT_TOOL: Record<StudioMode, ViewportTool> = {
 };
 
 function formatClock(t_s: number): string {
-  const safe = Math.max(0, t_s);
+  const safe = Number.isFinite(t_s) ? Math.max(0, t_s) : 0;
   const mins = Math.floor(safe / 60);
   const secs = Math.floor(safe % 60);
   const ms = Math.floor((safe - Math.floor(safe)) * 1000);
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${String(ms).padStart(3, '0')}`;
-}
-
-function escapeHtml(raw: string): string {
-  return raw
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
 }
 
 /**
@@ -66,10 +68,12 @@ export class StudioController {
   private wsClient: ActuaWsClient;
   private dagStore: TimelineDAGStore;
   private viewport!: ThreeViewport;
+  private paramPanel!: ParamSliderPanel;
 
   private currentScene: SceneDefinition;
   private currentMode: StudioMode;
   private viewMode: 'workspace' | 'export';
+  private preferredPerturbBranchId: string | null;
   private playing = true;
   private speed = 1.0;
   private tool: ViewportTool = 'push';
@@ -90,6 +94,11 @@ export class StudioController {
   private telemetryTick = 0;
   private scrubbing = false;
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
+  private resizeTimer: ReturnType<typeof setTimeout> | null = null;
+
+  private unsubscribeDag: (() => void) | null = null;
+  private unsubscribeTheme: (() => void) | null = null;
+  private boundKeyDown: (e: KeyboardEvent) => void;
 
   constructor(root: HTMLElement, config: ParsedViewerConfig) {
     this.root = root;
@@ -108,6 +117,8 @@ export class StudioController {
     this.selectedEntityId = this.currentScene.defaultSelectedEntity;
 
     this.dagStore = new TimelineDAGStore(this.currentScene);
+    this.preferredPerturbBranchId =
+      config.branchId && config.branchId !== 'main' ? config.branchId : null;
     if (config.branchId) {
       this.dagStore.selectBranch(config.branchId);
     }
@@ -116,11 +127,15 @@ export class StudioController {
       url: config.wsUrl ?? 'ws://127.0.0.1:7310/ws/studio',
     });
 
+    this.boundKeyDown = (e: KeyboardEvent) => this.handleKeyDown(e);
+
     this.renderShellMarkup();
     this.applyDocumentAttributes();
+    this.applyResponsiveRailDefaults();
+    this.initParamPanel();
     this.initViewport();
     this.bindEvents();
-    this.setupWsListeners();
+    this.setupSubscriptions();
 
     if (config.wsUrl) {
       this.wsClient.connect(config.wsUrl);
@@ -139,7 +154,7 @@ export class StudioController {
   private renderShellMarkup(): void {
     const sceneOptions = SCENE_LIST.map(
       (s) =>
-        `<option value="${s.id}" ${s.id === this.currentScene.id ? 'selected' : ''}>${s.mode} · ${s.filename}</option>`
+        `<option value="${escapeHtml(s.id)}" ${s.id === this.currentScene.id ? 'selected' : ''}>${escapeHtml(s.mode)} · ${escapeHtml(s.filename)}</option>`
     ).join('');
 
     this.root.innerHTML = `
@@ -172,6 +187,8 @@ export class StudioController {
           </div>
 
           <div class="topbar-right">
+            <button class="btn-subtle" id="btnToggleLeftRail" aria-label="Toggle Left Inspector Panel" aria-expanded="true" title="Toggle Inspector Rail ([)">◧</button>
+            <button class="btn-subtle" id="btnToggleRightRail" aria-label="Toggle Right Telemetry Panel" aria-expanded="true" title="Toggle Telemetry Rail (])">◨</button>
             <div class="rt-badge mono" title="Simulation speed & live viewport FPS">
               <span class="pulse-dot" id="rtDot"></span>
               <span id="rtLabel">1.0x · 60 Hz</span>
@@ -194,7 +211,7 @@ export class StudioController {
                 <span class="micro-label">Scene Semantic Tree</span>
                 <div style="display:flex;align-items:center;gap:6px;">
                   <span class="mono" style="font-size:10px;color:var(--text-muted);" id="entityCount">0 entities</span>
-                  <button class="icon-btn-xs" id="btnCollapseLeft" title="Collapse left rail">‹</button>
+                  <button class="icon-btn-xs" id="btnCollapseLeft" aria-label="Collapse Left Inspector" title="Collapse left rail ([)">‹</button>
                 </div>
               </div>
               <div class="scroll-area" id="sceneTreeContainer"></div>
@@ -212,6 +229,10 @@ export class StudioController {
           <main class="viewport-wrap" id="viewportWrap" data-control-state="POLICY_AUTONOMOUS">
             <div class="viewport-canvas-host" id="viewportCanvasHost"></div>
             <div class="impulse-hud hud-glass" id="impulseHud"></div>
+
+            <!-- Always-accessible edge restore tabs when side rails are collapsed -->
+            <button class="rail-restore-tab left hud-glass" id="btnRestoreLeftRail" aria-label="Expand Left Inspector Panel" title="Expand Left Inspector ([)">›</button>
+            <button class="rail-restore-tab right hud-glass" id="btnRestoreRightRail" aria-label="Expand Right Telemetry Panel" title="Expand Right Telemetry (])">‹</button>
 
             <div class="tool-dock hud-glass" role="toolbar" aria-label="Viewport Tools">
               <button class="tool-btn" data-tool="select" title="Select / Inspect (V)">
@@ -292,7 +313,10 @@ export class StudioController {
                 </svg>
               </div>
               <div>
-                <div style="font-weight:600;font-size:12.5px;" id="exportTitleText">Actua Interactive Replay</div>
+                <div style="display:flex;align-items:center;gap:8px;">
+                  <span style="font-weight:600;font-size:12.5px;" id="exportTitleText">Actua Interactive Replay</span>
+                  <span class="provenance-pill" id="exportProvenanceBadge">Preview</span>
+                </div>
                 <div style="font-size:10.5px;color:var(--text-secondary);" id="exportSubtitleText">Standalone Read-Only Viewer</div>
               </div>
             </div>
@@ -357,7 +381,7 @@ export class StudioController {
                 <span class="micro-label">Live Telemetry</span>
                 <div style="display:flex;align-items:center;gap:6px;">
                   <span class="mono" style="font-size:9.5px;color:var(--text-muted);">SOLID: ACTIVE · DASH: BASE</span>
-                  <button class="icon-btn-xs" id="btnCollapseRight" title="Collapse right rail">›</button>
+                  <button class="icon-btn-xs" id="btnCollapseRight" aria-label="Collapse Right Telemetry" title="Collapse right rail (])">›</button>
                 </div>
               </div>
               <div class="telemetry-grid">
@@ -468,7 +492,7 @@ export class StudioController {
           <button class="btn-subtle" style="flex:1;justify-content:center;" id="btnWsOffline">Offline Demo</button>
         </div>
         <button class="btn-subtle" style="width:100%;justify-content:center;" id="btnSimulateHandoff">
-          ⇄ Preview 200ms Native Handoff Blend
+          ⇄ Demo 200ms Blend (Preview)
         </button>
       </div>
 
@@ -481,6 +505,68 @@ export class StudioController {
     document.documentElement.dataset.view = this.viewMode;
   }
 
+  private applyResponsiveRailDefaults(): void {
+    const layout = computeResponsiveWorkspaceLayout(window.innerWidth, window.innerHeight);
+    this.setRailCollapsed('left', layout.defaultLeftCollapsed, false);
+    this.setRailCollapsed('right', layout.defaultRightCollapsed, false);
+  }
+
+  private setRailCollapsed(side: 'left' | 'right', collapsed: boolean, triggerResize = true): void {
+    const rail = this.q(side === 'left' ? '#leftRail' : '#rightRail');
+    const topBtn = this.q(side === 'left' ? '#btnToggleLeftRail' : '#btnToggleRightRail');
+    const edgeTab = this.q(side === 'left' ? '#btnRestoreLeftRail' : '#btnRestoreRightRail');
+
+    rail.classList.toggle('collapsed', collapsed);
+    topBtn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+    edgeTab.classList.toggle('visible', collapsed);
+
+    if (triggerResize) {
+      if (this.resizeTimer) clearTimeout(this.resizeTimer);
+      this.resizeTimer = setTimeout(() => {
+        this.resizeTimer = null;
+        this.viewport.resize();
+      }, 200);
+    }
+  }
+
+  private toggleRail(side: 'left' | 'right'): void {
+    const rail = this.q(side === 'left' ? '#leftRail' : '#rightRail');
+    this.setRailCollapsed(side, !rail.classList.contains('collapsed'), true);
+  }
+
+  private initParamPanel(): void {
+    this.paramPanel = new ParamSliderPanel(this.q('#paramList'), {
+      onPreview: (key, nextVal) => {
+        this.dagStore.updateParamPreview(key, nextVal);
+        if (key === 'slope_deg') {
+          this.viewport.updateRampSlope(nextVal);
+        }
+      },
+      onCommit: (key, fromVal, toVal) => {
+        const spec = this.currentScene.params.find((p) => p.key === key);
+        const br = this.dagStore.commitParamChange(key, fromVal, toVal);
+        this.wsClient.sendIntervention({
+          action: 'set_param',
+          branch: br.id,
+          at_step: this.dagStore.getCurrentStep(),
+          payload: { key, from: fromVal, to: toVal },
+        });
+        const precision = spec?.precision ?? 2;
+        this.showToast(`Param ${key} = ${toVal.toFixed(precision)} · Committed ◆ on ${br.name}`);
+      },
+      onReset: (key, curVal, defaultVal) => {
+        const br = this.dagStore.commitParamChange(key, curVal, defaultVal);
+        this.wsClient.sendIntervention({
+          action: 'set_param',
+          branch: br.id,
+          at_step: this.dagStore.getCurrentStep(),
+          payload: { key, value: defaultVal },
+        });
+        this.showToast(`Reset ${key} to baseline ${defaultVal}`);
+      },
+    });
+  }
+
   private initViewport(): void {
     const host = this.q<HTMLElement>('#viewportCanvasHost');
     const impulseHud = this.q<HTMLElement>('#impulseHud');
@@ -491,6 +577,7 @@ export class StudioController {
         this.updateProbeHint();
       },
       onDragPerturb: (entityId, deltaPos) => {
+        if (this.viewMode === 'export') return;
         const distCm = (Math.hypot(deltaPos[0], deltaPos[1], deltaPos[2]) * 100).toFixed(1);
         const branch = this.dagStore.recordPerturbation({
           kind: 'drag_perturb',
@@ -509,6 +596,7 @@ export class StudioController {
         this.showToast(`Perturbed ${entityId} (Δd=${distCm}cm) · Updated ${branch.name}`, '--sem-human');
       },
       onImpulsePerturb: (entityId, impulseNs) => {
+        if (this.viewMode === 'export') return;
         const mag = Math.hypot(impulseNs[0], impulseNs[1], impulseNs[2]).toFixed(2);
         const branch = this.dagStore.recordPerturbation({
           kind: 'apply_impulse',
@@ -528,7 +616,9 @@ export class StudioController {
         this.showToast(`Applied impulse J=${mag} N·s on ${entityId}`, '--sem-force');
       },
       onInteractionStateChange: (dragging) => {
-        if (this.wsClient.getSnapshot().controlState !== 'HUMAN_TAKEOVER') {
+        if (this.viewMode === 'export') return;
+        const curState = this.wsClient.getSnapshot().controlState;
+        if (curState !== 'HUMAN_TAKEOVER' && curState !== 'FAULT_ESTOP') {
           this.wsClient.setLocalControlState(
             dragging ? 'POLICY_UNDER_PERTURBATION' : 'POLICY_AUTONOMOUS'
           );
@@ -542,14 +632,23 @@ export class StudioController {
     this.viewport.setOverlays(this.overlays);
   }
 
-  private setupWsListeners(): void {
+  private setupSubscriptions(): void {
     this.wsClient.setListeners({
       onStatusChange: (snap) => {
         this.renderAuthorityBadge(snap);
         this.q<HTMLElement>('#viewportWrap').dataset.controlState = snap.controlState;
+        if (snap.controlState === 'FAULT_ESTOP') {
+          this.q('#takeoverBannerTitle').textContent = 'FAULT_ESTOP · Safe Hold Active';
+          this.q<HTMLButtonElement>('#btnHandBack').style.display = 'none';
+        }
       },
       onPoseFrame: (frame) => {
         this.livePoseFrame = frame;
+        if (Number.isFinite(frame.sim_time_ns)) {
+          this.dagStore.setCurrentTime(frame.sim_time_ns / 1e9);
+        }
+        this.q<HTMLElement>('#viewportWrap').dataset.controlState = frame.control_state;
+        this.renderAuthorityBadge(this.wsClient.getSnapshot());
       },
       onMessage: (msg) => {
         if (msg.type === 'timeline_sync') {
@@ -557,43 +656,64 @@ export class StudioController {
         } else if (msg.type === 'event_appended') {
           this.dagStore.appendExternalEvent(msg.event);
         } else if (msg.type === 'authority_handoff') {
+          const snap = this.wsClient.getSnapshot();
           this.showToast(
-            `Authority handoff ${msg.from_authority} → ${msg.to_authority} (${msg.blend_duration_ms}ms blend)`,
+            `Authority handoff ${msg.from_authority} → ${snap.authority} (${msg.blend_duration_ms}ms blend)`,
             '--sem-agent'
           );
         } else if (msg.type === 'session_hello') {
+          const snap = this.wsClient.getSnapshot();
           this.showToast(
-            `Connected to actua-server (${msg.authority}${msg.platform_tag ? ` · ${msg.platform_tag}` : ''})`,
+            `Connected to actua-server (${formatProvenanceLabel(snap.authority, snap.platformTag)})`,
             '--sem-policy-ok'
           );
         }
       },
     });
 
-    this.dagStore.subscribe(() => {
+    this.unsubscribeDag = this.dagStore.subscribe(() => {
+      const active = this.dagStore.getActiveBranch();
+      if (active.id !== 'main') {
+        this.preferredPerturbBranchId = active.id;
+      }
       this.renderBranchLabels();
-      this.renderParamSliders();
+      this.paramPanel.sync(this.currentScene.params, active.params, false);
       this.renderEventsAndDiff();
       this.syncExportBranchButtons();
-      const active = this.dagStore.getActiveBranch();
+      this.syncClockReadouts();
       if (this.currentScene.id === 'scene_a_inclined_plane' && typeof active.params.slope_deg === 'number') {
         this.viewport.updateRampSlope(active.params.slope_deg);
       }
     });
 
-    this.themeManager.subscribe(() => {
+    this.unsubscribeTheme = this.themeManager.subscribe(() => {
       this.viewport.applyTheme();
       this.syncThemeButtons();
     });
   }
 
+  private resetTakeoverUiState(): void {
+    const snap = this.wsClient.getSnapshot();
+    if (snap.controlState === 'HUMAN_TAKEOVER' || snap.controlState === 'HANDOFF_BLENDING') {
+      this.wsClient.setLocalControlState('POLICY_AUTONOMOUS');
+    }
+    this.takeoverStartS = null;
+    this.takeoverElapsedS = 0;
+    const btnPip = this.q<HTMLButtonElement>('#btnPipTakeover');
+    btnPip.classList.remove('active');
+    btnPip.textContent = 'Takeover';
+    this.q('#pipPolicyHz').textContent = '20Hz · 18ms';
+  }
+
   private switchScene(sceneId: SceneId, syncMode = true): void {
+    this.resetTakeoverUiState();
     this.currentScene = getSceneById(sceneId);
     if (syncMode) {
       this.currentMode = this.currentScene.mode;
       this.overlays = { ...MODE_DEFAULT_OVERLAYS[this.currentMode] };
       this.tool = MODE_DEFAULT_TOOL[this.currentMode];
     }
+    this.preferredPerturbBranchId = null;
     this.hiddenEntities.clear();
     this.selectedEntityId = this.currentScene.defaultSelectedEntity;
     this.livePoseFrame = null;
@@ -607,6 +727,7 @@ export class StudioController {
   }
 
   private switchMode(mode: StudioMode): void {
+    this.resetTakeoverUiState();
     this.currentMode = mode;
     this.overlays = { ...MODE_DEFAULT_OVERLAYS[mode] };
     this.tool = MODE_DEFAULT_TOOL[mode];
@@ -625,6 +746,8 @@ export class StudioController {
   }
 
   private toggleTakeover(force?: boolean): void {
+    // P1-5: Strictly block takeover in read-only Standalone Viewer Mode
+    if (this.viewMode === 'export') return;
     if (this.currentMode !== 'C') {
       this.showToast('Takeover is available in Mode C (Embodied).');
       return;
@@ -668,8 +791,10 @@ export class StudioController {
         fromBodies: currentFrame.bodies,
         fromAuthority: snap.authority,
         toAuthority: snap.authority,
+        platformTag: snap.platformTag,
         durationMs: DEFAULT_HANDOFF_BLEND_MS,
         resetActionChunk: true,
+        simulated: !this.wsClient.isLiveConnected(),
       });
       const branch = this.dagStore.recordTakeoverSpan(startS, endS, DEFAULT_HANDOFF_BLEND_MS);
       this.wsClient.sendIntervention({
@@ -694,11 +819,12 @@ export class StudioController {
   private setViewMode(mode: 'workspace' | 'export'): void {
     this.viewMode = mode;
     document.documentElement.dataset.view = mode;
-    if (mode === 'export' && this.wsClient.getSnapshot().controlState === 'HUMAN_TAKEOVER') {
-      this.toggleTakeover(false);
+    if (mode === 'export') {
+      this.resetTakeoverUiState();
     }
     this.viewport.resize();
     this.syncExportBranchButtons();
+    this.renderAuthorityBadge(this.wsClient.getSnapshot());
     this.showToast(
       mode === 'export'
         ? 'Standalone Viewer Mode (Zero-Chrome First, ≥88% viewport)'
@@ -712,10 +838,13 @@ export class StudioController {
     const activeFrames = this.replayEngine.getTrajectory(this.currentScene, activeBranch);
     const baselineFrames = this.replayEngine.getTrajectory(this.currentScene, baseBranch);
     const diff = this.replayEngine.computeBranchDiff(this.currentScene, activeBranch, baseBranch);
+    const snap = this.wsClient.getSnapshot();
 
     const html = generateStandaloneHtmlSnapshot({
       scene: this.currentScene,
       theme: this.themeManager.getTheme(),
+      authority: snap.authority,
+      platformTag: snap.platformTag,
       activeBranchName: activeBranch.name,
       baselineBranchName: baseBranch.name,
       activeFrames,
@@ -727,14 +856,70 @@ export class StudioController {
     this.showToast(`Exported standalone interactive viewer: ${safeName}`, '--sem-policy-ok');
   }
 
+  private handleKeyDown(e: KeyboardEvent): void {
+    const tag = (e.target as HTMLElement | null)?.tagName ?? '';
+    if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+
+    // P1-5: Strictly guard all write/edit shortcuts in Standalone Viewer Mode
+    if (!canExecuteShortcut(this.viewMode, e.key, e.code)) return;
+
+    const key = e.key.toLowerCase();
+    if (e.code === 'Space') {
+      e.preventDefault();
+      this.togglePlayback();
+    } else if (key === 'v') {
+      this.tool = 'select';
+      this.viewport.setTool('select');
+      this.syncToolButtons();
+    } else if (key === 'g') {
+      this.tool = 'push';
+      this.viewport.setTool('push');
+      this.syncToolButtons();
+    } else if (key === 'f') {
+      this.tool = 'force';
+      this.viewport.setTool('force');
+      this.syncToolButtons();
+    } else if (key === 'o') {
+      this.viewport.toggleObstacleVisibility();
+    } else if (key === 'm') {
+      this.tool = 'probe';
+      this.viewport.setTool('probe');
+      this.syncToolButtons();
+      this.updateProbeHint();
+    } else if (key === 'c') {
+      this.toggleOverlay('ghost');
+    } else if (key === 'r') {
+      this.viewport.resetCameraForScene(this.currentScene.id);
+    } else if (key === 't' && !e.shiftKey) {
+      this.toggleTakeover(true);
+    } else if (key === 't' && e.shiftKey) {
+      this.toggleTakeover(false);
+    } else if (key === '[') {
+      this.toggleRail('left');
+    } else if (key === ']') {
+      this.toggleRail('right');
+    } else if (e.key === 'ArrowLeft') {
+      this.q('#btnStepBack').click();
+    } else if (e.key === 'ArrowRight') {
+      this.q('#btnStepFwd').click();
+    }
+  }
+
+  private togglePlayback(): void {
+    this.playing = !this.playing;
+    this.syncPlayButtons();
+    this.wsClient.sendPlayback(
+      this.playing ? 'play' : 'pause',
+      this.dagStore.getActiveBranch().id
+    );
+  }
+
   private bindEvents(): void {
-    // Scene selector
     this.q<HTMLSelectElement>('#sceneSelect').addEventListener('change', (e) => {
       const id = (e.target as HTMLSelectElement).value as SceneId;
       this.switchScene(id, true);
     });
 
-    // Mode A/B/C segmented buttons
     this.root.querySelectorAll<HTMLButtonElement>('[data-set-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const mode = btn.dataset.setMode as StudioMode;
@@ -742,12 +927,10 @@ export class StudioController {
       });
     });
 
-    // Theme toggles
     const onThemeToggle = () => this.themeManager.toggle();
     this.q('#btnToggleTheme').addEventListener('click', onThemeToggle);
     this.q('#btnExportTheme').addEventListener('click', onThemeToggle);
 
-    // Camera reset & presets
     this.q('#btnResetCam').addEventListener('click', () => {
       this.viewport.resetCameraForScene(this.currentScene.id);
       this.showToast('Camera reset to default framing');
@@ -756,7 +939,6 @@ export class StudioController {
       this.viewport.setCameraPreset((e.target as HTMLSelectElement).value as CameraPreset);
     });
 
-    // Standalone Viewer & Export HTML
     this.q('#btnViewerPreview').addEventListener('click', () => this.setViewMode('export'));
     this.q('#btnExitExport').addEventListener('click', () => this.setViewMode('workspace'));
     this.q('#btnExportHtml').addEventListener('click', () => this.exportStandaloneHtml());
@@ -776,36 +958,42 @@ export class StudioController {
       this.showToast('Copied Standalone Viewer URL (?mode=viewer) to clipboard');
     });
 
-    // Export branch comparison dock
+    // Export branch comparison dock (respects URL ?branch=)
     this.q('#expBranchMain').addEventListener('click', () => {
       this.dagStore.selectBranch('main');
     });
     this.q('#expBranchPerturb').addEventListener('click', () => {
       const branches = this.dagStore.getState().branches;
-      const nonMain = branches.find((b) => b.id !== 'main') ?? branches[0]!;
-      this.dagStore.selectBranch(nonMain.id);
+      const preferred = this.preferredPerturbBranchId
+        ? branches.find((b) => b.id === this.preferredPerturbBranchId)
+        : undefined;
+      const fallback = branches.find((b) => b.id !== 'main') ?? branches[0]!;
+      this.dagStore.selectBranch((preferred ?? fallback).id);
     });
     this.q('#expToggleGhost').addEventListener('click', () => this.toggleOverlay('ghost'));
 
-    // Collapsible rails & timeline
-    this.q('#btnCollapseLeft').addEventListener('click', () => {
-      this.q('#leftRail').classList.toggle('collapsed');
-      setTimeout(() => this.viewport.resize(), 200);
-    });
-    this.q('#btnCollapseRight').addEventListener('click', () => {
-      this.q('#rightRail').classList.toggle('collapsed');
-      setTimeout(() => this.viewport.resize(), 200);
-    });
+    // Collapsible & restorable side rails + timeline
+    this.q('#btnCollapseLeft').addEventListener('click', () => this.setRailCollapsed('left', true));
+    this.q('#btnCollapseRight').addEventListener('click', () => this.setRailCollapsed('right', true));
+    this.q('#btnRestoreLeftRail').addEventListener('click', () => this.setRailCollapsed('left', false));
+    this.q('#btnRestoreRightRail').addEventListener('click', () => this.setRailCollapsed('right', false));
+    this.q('#btnToggleLeftRail').addEventListener('click', () => this.toggleRail('left'));
+    this.q('#btnToggleRightRail').addEventListener('click', () => this.toggleRail('right'));
+
     this.q('#btnCollapseTimeline').addEventListener('click', () => {
       const dock = this.q('#timelineDock');
       dock.classList.toggle('collapsed');
       this.q('#btnCollapseTimeline').textContent = dock.classList.contains('collapsed') ? '▸' : '▾';
-      setTimeout(() => this.viewport.resize(), 200);
+      if (this.resizeTimer) clearTimeout(this.resizeTimer);
+      this.resizeTimer = setTimeout(() => {
+        this.resizeTimer = null;
+        this.viewport.resize();
+      }, 200);
     });
 
-    // Tool dock
     this.root.querySelectorAll<HTMLButtonElement>('[data-tool]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (this.viewMode === 'export') return;
         const t = btn.dataset.tool as ViewportTool;
         if (t === 'obstacle') {
           const visible = this.viewport.toggleObstacleVisibility();
@@ -820,7 +1008,6 @@ export class StudioController {
       });
     });
 
-    // Overlays
     this.root.querySelectorAll<HTMLButtonElement>('[data-ov]').forEach((btn) => {
       btn.addEventListener('click', () => {
         this.toggleOverlay(btn.dataset.ov as keyof PhysicsOverlayFlags);
@@ -833,22 +1020,14 @@ export class StudioController {
     });
     this.q('#btnGhostToggle').addEventListener('click', () => this.toggleOverlay('ghost'));
 
-    // Playback controls
-    const togglePlay = () => {
-      this.playing = !this.playing;
-      this.syncPlayButtons();
-      this.wsClient.sendPlayback(
-        this.playing ? 'play' : 'pause',
-        this.dagStore.getActiveBranch().id
-      );
-    };
-    this.q('#btnPlayPause').addEventListener('click', togglePlay);
-    this.q('#expPlayBtn').addEventListener('click', togglePlay);
+    this.q('#btnPlayPause').addEventListener('click', () => this.togglePlayback());
+    this.q('#expPlayBtn').addEventListener('click', () => this.togglePlayback());
 
     this.q('#btnStepBack').addEventListener('click', () => {
       this.playing = false;
       this.syncPlayButtons();
       this.dagStore.stepBy(-4);
+      this.syncClockReadouts();
       this.wsClient.sendPlayback('step_back', this.dagStore.getActiveBranch().id, {
         step: this.dagStore.getCurrentStep(),
       });
@@ -858,6 +1037,7 @@ export class StudioController {
       this.playing = false;
       this.syncPlayButtons();
       this.dagStore.stepBy(4);
+      this.syncClockReadouts();
       this.wsClient.sendPlayback('step_forward', this.dagStore.getActiveBranch().id, {
         step: this.dagStore.getCurrentStep(),
       });
@@ -870,7 +1050,6 @@ export class StudioController {
       });
     });
 
-    // Branch Fork & Revert
     this.q('#btnForkNow').addEventListener('click', () => {
       const forked = this.dagStore.forkBranch({
         prefix: 'fork',
@@ -914,7 +1093,6 @@ export class StudioController {
       this.showToast('Reset all physics parameters to scene defaults');
     });
 
-    // Timeline Canvas Scrubbing
     const trackArea = this.q<HTMLElement>('#timelineTrackArea');
     const scrubTrack = (e: PointerEvent) => {
       const t = clientXToTimelineTime(
@@ -923,6 +1101,7 @@ export class StudioController {
         this.currentScene.duration_s
       );
       this.dagStore.setCurrentTime(t);
+      this.syncClockReadouts();
     };
     trackArea.addEventListener('pointerdown', (e) => {
       this.scrubbing = true;
@@ -943,18 +1122,19 @@ export class StudioController {
       });
     });
 
-    // Export progress bar click scrub
     this.q('#expProgressTrack').addEventListener('click', (e) => {
       const el = e.currentTarget as HTMLElement;
       const rect = el.getBoundingClientRect();
+      if (rect.width <= 0) return;
       const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
       this.dagStore.setCurrentTime(ratio * this.currentScene.duration_s);
+      this.syncClockReadouts();
     });
 
-    // Sparkline hover crosshair sync + click seek
     this.root.querySelectorAll<HTMLCanvasElement>('.spark-canvas').forEach((canvas) => {
       canvas.addEventListener('pointermove', (e) => {
         const rect = canvas.getBoundingClientRect();
+        if (rect.width <= 0) return;
         const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
         this.hoverSparkTimeS = frac * this.currentScene.duration_s;
       });
@@ -963,14 +1143,15 @@ export class StudioController {
       });
       canvas.addEventListener('click', (e) => {
         const rect = canvas.getBoundingClientRect();
+        if (rect.width <= 0) return;
         const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
         this.playing = false;
         this.syncPlayButtons();
         this.dagStore.setCurrentTime(frac * this.currentScene.duration_s);
+        this.syncClockReadouts();
       });
     });
 
-    // Mode C PiP controls & drag
     this.q('#btnPipTakeover').addEventListener('click', () => this.toggleTakeover());
     this.q('#btnHandBack').addEventListener('click', () => this.toggleTakeover(false));
     this.q('#btnPipCollapse').addEventListener('click', () => {
@@ -987,7 +1168,6 @@ export class StudioController {
     });
     this.bindPipDrag();
 
-    // Live WS Popover controls
     const wsPopover = this.q('#wsPopover');
     this.q('#btnAuthority').addEventListener('click', () => {
       wsPopover.classList.toggle('open');
@@ -1007,63 +1187,15 @@ export class StudioController {
       this.showToast('Switched to Offline Demo Replay (Preview)');
     });
     this.q('#btnSimulateHandoff').addEventListener('click', () => {
+      // P1-3: Never spoof 'native' offline; explicitly run a simulated 200ms preview blend
       const curFrame = this.getCurrentActiveFrame();
-      const snap = this.wsClient.getSnapshot();
-      const nextAuth = snap.authority === 'preview' ? 'native' : 'preview';
-      this.wsClient.beginHandoff({
-        fromBodies: curFrame.bodies,
-        fromAuthority: snap.authority,
-        toAuthority: nextAuth,
-        durationMs: DEFAULT_HANDOFF_BLEND_MS,
-        resetActionChunk: true,
-      });
-      this.showToast(
-        `Simulated 200ms ${snap.authority} → ${nextAuth} authority handoff blend`,
-        '--sem-agent'
-      );
+      this.wsClient.beginSimulatedBlend(curFrame.bodies, DEFAULT_HANDOFF_BLEND_MS);
+      this.q('#takeoverBannerTitle').textContent = 'PREVIEW · Simulated 200ms Blend';
+      this.q<HTMLButtonElement>('#btnHandBack').style.display = 'none';
+      this.showToast('Preview (Simulated Blend): 200ms smoothstep transition demo', '--sem-agent');
     });
 
-    // Global keyboard shortcuts (spec Section 3)
-    window.addEventListener('keydown', (e) => {
-      const tag = (e.target as HTMLElement | null)?.tagName ?? '';
-      if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
-      const key = e.key.toLowerCase();
-      if (e.code === 'Space') {
-        e.preventDefault();
-        togglePlay();
-      } else if (key === 'v') {
-        this.tool = 'select';
-        this.viewport.setTool('select');
-        this.syncToolButtons();
-      } else if (key === 'g') {
-        this.tool = 'push';
-        this.viewport.setTool('push');
-        this.syncToolButtons();
-      } else if (key === 'f') {
-        this.tool = 'force';
-        this.viewport.setTool('force');
-        this.syncToolButtons();
-      } else if (key === 'o') {
-        this.viewport.toggleObstacleVisibility();
-      } else if (key === 'm') {
-        this.tool = 'probe';
-        this.viewport.setTool('probe');
-        this.syncToolButtons();
-        this.updateProbeHint();
-      } else if (key === 'c') {
-        this.toggleOverlay('ghost');
-      } else if (key === 'r') {
-        this.viewport.resetCameraForScene(this.currentScene.id);
-      } else if (key === 't' && !e.shiftKey) {
-        this.toggleTakeover(true);
-      } else if (key === 't' && e.shiftKey) {
-        this.toggleTakeover(false);
-      } else if (e.key === 'ArrowLeft') {
-        this.q('#btnStepBack').click();
-      } else if (e.key === 'ArrowRight') {
-        this.q('#btnStepFwd').click();
-      }
-    });
+    window.addEventListener('keydown', this.boundKeyDown);
   }
 
   private bindPipDrag(): void {
@@ -1133,10 +1265,11 @@ export class StudioController {
     this.syncOverlayButtons();
     this.syncPlayButtons();
     this.renderSceneTree();
-    this.renderParamSliders();
+    this.paramPanel.sync(this.currentScene.params, this.dagStore.getActiveBranch().params, true);
     this.renderBranchLabels();
     this.renderEventsAndDiff();
     this.syncExportBranchButtons();
+    this.syncClockReadouts();
     this.renderAuthorityBadge(this.wsClient.getSnapshot());
     this.updateProbeHint();
   }
@@ -1177,12 +1310,35 @@ export class StudioController {
   private syncExportBranchButtons(): void {
     const dag = this.dagStore.getState();
     const active = this.dagStore.getActiveBranch();
-    const firstNonMain = dag.branches.find((b) => b.id !== 'main');
+    const targetPerturb =
+      (this.preferredPerturbBranchId
+        ? dag.branches.find((b) => b.id === this.preferredPerturbBranchId)
+        : undefined) ?? dag.branches.find((b) => b.id !== 'main');
+
     const expMain = this.q('#expBranchMain');
     const expPerturb = this.q('#expBranchPerturb');
     expMain.classList.toggle('active', active.id === 'main');
     expPerturb.classList.toggle('active', active.id !== 'main');
-    expPerturb.textContent = firstNonMain ? `● ${firstNonMain.name.replace('branch/', '')}` : 'Perturbed';
+    expPerturb.textContent = targetPerturb
+      ? `● ${targetPerturb.name.replace('branch/', '')}`
+      : 'Perturbed';
+  }
+
+  private syncClockReadouts(): void {
+    const dag = this.dagStore.getState();
+    const step = this.dagStore.getCurrentStep();
+    const clockEl = this.q('#clockReadout');
+    clockEl.textContent = '';
+    clockEl.appendChild(document.createTextNode(`${formatClock(dag.current_time_s)} `));
+    const sub = document.createElement('span');
+    sub.className = 'clock-sub';
+    sub.textContent = `/ ${formatClock(dag.duration_s)} · Step ${step}`;
+    clockEl.appendChild(sub);
+
+    this.q('#expClock').textContent =
+      `${formatClock(dag.current_time_s)} / ${formatClock(dag.duration_s)}`;
+    this.q('#expProgressFill').style.width =
+      `${(dag.current_time_s / Math.max(0.001, dag.duration_s)) * 100}%`;
   }
 
   private renderAuthorityBadge(snap: WsClientSnapshot): void {
@@ -1190,18 +1346,44 @@ export class StudioController {
     const dot = this.q('#authDot');
     const label = this.q('#authLabel');
     const rtDot = this.q('#rtDot');
+    const expProv = this.q('#exportProvenanceBadge');
 
     const cue = mapControlStateToVisualCue(snap.controlState);
-    rtDot.className = `pulse-dot ${cue === 'perturbation' ? 'amber' : cue === 'takeover' ? 'cyan' : cue === 'blending' ? 'violet' : ''}`;
+    const dotClass =
+      cue === 'perturbation'
+        ? 'amber'
+        : cue === 'takeover'
+          ? 'cyan'
+          : cue === 'blending'
+            ? 'violet'
+            : cue === 'fault'
+              ? 'alert'
+              : cue === 'idle'
+                ? 'idle'
+                : '';
+    rtDot.className = `pulse-dot ${dotClass}`.trim();
 
-    if (snap.handoff.active || snap.controlState === 'HANDOFF_BLENDING') {
+    const honestProv = formatProvenanceLabel(snap.authority, snap.platformTag, {
+      simulatedBlend: snap.handoff.active && snap.handoff.simulated,
+      remainingMs: snap.handoff.remainingMs,
+    });
+    const isNative = snap.authority === 'native' && Boolean(snap.platformTag);
+
+    expProv.textContent = formatProvenanceLabel(snap.authority, snap.platformTag);
+    expProv.classList.toggle('native', isNative);
+
+    if (snap.handoff.active && snap.handoff.simulated) {
       badge.className = 'authority-badge blending mono';
       dot.className = 'pulse-dot violet';
-      label.textContent = `Blend ${snap.handoff.remainingMs}ms → ${snap.authority === 'native' ? 'Native' : 'Preview'}`;
-    } else if (snap.authority === 'native') {
+      label.textContent = honestProv;
+    } else if (snap.handoff.active || snap.controlState === 'HANDOFF_BLENDING') {
+      badge.className = 'authority-badge blending mono';
+      dot.className = 'pulse-dot violet';
+      label.textContent = `Blend ${snap.handoff.remainingMs}ms → ${isNative ? 'Native' : 'Preview'}`;
+    } else if (isNative) {
       badge.className = 'authority-badge native mono';
       dot.className = 'pulse-dot';
-      label.textContent = snap.platformTag ? `Native · ${snap.platformTag}` : 'Native · Authoritative';
+      label.textContent = honestProv;
     } else {
       badge.className = 'authority-badge preview mono';
       dot.className = 'pulse-dot cyan';
@@ -1212,11 +1394,15 @@ export class StudioController {
     }
 
     this.q('#wsStatusText').textContent = `${snap.status}${snap.lastError ? ` (${snap.lastError})` : ''}`;
-    this.q('#wsAuthorityText').textContent = `${snap.authority}${snap.platformTag ? ` · ${snap.platformTag}` : ' · browser'}`;
+    this.q('#wsAuthorityText').textContent = isNative
+      ? `native · ${snap.platformTag}`
+      : 'preview · browser';
   }
 
   private renderSceneTree(): void {
     const container = this.q('#sceneTreeContainer');
+    container.textContent = '';
+
     const groupsOrder: EntityGroupName[] = [
       'Articulations',
       'Dynamic Bodies',
@@ -1224,278 +1410,223 @@ export class StudioController {
       'Sensors & Probes',
     ];
 
-    const html = groupsOrder
-      .map((groupName) => {
-        const items = this.currentScene.entities.filter((e) => e.group === groupName);
-        if (items.length === 0) return '';
-        return `
-          <div class="tree-group">
-            <div class="tree-group-title">▾ ${groupName}</div>
-            ${items
-              .map((it) => {
-                const selected = it.id === this.selectedEntityId;
-                const hidden = this.hiddenEntities.has(it.id);
-                return `
-                  <div class="tree-item ${selected ? 'selected' : ''}" data-entity="${it.id}">
-                    <div class="tree-item-left">
-                      <span class="tree-tag" style="background:var(${it.accentVar})"></span>
-                      <span class="tree-item-name">${escapeHtml(it.label)}</span>
-                    </div>
-                    <div class="tree-actions">
-                      ${it.isStatic ? '<span class="tree-lock" title="Static fixture">🔒</span>' : ''}
-                      <button class="tree-eye ${hidden ? 'off' : ''}" data-toggle-vis="${it.id}" title="Toggle visibility">${hidden ? 'OFF' : 'ON'}</button>
-                    </div>
-                  </div>
-                `;
-              })
-              .join('')}
-          </div>
-        `;
-      })
-      .join('');
+    for (const groupName of groupsOrder) {
+      const items = this.currentScene.entities.filter((e) => e.group === groupName);
+      if (items.length === 0) continue;
+
+      const groupEl = document.createElement('div');
+      groupEl.className = 'tree-group';
+
+      const titleEl = document.createElement('div');
+      titleEl.className = 'tree-group-title';
+      titleEl.textContent = `▾ ${groupName}`;
+      groupEl.appendChild(titleEl);
+
+      for (const it of items) {
+        const selected = it.id === this.selectedEntityId;
+        const hidden = this.hiddenEntities.has(it.id);
+
+        const itemEl = document.createElement('div');
+        itemEl.className = selected ? 'tree-item selected' : 'tree-item';
+        itemEl.dataset.entity = it.id;
+
+        const left = document.createElement('div');
+        left.className = 'tree-item-left';
+        const tag = document.createElement('span');
+        tag.className = 'tree-tag';
+        tag.style.background = `var(${it.accentVar})`;
+        const name = document.createElement('span');
+        name.className = 'tree-item-name';
+        name.textContent = it.label;
+        left.append(tag, name);
+
+        const actions = document.createElement('div');
+        actions.className = 'tree-actions';
+        if (it.isStatic) {
+          const lock = document.createElement('span');
+          lock.className = 'tree-lock';
+          lock.title = 'Static fixture';
+          lock.textContent = '🔒';
+          actions.appendChild(lock);
+        }
+        const eyeBtn = document.createElement('button');
+        eyeBtn.className = hidden ? 'tree-eye off' : 'tree-eye';
+        eyeBtn.type = 'button';
+        eyeBtn.title = 'Toggle visibility';
+        eyeBtn.textContent = hidden ? 'OFF' : 'ON';
+        eyeBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const nextVisible = this.hiddenEntities.has(it.id);
+          if (nextVisible) this.hiddenEntities.delete(it.id);
+          else this.hiddenEntities.add(it.id);
+          this.viewport.setEntityVisibility(it.id, nextVisible);
+          this.renderSceneTree();
+        });
+        actions.appendChild(eyeBtn);
+
+        itemEl.append(left, actions);
+        itemEl.addEventListener('click', () => {
+          this.selectedEntityId = it.id;
+          this.viewport.setSelectedEntity(it.id);
+          this.renderSceneTree();
+          this.updateProbeHint();
+        });
+        groupEl.appendChild(itemEl);
+      }
+
+      container.appendChild(groupEl);
+    }
 
     this.q('#entityCount').textContent = `${this.currentScene.entities.length} entities`;
-    container.innerHTML = html;
-
-    container.querySelectorAll<HTMLElement>('.tree-item').forEach((el) => {
-      el.addEventListener('click', () => {
-        const id = el.dataset.entity!;
-        this.selectedEntityId = id;
-        this.viewport.setSelectedEntity(id);
-        this.renderSceneTree();
-        this.updateProbeHint();
-      });
-    });
-
-    container.querySelectorAll<HTMLButtonElement>('[data-toggle-vis]').forEach((btn) => {
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const id = btn.dataset.toggleVis!;
-        const nextVisible = this.hiddenEntities.has(id);
-        if (nextVisible) this.hiddenEntities.delete(id);
-        else this.hiddenEntities.add(id);
-        this.viewport.setEntityVisibility(id, nextVisible);
-        this.renderSceneTree();
-      });
-    });
   }
 
-  private renderParamSliders(): void {
-    const container = this.q('#paramList');
-    const active = this.dagStore.getActiveBranch();
-
-    container.innerHTML = this.currentScene.params
-      .map((spec) => {
-        const val = active.params[spec.key] ?? spec.defaultValue;
-        const modified = Math.abs(val - spec.defaultValue) > 1e-4;
-        return `
-          <div class="param-row ${modified ? 'modified' : ''}" data-param="${spec.key}">
-            <div class="param-head">
-              <span class="param-name"><span class="mod-dot"></span>${escapeHtml(spec.label)}${spec.unit ? ` (${escapeHtml(spec.unit)})` : ''}</span>
-              <div class="param-right">
-                <button class="reset-param" data-reset-param="${spec.key}" title="Reset to baseline ${spec.defaultValue}">↺</button>
-                <span class="param-val">${val.toFixed(spec.precision)}</span>
-              </div>
-            </div>
-            <input
-              type="range"
-              class="actua-slider"
-              data-slider-param="${spec.key}"
-              min="${spec.min}"
-              max="${spec.max}"
-              step="${spec.step}"
-              value="${val}"
-            />
-          </div>
-        `;
-      })
-      .join('');
-
-    container.querySelectorAll<HTMLInputElement>('[data-slider-param]').forEach((input) => {
-      const key = input.dataset.sliderParam!;
-      const spec = this.currentScene.params.find((p) => p.key === key)!;
-      let startVal = parseFloat(input.value);
-
-      input.addEventListener('pointerdown', () => {
-        startVal = parseFloat(input.value);
-      });
-
-      input.addEventListener('input', () => {
-        const nextVal = parseFloat(input.value);
-        const row = input.closest('.param-row');
-        if (row) {
-          const valSpan = row.querySelector('.param-val');
-          if (valSpan) valSpan.textContent = nextVal.toFixed(spec.precision);
-          row.classList.toggle('modified', Math.abs(nextVal - spec.defaultValue) > 1e-4);
-        }
-        this.dagStore.updateParamPreview(key, nextVal);
-        if (key === 'slope_deg') {
-          this.viewport.updateRampSlope(nextVal);
-        }
-      });
-
-      input.addEventListener('change', () => {
-        const nextVal = parseFloat(input.value);
-        const br = this.dagStore.commitParamChange(key, startVal, nextVal);
-        this.wsClient.sendIntervention({
-          action: 'set_param',
-          branch: br.id,
-          at_step: this.dagStore.getCurrentStep(),
-          payload: { key, from: startVal, to: nextVal },
-        });
-        this.showToast(`Param ${key} = ${nextVal.toFixed(spec.precision)} · Committed ◆ on ${br.name}`);
-      });
-    });
-
-    container.querySelectorAll<HTMLButtonElement>('[data-reset-param]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const key = btn.dataset.resetParam!;
-        const spec = this.currentScene.params.find((p) => p.key === key)!;
-        const curVal = this.dagStore.getActiveBranch().params[key] ?? spec.defaultValue;
-        const br = this.dagStore.commitParamChange(key, curVal, spec.defaultValue);
-        this.wsClient.sendIntervention({
-          action: 'set_param',
-          branch: br.id,
-          at_step: this.dagStore.getCurrentStep(),
-          payload: { key, value: spec.defaultValue },
-        });
-        this.showToast(`Reset ${key} to baseline ${spec.defaultValue}`);
-      });
-    });
-  }
-
+  /**
+   * P1-8: Built strictly with DOM APIs + origin whitelisting so malicious WS
+   * branch IDs/names cannot inject HTML or attributes.
+   */
   private renderBranchLabels(): void {
     const dag = this.dagStore.getState();
     const active = this.dagStore.getActiveBranch();
+    const activeOrigin = sanitizeOrigin(active.origin);
 
     const pill = this.q('#activeBranchPill');
-    pill.className = `branch-pill ${active.origin === 'human' ? 'human' : active.origin === 'agent' ? 'agent' : ''}`;
+    pill.className = `branch-pill ${activeOrigin === 'human' ? 'human' : activeOrigin === 'agent' ? 'agent' : ''}`;
     this.q('#activeBranchText').textContent = active.name;
 
     const container = this.q('#branchLabels');
-    container.innerHTML = dag.branches
-      .map((br) => {
-        const colorVar =
-          br.origin === 'human'
-            ? '--sem-human'
-            : br.origin === 'agent'
-              ? '--sem-agent'
-              : '--text-secondary';
-        const isActive = br.id === dag.active_branch_id;
-        return `
-          <div class="branch-row-label ${br.id === 'main' ? 'main' : br.origin} ${isActive ? 'active' : ''}" data-branch="${br.id}">
-            <span class="branch-name-mono">
-              <span class="branch-dot" style="background:var(${colorVar})"></span>
-              <span>${escapeHtml(br.name)}</span>
-            </span>
-            <span class="branch-row-actions">
-              ${br.id !== 'main' ? `<button class="branch-mini-action" data-compare="${br.id}">Diff</button>` : ''}
-            </span>
-          </div>
-        `;
-      })
-      .join('');
+    container.textContent = '';
 
-    container.querySelectorAll<HTMLElement>('.branch-row-label').forEach((row) => {
+    for (const br of dag.branches) {
+      const origin = sanitizeOrigin(br.origin);
+      const colorVar =
+        origin === 'human'
+          ? '--sem-human'
+          : origin === 'agent'
+            ? '--sem-agent'
+            : '--text-secondary';
+      const isActive = br.id === dag.active_branch_id;
+
+      const row = document.createElement('div');
+      row.className = `branch-row-label ${br.id === 'main' ? 'main' : origin}${isActive ? ' active' : ''}`;
+      row.dataset.branch = br.id;
+
+      const nameWrap = document.createElement('span');
+      nameWrap.className = 'branch-name-mono';
+      const dot = document.createElement('span');
+      dot.className = 'branch-dot';
+      dot.style.background = `var(${colorVar})`;
+      const nameText = document.createElement('span');
+      nameText.textContent = br.name;
+      nameWrap.append(dot, nameText);
+      row.appendChild(nameWrap);
+
+      if (br.id !== 'main') {
+        const actions = document.createElement('span');
+        actions.className = 'branch-row-actions';
+        const diffBtn = document.createElement('button');
+        diffBtn.className = 'branch-mini-action';
+        diffBtn.type = 'button';
+        diffBtn.dataset.compare = br.id;
+        diffBtn.textContent = 'Diff';
+        diffBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          this.dagStore.selectBranch(br.id);
+          this.dagStore.setCompareBranch('main');
+          this.overlays.ghost = true;
+          this.viewport.setOverlays(this.overlays);
+          this.syncOverlayButtons();
+          this.showToast(`Comparing ${this.dagStore.getActiveBranch().name} vs main (Ghost ON)`);
+        });
+        actions.appendChild(diffBtn);
+        row.appendChild(actions);
+      }
+
       row.addEventListener('click', () => {
-        const id = row.dataset.branch!;
-        this.dagStore.selectBranch(id);
+        this.dagStore.selectBranch(br.id);
         this.wsClient.sendIntervention({
           action: 'checkout',
-          branch: id,
+          branch: br.id,
           at_step: this.dagStore.getCurrentStep(),
         });
         this.showToast(`Switched branch → ${this.dagStore.getActiveBranch().name}`);
       });
-    });
 
-    container.querySelectorAll<HTMLButtonElement>('[data-compare]').forEach((btn) => {
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const id = btn.dataset.compare!;
-        this.dagStore.selectBranch(id);
-        this.dagStore.setCompareBranch('main');
-        this.overlays.ghost = true;
-        this.viewport.setOverlays(this.overlays);
-        this.syncOverlayButtons();
-        this.showToast(`Comparing ${this.dagStore.getActiveBranch().name} vs main (Ghost ON)`);
-      });
-    });
+      container.appendChild(row);
+    }
   }
 
+  /**
+   * P1-8: Built strictly with DOM APIs + category whitelisting + Number.isFinite
+   * time guards so untrusted WS event payloads cannot trigger XSS or NaN crashes.
+   */
   private renderEventsAndDiff(): void {
     const dag = this.dagStore.getState();
     const active = this.dagStore.getActiveBranch();
     const baseline = this.dagStore.getBaselineBranch();
     const listEl = this.q('#eventList');
+    listEl.textContent = '';
 
-    let diffCardHtml = '';
     if (active.id !== baseline.id) {
       const diff = this.replayEngine.computeBranchDiff(this.currentScene, active, baseline);
       this.q('#expDrift').textContent = `+${diff.maxDisplacementCm.toFixed(1)} cm`;
       this.q('#expForce').textContent = `${diff.peakContactBranchN.toFixed(1)} N`;
       this.q('#expDiffSummary').textContent = diff.summary;
 
-      const forceDeltaStr = `${diff.peakContactDeltaN >= 0 ? '+' : ''}${diff.peakContactDeltaN.toFixed(1)} N`;
-      diffCardHtml = `
-        <div class="diff-card ${active.origin === 'agent' ? 'agent-branch' : ''}">
-          <div class="diff-head">
-            <span class="micro-label" style="color:var(${active.origin === 'agent' ? '--sem-agent' : '--sem-human'});">Intervention Diff · vs main</span>
-            <span class="mono" style="font-size:10px;color:var(--text-muted);">${escapeHtml(diff.outcomeLabel)}</span>
-          </div>
-          <div class="diff-grid">
-            <div class="diff-stat">
-              <div class="diff-stat-label">Max ΔPos</div>
-              <div class="diff-stat-val" style="color:var(--sem-human);">+${diff.maxDisplacementCm.toFixed(1)} cm</div>
-            </div>
-            <div class="diff-stat">
-              <div class="diff-stat-label">Peak Force Δ</div>
-              <div class="diff-stat-val" style="color:var(--sem-force);">${forceDeltaStr}</div>
-            </div>
-          </div>
-          <div class="diff-summary">${escapeHtml(diff.summary)}</div>
-          <div class="diff-actions">
-            <button class="diff-btn primary" id="btnSendDiffAgent">✦ Send Diff to Agent</button>
-            <button class="diff-btn secondary" id="btnCopyDiffJson">Copy JSON</button>
-          </div>
-        </div>
-      `;
-    } else {
-      this.q('#expDrift').textContent = '0.0 cm';
-      this.q('#expDiffSummary').textContent = 'Viewing baseline branch (main). Switch to a forked branch to inspect deltas.';
-    }
+      const origin = sanitizeOrigin(active.origin);
+      const card = document.createElement('div');
+      card.className = origin === 'agent' ? 'diff-card agent-branch' : 'diff-card';
 
-    const eventsHtml = dag.events
-      .slice()
-      .reverse()
-      .map(
-        (ev) => `
-        <div class="event-card ${ev.category}" data-jump-time="${ev.t_s}">
-          <div class="event-meta">
-            <span class="event-actor">${escapeHtml(ev.actor_label)}</span>
-            <span class="event-time">@${ev.t_s.toFixed(2)}s</span>
-          </div>
-          <div class="event-title">${escapeHtml(ev.title)}</div>
-          <div class="event-desc">${escapeHtml(ev.description)}</div>
-        </div>
-      `
-      )
-      .join('');
+      const head = document.createElement('div');
+      head.className = 'diff-head';
+      const headLabel = document.createElement('span');
+      headLabel.className = 'micro-label';
+      headLabel.style.color = `var(${origin === 'agent' ? '--sem-agent' : '--sem-human'})`;
+      headLabel.textContent = 'Intervention Diff · vs main';
+      const outcome = document.createElement('span');
+      outcome.className = 'mono';
+      outcome.style.fontSize = '10px';
+      outcome.style.color = 'var(--text-muted)';
+      outcome.textContent = diff.outcomeLabel;
+      head.append(headLabel, outcome);
 
-    listEl.innerHTML = diffCardHtml + eventsHtml;
+      const grid = document.createElement('div');
+      grid.className = 'diff-grid';
 
-    listEl.querySelectorAll<HTMLElement>('.event-card').forEach((card) => {
-      card.addEventListener('click', () => {
-        this.playing = false;
-        this.syncPlayButtons();
-        this.dagStore.setCurrentTime(parseFloat(card.dataset.jumpTime!));
-      });
-    });
+      const stat1 = document.createElement('div');
+      stat1.className = 'diff-stat';
+      const s1Label = document.createElement('div');
+      s1Label.className = 'diff-stat-label';
+      s1Label.textContent = 'Max ΔPos';
+      const s1Val = document.createElement('div');
+      s1Val.className = 'diff-stat-val';
+      s1Val.style.color = 'var(--sem-human)';
+      s1Val.textContent = `+${diff.maxDisplacementCm.toFixed(1)} cm`;
+      stat1.append(s1Label, s1Val);
 
-    const btnSend = listEl.querySelector<HTMLButtonElement>('#btnSendDiffAgent');
-    if (btnSend) {
+      const stat2 = document.createElement('div');
+      stat2.className = 'diff-stat';
+      const s2Label = document.createElement('div');
+      s2Label.className = 'diff-stat-label';
+      s2Label.textContent = 'Peak Force Δ';
+      const s2Val = document.createElement('div');
+      s2Val.className = 'diff-stat-val';
+      s2Val.style.color = 'var(--sem-force)';
+      s2Val.textContent = `${diff.peakContactDeltaN >= 0 ? '+' : ''}${diff.peakContactDeltaN.toFixed(1)} N`;
+      stat2.append(s2Label, s2Val);
+      grid.append(stat1, stat2);
+
+      const summary = document.createElement('div');
+      summary.className = 'diff-summary';
+      summary.textContent = diff.summary;
+
+      const actions = document.createElement('div');
+      actions.className = 'diff-actions';
+
+      const btnSend = document.createElement('button');
+      btnSend.className = 'diff-btn primary';
+      btnSend.type = 'button';
+      btnSend.textContent = '✦ Send Diff to Agent';
       btnSend.addEventListener('click', () => {
-        const diff = this.replayEngine.computeBranchDiff(this.currentScene, active, baseline);
         this.wsClient.sendIntervention({
           action: 'send_diff',
           branch: active.id,
@@ -1504,15 +1635,61 @@ export class StudioController {
         });
         this.showToast('Sent structured Intervention Diff to Agent (intervene/diff_human)', '--sem-agent');
       });
-    }
 
-    const btnCopy = listEl.querySelector<HTMLButtonElement>('#btnCopyDiffJson');
-    if (btnCopy) {
+      const btnCopy = document.createElement('button');
+      btnCopy.className = 'diff-btn secondary';
+      btnCopy.type = 'button';
+      btnCopy.textContent = 'Copy JSON';
       btnCopy.addEventListener('click', () => {
-        const diff = this.replayEngine.computeBranchDiff(this.currentScene, active, baseline);
         navigator.clipboard?.writeText(JSON.stringify(diff, null, 2)).catch(() => {});
         this.showToast('Copied structured Diff JSON to clipboard');
       });
+
+      actions.append(btnSend, btnCopy);
+      card.append(head, grid, summary, actions);
+      listEl.appendChild(card);
+    } else {
+      this.q('#expDrift').textContent = '0.0 cm';
+      this.q('#expDiffSummary').textContent =
+        'Viewing baseline branch (main). Switch to a forked branch to inspect deltas.';
+    }
+
+    for (const ev of dag.events.slice().reverse()) {
+      const safeCategory = sanitizeEventCategory(ev.category);
+      const safeTime = formatSafeTime(ev.t_s, 2);
+      const safeJump = Number.isFinite(ev.t_s) ? ev.t_s : 0;
+
+      const card = document.createElement('div');
+      card.className = `event-card ${safeCategory}`;
+      card.dataset.jumpTime = String(safeJump);
+
+      const meta = document.createElement('div');
+      meta.className = 'event-meta';
+      const actor = document.createElement('span');
+      actor.className = 'event-actor';
+      actor.textContent = ev.actor_label;
+      const time = document.createElement('span');
+      time.className = 'event-time';
+      time.textContent = `@${safeTime}s`;
+      meta.append(actor, time);
+
+      const title = document.createElement('div');
+      title.className = 'event-title';
+      title.textContent = ev.title;
+
+      const desc = document.createElement('div');
+      desc.className = 'event-desc';
+      desc.textContent = ev.description;
+
+      card.append(meta, title, desc);
+      card.addEventListener('click', () => {
+        this.playing = false;
+        this.syncPlayButtons();
+        this.dagStore.setCurrentTime(safeJump);
+        this.syncClockReadouts();
+      });
+
+      listEl.appendChild(card);
     }
   }
 
@@ -1644,7 +1821,6 @@ export class StudioController {
       const dtWall = Math.min(0.05, Math.max(0.001, (nowMs - this.lastLoopMs) / 1000));
       this.lastLoopMs = nowMs;
 
-      // FPS estimation
       this.fpsAccum += dtWall;
       this.fpsFrames += 1;
       if (this.fpsAccum >= 0.5) {
@@ -1681,11 +1857,9 @@ export class StudioController {
         this.dagStore.getState().current_time_s
       );
 
-      // Keep WS client updated for smooth 200ms authority handoff blending
       const blendedBodies: RigidBodyPose[] = this.wsClient.blendBodies(activeFrame.bodies);
       this.wsClient.setPreviewBodies(blendedBodies);
 
-      // Render Three.js 3D viewport
       this.viewport.renderFrame({
         activeFrame,
         baselineFrame,
@@ -1697,7 +1871,6 @@ export class StudioController {
         nowMs,
       });
 
-      // Render Mode C Robot Camera PiP
       if (this.currentMode === 'C') {
         renderRobotCameraPiP(
           this.q<HTMLCanvasElement>('#pipCanvas'),
@@ -1708,7 +1881,6 @@ export class StudioController {
         );
       }
 
-      // Render Timeline DAG canvas & clocks
       const updatedDag = this.dagStore.getState();
       if (this.viewMode === 'workspace') {
         renderTimelineDAGCanvas(
@@ -1718,17 +1890,10 @@ export class StudioController {
         );
       }
 
-      const step = this.dagStore.getCurrentStep();
-      this.q('#clockReadout').innerHTML =
-        `${formatClock(updatedDag.current_time_s)} <span class="clock-sub">/ ${formatClock(updatedDag.duration_s)} · Step ${step}</span>`;
-      this.q('#expClock').textContent =
-        `${formatClock(updatedDag.current_time_s)} / ${formatClock(updatedDag.duration_s)}`;
-      this.q('#expProgressFill').style.width =
-        `${(updatedDag.current_time_s / Math.max(0.001, updatedDag.duration_s)) * 100}%`;
-
-      // Throttle telemetry sparklines & DOM numeric readouts to ~20Hz (spec Section 5.3)
+      // Throttle numeric DOM readouts (#clockReadout, #expClock, sparklines) to ~20Hz
       this.telemetryTick += 1;
       if (this.telemetryTick % 3 === 0) {
+        this.syncClockReadouts();
         if (this.viewMode === 'workspace') {
           this.renderTelemetryPanel(activeFrame, baselineFrame);
           if (this.tool === 'probe') this.updateProbeHint();
@@ -1743,14 +1908,41 @@ export class StudioController {
 
   private showToast(message: string, accentVar = '--sem-human'): void {
     const el = this.q('#toast');
-    el.innerHTML = `<span style="width:7px;height:7px;border-radius:50%;background:var(${accentVar});display:inline-block;flex-shrink:0;"></span><span>${escapeHtml(message)}</span>`;
+    el.textContent = '';
+    const dot = document.createElement('span');
+    dot.style.width = '7px';
+    dot.style.height = '7px';
+    dot.style.borderRadius = '50%';
+    dot.style.background = `var(${accentVar})`;
+    dot.style.display = 'inline-block';
+    dot.style.flexShrink = '0';
+    const text = document.createElement('span');
+    text.textContent = message;
+    el.append(dot, text);
     el.classList.add('show');
     if (this.toastTimer) clearTimeout(this.toastTimer);
     this.toastTimer = setTimeout(() => el.classList.remove('show'), 2800);
   }
 
   dispose(): void {
-    if (this.rafId !== null) cancelAnimationFrame(this.rafId);
+    if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+    if (this.toastTimer !== null) {
+      clearTimeout(this.toastTimer);
+      this.toastTimer = null;
+    }
+    if (this.resizeTimer !== null) {
+      clearTimeout(this.resizeTimer);
+      this.resizeTimer = null;
+    }
+    window.removeEventListener('keydown', this.boundKeyDown);
+    this.unsubscribeDag?.();
+    this.unsubscribeDag = null;
+    this.unsubscribeTheme?.();
+    this.unsubscribeTheme = null;
+    this.wsClient.clearListeners();
     this.wsClient.disconnectToOfflineDemo();
     this.viewport.dispose();
   }

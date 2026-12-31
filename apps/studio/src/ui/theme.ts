@@ -1,12 +1,25 @@
 export type StudioTheme = 'dark' | 'light';
 
 const STORAGE_KEY = 'actua.studio.theme';
+const cssTokenCache = new Map<string, string>();
 
+export function invalidateCssTokenCache(): void {
+  cssTokenCache.clear();
+}
+
+/**
+ * Reads a CSS custom property with theme-scoped caching so 60Hz canvas/WebGL
+ * render loops avoid repeated getComputedStyle() layout queries.
+ */
 export function readCssToken(name: string, fallback = '#06B6D4'): string {
+  const cached = cssTokenCache.get(name);
+  if (cached !== undefined) return cached || fallback;
+
   if (typeof document === 'undefined' || typeof getComputedStyle === 'undefined') {
     return fallback;
   }
   const value = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  cssTokenCache.set(name, value);
   return value || fallback;
 }
 
@@ -60,6 +73,7 @@ export class ThemeManager {
   }
 
   private applyToDom(): void {
+    invalidateCssTokenCache();
     if (typeof document !== 'undefined') {
       document.documentElement.dataset.theme = this.theme;
     }

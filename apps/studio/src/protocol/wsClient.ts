@@ -41,6 +41,7 @@ export interface WsClientSnapshot {
   controlState: ControlState;
   reconnectAttempt: number;
   lastError: string | null;
+  droppedMessages: number;
   handoff: HandoffState;
 }
 
@@ -62,11 +63,30 @@ export interface ActuaWsClientOptions {
 const WS_OPEN = 1;
 
 /**
+ * Risk R1 provenance enforcement:
+ * 'native' authority is ONLY permitted when connected to a real authoritative
+ * server AND a non-empty platform_tag (e.g. 'linux-x86_64-mj4.2.0') is present.
+ */
+export function resolveHonestAuthority(
+  requested: AuthoritySource,
+  isLiveConnected: boolean,
+  platformTag?: string | null
+): { authority: AuthoritySource; platformTag: string | null } {
+  const cleanTag = typeof platformTag === 'string' && platformTag.trim().length > 0
+    ? platformTag.trim()
+    : null;
+  if (isLiveConnected && requested === 'native' && cleanTag !== null) {
+    return { authority: 'native', platformTag: cleanTag };
+  }
+  return { authority: 'preview', platformTag: null };
+}
+
+/**
  * Live WebSocket client for actua-server with:
- * - Graceful offline demo fallback when no backend is available
- * - Exponential-backoff reconnect (bounded attempts before falling back)
- * - Automatic 200ms pose handoff blending when switching Preview <-> Native authority
- *   or exiting HUMAN_TAKEOVER via HANDOFF_BLENDING (reset_action_chunk=true)
+ * - Honest Preview vs Native provenance enforcement (Risk R1)
+ * - Strict runtime payload validation with malformed-frame drop counting
+ * - Stale-socket isolation on concurrent connect() / disconnect
+ * - 7-state arbiter & 200ms HANDOFF_BLENDING lifecycle with clean cancel/completion
  */
 export class ActuaWsClient {
   private ws: WebSocketLike | null = null;
@@ -76,12 +96,15 @@ export class ActuaWsClient {
   private authority: AuthoritySource = 'preview';
   private platformTag: string | null = null;
   private controlState: ControlState = 'POLICY_AUTONOMOUS';
+  private postBlendControlState: ControlState = 'POLICY_AUTONOMOUS';
+  private wasHandoffActive = false;
   private reconnectAttempt = 0;
   private maxReconnectAttempts: number;
   private baseReconnectDelayMs: number;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private manualDisconnect = false;
   private lastError: string | null = null;
+  private droppedMessages = 0;
   private latestBodies: RigidBodyPose[] = [];
   private listeners: WsClientListeners = {};
   private wsFactory: WebSocketFactory;
@@ -108,8 +131,16 @@ export class ActuaWsClient {
     this.listeners = listeners;
   }
 
+  clearListeners(): void {
+    this.listeners = {};
+  }
+
+  getDroppedMessageCount(): number {
+    return this.droppedMessages;
+  }
+
   getSnapshot(): WsClientSnapshot {
-    const handoffState = this.handoff.getState(this.now());
+    const handoffState = this.checkHandoffCompletion();
     return {
       status: this.status,
       url: this.url,
@@ -118,6 +149,7 @@ export class ActuaWsClient {
       controlState: handoffState.active ? 'HANDOFF_BLENDING' : this.controlState,
       reconnectAttempt: this.reconnectAttempt,
       lastError: this.lastError,
+      droppedMessages: this.droppedMessages,
       handoff: handoffState,
     };
   }
@@ -127,47 +159,76 @@ export class ActuaWsClient {
   }
 
   setLocalControlState(state: ControlState): void {
+    if (state !== 'HANDOFF_BLENDING') {
+      this.cancelActiveHandoff();
+    }
     this.controlState = state;
     this.emitStatus();
   }
 
   /**
-   * Triggers a local 200ms handoff blend (e.g. Preview->Native or Human Takeover->Policy)
+   * Triggers a 200ms smoothstep handoff blend.
+   * Respects Risk R1: offline or untagged transitions stay honestly labeled 'preview'.
    */
   beginHandoff(options: {
     fromBodies: RigidBodyPose[];
     fromAuthority: AuthoritySource;
     toAuthority: AuthoritySource;
+    platformTag?: string | null;
     durationMs?: number;
     resetActionChunk?: boolean;
+    simulated?: boolean;
+    resumeControlState?: ControlState;
   }): void {
+    const resolved = resolveHonestAuthority(
+      options.toAuthority,
+      this.isLiveConnected() && !options.simulated,
+      options.platformTag ?? this.platformTag
+    );
+
     this.handoff.start({
       nowMs: this.now(),
       fromBodies: options.fromBodies,
       fromAuthority: options.fromAuthority,
-      toAuthority: options.toAuthority,
+      toAuthority: resolved.authority,
       durationMs: options.durationMs ?? DEFAULT_HANDOFF_BLEND_MS,
       resetActionChunk: options.resetActionChunk ?? true,
+      simulated: options.simulated ?? !this.isLiveConnected(),
     });
-    this.authority = options.toAuthority;
+    this.wasHandoffActive = true;
+    this.authority = resolved.authority;
+    this.platformTag = resolved.platformTag;
+    this.postBlendControlState = options.resumeControlState ?? 'POLICY_AUTONOMOUS';
     this.controlState = 'HANDOFF_BLENDING';
     this.emitStatus();
   }
 
+  /**
+   * Offline preview demonstration of the 200ms blend curve without ever spoofing 'native'.
+   */
+  beginSimulatedBlend(fromBodies: RigidBodyPose[], durationMs = DEFAULT_HANDOFF_BLEND_MS): void {
+    this.beginHandoff({
+      fromBodies,
+      fromAuthority: 'preview',
+      toAuthority: 'preview',
+      durationMs,
+      resetActionChunk: true,
+      simulated: true,
+      resumeControlState: 'POLICY_AUTONOMOUS',
+    });
+  }
+
   blendBodies(targetBodies: RigidBodyPose[]): RigidBodyPose[] {
-    const wasBlending = this.controlState === 'HANDOFF_BLENDING';
     const blended = this.handoff.blendPoses(targetBodies, this.now());
-    const state = this.handoff.getState(this.now());
-    if (wasBlending && !state.active) {
-      this.controlState = 'POLICY_AUTONOMOUS';
-      this.emitStatus();
-    }
+    this.checkHandoffCompletion();
     return blended;
   }
 
   connect(url?: string): void {
     if (url) this.url = url.trim();
     this.clearReconnectTimer();
+    this.detachAndCloseSocket(1000, 'Switching WebSocket connection');
+    this.cancelActiveHandoff();
     this.manualDisconnect = false;
     this.reconnectAttempt = 0;
     this.lastError = null;
@@ -177,17 +238,14 @@ export class ActuaWsClient {
   disconnectToOfflineDemo(): void {
     this.manualDisconnect = true;
     this.clearReconnectTimer();
-    if (this.ws) {
-      try {
-        this.ws.close(1000, 'Switched to offline demo');
-      } catch {
-        // ignore close errors
-      }
-      this.ws = null;
-    }
+    this.detachAndCloseSocket(1000, 'Switched to offline demo');
+    this.cancelActiveHandoff();
     this.status = 'offline_demo';
     this.authority = 'preview';
     this.platformTag = null;
+    if (this.controlState === 'HANDOFF_BLENDING' || this.controlState === 'FAULT_ESTOP') {
+      this.controlState = 'POLICY_AUTONOMOUS';
+    }
     this.reconnectAttempt = 0;
     this.lastError = null;
     this.emitStatus();
@@ -241,7 +299,40 @@ export class ActuaWsClient {
     });
   }
 
+  private checkHandoffCompletion(): HandoffState {
+    const state = this.handoff.getState(this.now());
+    if (this.wasHandoffActive && !state.active) {
+      this.wasHandoffActive = false;
+      if (this.controlState === 'HANDOFF_BLENDING') {
+        this.controlState = this.postBlendControlState;
+      }
+      this.emitStatus();
+    }
+    return state;
+  }
+
+  private cancelActiveHandoff(): void {
+    this.handoff.cancel();
+    this.wasHandoffActive = false;
+  }
+
+  private detachAndCloseSocket(code?: number, reason?: string): void {
+    const prev = this.ws;
+    this.ws = null;
+    if (!prev) return;
+    prev.onopen = null;
+    prev.onmessage = null;
+    prev.onerror = null;
+    prev.onclose = null;
+    try {
+      prev.close(code, reason);
+    } catch {
+      // ignore close errors on detached sockets
+    }
+  }
+
   private openSocket(): void {
+    this.detachAndCloseSocket(1000, 'Opening new socket');
     this.status = this.reconnectAttempt > 0 ? 'reconnecting' : 'connecting';
     this.emitStatus();
 
@@ -257,6 +348,7 @@ export class ActuaWsClient {
     this.ws = socket;
 
     socket.onopen = () => {
+      if (this.ws !== socket) return;
       this.status = 'connected';
       this.reconnectAttempt = 0;
       this.lastError = null;
@@ -275,54 +367,87 @@ export class ActuaWsClient {
     };
 
     socket.onmessage = (ev) => {
-      if (typeof ev.data !== 'string') return;
+      if (this.ws !== socket) return;
+      if (typeof ev.data !== 'string') {
+        this.recordDroppedMessage('Non-string WebSocket frame');
+        return;
+      }
       const decoded = decodeServerMessage(ev.data);
-      if (!decoded) return;
+      if (!decoded) {
+        this.recordDroppedMessage('Malformed or invalid server protocol payload');
+        return;
+      }
       this.handleServerMessage(decoded);
     };
 
     socket.onerror = () => {
+      if (this.ws !== socket) return;
       this.lastError = `Cannot reach ${this.url}`;
     };
 
     socket.onclose = () => {
+      if (this.ws !== socket) return;
       this.ws = null;
       if (this.manualDisconnect) return;
       this.handleSocketFailure();
     };
   }
 
+  private recordDroppedMessage(reason: string): void {
+    this.droppedMessages += 1;
+    console.warn(`[ActuaWsClient] Dropped WS message (#${this.droppedMessages}): ${reason}`);
+  }
+
   private handleServerMessage(msg: ServerToClientMessage): void {
     switch (msg.type) {
       case 'session_hello': {
         const prevAuthority = this.authority;
-        this.authority = msg.authority;
-        this.platformTag = msg.platform_tag ?? null;
-        this.controlState = msg.control_state;
-        if (prevAuthority !== msg.authority && this.latestBodies.length > 0) {
+        const resolved = resolveHonestAuthority(msg.authority, this.isLiveConnected(), msg.platform_tag);
+        this.authority = resolved.authority;
+        this.platformTag = resolved.platformTag;
+
+        if (msg.control_state === 'FAULT_ESTOP' || msg.control_state === 'HUMAN_TAKEOVER') {
+          this.cancelActiveHandoff();
+          this.controlState = msg.control_state;
+        } else if (prevAuthority !== resolved.authority && this.latestBodies.length > 0) {
           this.handoff.start({
             nowMs: this.now(),
             fromBodies: this.latestBodies,
             fromAuthority: prevAuthority,
-            toAuthority: msg.authority,
+            toAuthority: resolved.authority,
             durationMs: DEFAULT_HANDOFF_BLEND_MS,
             resetActionChunk: true,
+            simulated: false,
           });
+          this.wasHandoffActive = true;
+          this.postBlendControlState =
+            msg.control_state === 'HANDOFF_BLENDING' ? 'POLICY_AUTONOMOUS' : msg.control_state;
+          this.controlState = 'HANDOFF_BLENDING';
+        } else {
+          this.controlState = msg.control_state;
         }
         this.emitStatus();
         break;
       }
       case 'authority_handoff': {
+        const resolved = resolveHonestAuthority(
+          msg.to_authority,
+          this.isLiveConnected(),
+          msg.platform_tag ?? this.platformTag
+        );
         this.handoff.start({
           nowMs: this.now(),
           fromBodies: this.latestBodies.length > 0 ? this.latestBodies : msg.authoritative_bodies,
           fromAuthority: msg.from_authority,
-          toAuthority: msg.to_authority,
+          toAuthority: resolved.authority,
           durationMs: msg.blend_duration_ms,
           resetActionChunk: msg.reset_action_chunk ?? true,
+          simulated: false,
         });
-        this.authority = msg.to_authority;
-        if (msg.platform_tag) this.platformTag = msg.platform_tag;
+        this.wasHandoffActive = true;
+        this.authority = resolved.authority;
+        this.platformTag = resolved.platformTag;
+        this.postBlendControlState = 'POLICY_AUTONOMOUS';
         this.controlState = 'HANDOFF_BLENDING';
         this.emitStatus();
         break;
@@ -336,19 +461,42 @@ export class ActuaWsClient {
             toAuthority: this.authority,
             durationMs: msg.blend_duration_ms,
             resetActionChunk: msg.reset_action_chunk,
+            simulated: false,
           });
+          this.wasHandoffActive = true;
+          this.postBlendControlState = 'POLICY_AUTONOMOUS';
+          this.controlState = 'HANDOFF_BLENDING';
+        } else {
+          // Immediately cancel any active blend on FAULT_ESTOP, HUMAN_TAKEOVER, or explicit transition
+          this.cancelActiveHandoff();
+          this.controlState = msg.new_state;
         }
-        this.controlState = msg.new_state;
         this.emitStatus();
         break;
       }
       case 'pose_frame': {
+        if (msg.control_state === 'FAULT_ESTOP' || msg.control_state === 'HUMAN_TAKEOVER') {
+          this.cancelActiveHandoff();
+          this.controlState = msg.control_state;
+        } else if (!this.handoff.isActive()) {
+          this.controlState = msg.control_state;
+        }
+
+        const resolved = resolveHonestAuthority(
+          msg.authority,
+          this.isLiveConnected(),
+          msg.platform_tag ?? this.platformTag
+        );
+        this.authority = resolved.authority;
+        this.platformTag = resolved.platformTag;
+
         const blendedBodies = this.blendBodies(msg.bodies);
         this.latestBodies = blendedBodies;
-        this.authority = msg.authority;
-        if (msg.platform_tag) this.platformTag = msg.platform_tag;
         this.listeners.onPoseFrame?.({
           ...msg,
+          authority: this.authority,
+          platform_tag: this.platformTag ?? undefined,
+          control_state: this.handoff.isActive() ? 'HANDOFF_BLENDING' : this.controlState,
           bodies: blendedBodies,
         });
         break;
@@ -361,6 +509,7 @@ export class ActuaWsClient {
   }
 
   private handleSocketFailure(): void {
+    this.cancelActiveHandoff();
     if (this.reconnectAttempt < this.maxReconnectAttempts) {
       this.reconnectAttempt += 1;
       const delay = this.baseReconnectDelayMs * Math.pow(2, this.reconnectAttempt - 1);
@@ -373,10 +522,13 @@ export class ActuaWsClient {
         }
       }, delay);
     } else {
-      // Graceful downgrade to offline demo replay
+      // Graceful downgrade to offline demo replay (strictly preview authority)
       this.status = 'offline_demo';
       this.authority = 'preview';
       this.platformTag = null;
+      if (this.controlState === 'HANDOFF_BLENDING') {
+        this.controlState = 'POLICY_AUTONOMOUS';
+      }
       this.emitStatus();
     }
   }
