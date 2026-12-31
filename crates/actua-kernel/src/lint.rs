@@ -14,8 +14,23 @@ use glam::DVec3;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// Returns `true` if `sandbox_roots` is empty OR `path` canonicalizes inside at least one root.
+pub fn is_path_within_sandbox(path: &Path, sandbox_roots: &[PathBuf]) -> bool {
+    if sandbox_roots.is_empty() {
+        return true;
+    }
+    let Ok(canon) = path.canonicalize() else {
+        return false;
+    };
+    sandbox_roots.iter().any(|r| {
+        r.canonicalize()
+            .map(|rc| canon.starts_with(rc))
+            .unwrap_or(false)
+    })
+}
 
 /// Configurable thresholds for the Physics Lint engine.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -114,12 +129,12 @@ pub fn lint_zero_step_kernel(
         report.diagnostics.push(Diagnostic {
             code: "PHY-E005".to_string(),
             severity: LintSeverity::Error,
-            category: "timestep_instability".to_string(),
-            entity: None,
+            category: "numerical_instability".to_string(),
+            entity: Some("world".to_string()),
             related_entity: None,
             span: None,
             measured: json!({ "dt_s": scene.world.dt_s }),
-            limit: json!({ "max_dt_s": cfg.max_dt_s }),
+            limit: json!({ "max_dt_s": cfg.max_dt_s, "max_cfl": cfg.max_omega_dt }),
             message: format!("Zero-step forward solver failed: {err}"),
             hint: "Reduce world.dt (e.g. to 1ms) or lower joint stiffness kp.".to_string(),
         });
@@ -130,12 +145,12 @@ pub fn lint_zero_step_kernel(
         report.diagnostics.push(Diagnostic {
             code: "PHY-E005".to_string(),
             severity: LintSeverity::Error,
-            category: "timestep_instability".to_string(),
-            entity: None,
+            category: "numerical_instability".to_string(),
+            entity: Some("world".to_string()),
             related_entity: None,
             span: None,
             measured: json!({ "non_finite": true, "dt_s": scene.world.dt_s }),
-            limit: json!({ "max_omega_dt": cfg.max_omega_dt }),
+            limit: json!({ "max_omega_dt": cfg.max_omega_dt, "max_cfl": cfg.max_omega_dt }),
             message: "Zero-step constraint solver diverged (NaN/Inf in physics state).".to_string(),
             hint: "Reduce world.dt (e.g. from 5ms to 1ms) or reduce contact/actuator stiffness."
                 .to_string(),
@@ -172,9 +187,24 @@ fn check_contacts_e001_w001_w002(
     pairs.sort_by(|a, b| a.0.cmp(&b.0));
 
     for ((body_a, body_b), pen_m) in pairs {
-        let span = scene
+        // Prefer non-static entity as the primary entity for PHY-E001 / PHY-W001.
+        let a_is_static = scene
             .find_entity(&body_a)
-            .or_else(|| scene.find_entity(&body_b))
+            .map(|e| e.is_static)
+            .unwrap_or(true);
+        let b_is_static = scene
+            .find_entity(&body_b)
+            .map(|e| e.is_static)
+            .unwrap_or(true);
+        let (primary, related) = if a_is_static && !b_is_static {
+            (&body_b, &body_a)
+        } else {
+            (&body_a, &body_b)
+        };
+
+        let span = scene
+            .find_entity(primary)
+            .or_else(|| scene.find_entity(related))
             .and_then(|e| e.source_span);
 
         if pen_m > cfg.max_penetration_error_m {
@@ -182,17 +212,17 @@ fn check_contacts_e001_w001_w002(
                 code: "PHY-E001".to_string(),
                 severity: LintSeverity::Error,
                 category: "interpenetration".to_string(),
-                entity: Some(body_a.clone()),
-                related_entity: Some(body_b.clone()),
+                entity: Some(primary.clone()),
+                related_entity: Some(related.clone()),
                 span,
                 measured: json!({ "penetration_m": pen_m }),
                 limit: json!({ "max_penetration_m": cfg.max_penetration_error_m }),
                 message: format!(
-                    "Entity '{body_a}' penetrates '{body_b}' by {:.2}mm at t=0.",
+                    "Entity '{primary}' penetrates '{related}' by {:.2}mm at t=0.",
                     pen_m * 1000.0
                 ),
                 hint: format!(
-                    "Use `on({body_b}.top)` or increase z-offset by at least +{:.4}m.",
+                    "Use `on({related}.top)` or increase offset.z by at least +{:.4}m.",
                     pen_m + 0.0005
                 ),
             });
@@ -200,9 +230,9 @@ fn check_contacts_e001_w001_w002(
             diags.push(Diagnostic {
                 code: "PHY-W001".to_string(),
                 severity: LintSeverity::Warn,
-                category: "minor_penetration".to_string(),
-                entity: Some(body_a.clone()),
-                related_entity: Some(body_b.clone()),
+                category: "minor_interpenetration".to_string(),
+                entity: Some(primary.clone()),
+                related_entity: Some(related.clone()),
                 span,
                 measured: json!({ "penetration_m": pen_m }),
                 limit: json!({
@@ -210,7 +240,7 @@ fn check_contacts_e001_w001_w002(
                     "error_threshold_m": cfg.max_penetration_error_m
                 }),
                 message: format!(
-                    "Entity '{body_a}' has minor initial contact penetration ({:.2}mm) with '{body_b}'.",
+                    "Entity '{primary}' has minor initial contact penetration ({:.2}mm) with '{related}'.",
                     pen_m * 1000.0
                 ),
                 hint: "Minor initial penetration may cause an elastic micro-bounce; use `on(...)` clearance if undesired.".to_string(),
@@ -330,7 +360,12 @@ pub fn is_valid_principal_inertia(i: [f64; 3]) -> bool {
 fn check_e003_joint_limits(scene: &SceneSpec, diags: &mut Vec<Diagnostic>) {
     for j in &scene.joints {
         if let (Some(lo), Some(hi)) = (j.limit_min, j.limit_max) {
-            if !lo.is_finite() || !hi.is_finite() || lo >= hi {
+            let lo_deg = lo.to_degrees();
+            let hi_deg = hi.to_degrees();
+            let q0_deg = j.initial_q.to_degrees();
+            let invalid_bounds = !lo.is_finite() || !hi.is_finite() || lo >= hi;
+
+            if invalid_bounds {
                 diags.push(Diagnostic {
                     code: "PHY-E003".to_string(),
                     severity: LintSeverity::Error,
@@ -338,20 +373,34 @@ fn check_e003_joint_limits(scene: &SceneSpec, diags: &mut Vec<Diagnostic>) {
                     entity: Some(j.name.clone()),
                     related_entity: Some(j.child.clone()),
                     span: j.source_span,
-                    measured: json!({ "limit_min": lo, "limit_max": hi }),
+                    measured: json!({
+                        "limit_min": lo,
+                        "limit_max": hi,
+                        "limit_min_deg": lo_deg,
+                        "limit_max_deg": hi_deg,
+                        "initial_q": j.initial_q,
+                        "initial_q_deg": q0_deg
+                    }),
                     limit: json!({ "requires": "limit_min < limit_max" }),
                     message: format!(
-                        "Joint '{}' has invalid limits [{lo}, {hi}] (limit_min >= limit_max).",
-                        j.name
+                        "Joint '{}' has invalid limits [{lo:.4}, {hi:.4}] (limit_min >= limit_max) with q0={:.4}.",
+                        j.name, j.initial_q
                     ),
                     hint: format!(
-                        "Set joint '{}' limits so limit_min < limit_max (e.g. range({:.3}..{:.3})).",
+                        "Set joint '{}' limits so limit_min < limit_max (e.g. limit=({:.1}deg, {:.1}deg)) and ensure q0 ({:.1}deg) lies within bounds.",
                         j.name,
-                        lo.min(hi),
-                        lo.max(hi) + 0.5
+                        lo_deg.min(hi_deg),
+                        lo_deg.max(hi_deg),
+                        q0_deg
                     ),
                 });
-            } else if j.initial_q < lo || j.initial_q > hi {
+            }
+
+            let (min_b, max_b) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+            if lo.is_finite()
+                && hi.is_finite()
+                && (!j.initial_q.is_finite() || j.initial_q < min_b || j.initial_q > max_b)
+            {
                 diags.push(Diagnostic {
                     code: "PHY-E003".to_string(),
                     severity: LintSeverity::Error,
@@ -359,15 +408,22 @@ fn check_e003_joint_limits(scene: &SceneSpec, diags: &mut Vec<Diagnostic>) {
                     entity: Some(j.name.clone()),
                     related_entity: Some(j.child.clone()),
                     span: j.source_span,
-                    measured: json!({ "initial_q": j.initial_q }),
-                    limit: json!({ "limit_min": lo, "limit_max": hi }),
+                    measured: json!({
+                        "initial_q": j.initial_q,
+                        "initial_q_deg": q0_deg,
+                        "limit_min": lo,
+                        "limit_max": hi,
+                        "limit_min_deg": lo_deg,
+                        "limit_max_deg": hi_deg
+                    }),
+                    limit: json!({ "limit_min": min_b, "limit_max": max_b }),
                     message: format!(
-                        "Joint '{}' initial position q0={:.4} is outside limits [{:.4}, {:.4}].",
-                        j.name, j.initial_q, lo, hi
+                        "Joint '{}' initial position q0={:.4} ({:.1}deg) is outside limits [{:.4}, {:.4}].",
+                        j.name, j.initial_q, q0_deg, min_b, max_b
                     ),
                     hint: format!(
-                        "Clamp initial_q to [{:.4}, {:.4}] or widen joint '{}' limits.",
-                        lo, hi, j.name
+                        "Clamp q0 on joint '{}' into [{:.4}, {:.4}] or widen valid limit_min < limit_max bounds.",
+                        j.name, min_b, max_b
                     ),
                 });
             }
@@ -471,19 +527,22 @@ fn check_e005_timestep_static(scene: &SceneSpec, cfg: &LintConfig, diags: &mut V
         diags.push(Diagnostic {
             code: "PHY-E005".to_string(),
             severity: LintSeverity::Error,
-            category: "timestep_instability".to_string(),
-            entity: None,
+            category: "numerical_instability".to_string(),
+            entity: Some("world".to_string()),
             related_entity: None,
             span: None,
             measured: json!({ "dt_s": dt }),
-            limit: json!({ "max_dt_s": cfg.max_dt_s }),
+            limit: json!({ "max_dt_s": cfg.max_dt_s, "max_cfl": cfg.max_omega_dt }),
             message: format!(
                 "World timestep dt={:.4}s exceeds numerical stability ceiling ({:.4}s).",
                 dt, cfg.max_dt_s
             ),
-            hint: "Lower `world.dt` to 1ms..5ms (e.g. `dt: 2ms`).".to_string(),
+            hint: "Lower `world.dt` to 1ms..5ms (e.g. `dt: 2ms`) or lower joint stiffness kp."
+                .to_string(),
         });
-        return;
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
     }
 
     // Check joint & actuator natural frequency omega = sqrt(k / I_eff)
@@ -502,12 +561,12 @@ fn check_e005_timestep_static(scene: &SceneSpec, cfg: &LintConfig, diags: &mut V
                 diags.push(Diagnostic {
                     code: "PHY-E005".to_string(),
                     severity: LintSeverity::Error,
-                    category: "timestep_instability".to_string(),
+                    category: "numerical_instability".to_string(),
                     entity: Some(j.name.clone()),
                     related_entity: Some(j.child.clone()),
                     span: j.source_span,
                     measured: json!({ "omega_dt": omega_dt, "dt_s": dt, "stiffness": k }),
-                    limit: json!({ "max_omega_dt": cfg.max_omega_dt }),
+                    limit: json!({ "max_omega_dt": cfg.max_omega_dt, "max_cfl": cfg.max_omega_dt }),
                     message: format!(
                         "Joint '{}' stiffness violates CFL stability (omega*dt = {:.2} > {:.2}).",
                         j.name, omega_dt, cfg.max_omega_dt
@@ -534,12 +593,15 @@ fn check_e005_timestep_static(scene: &SceneSpec, cfg: &LintConfig, diags: &mut V
                     diags.push(Diagnostic {
                         code: "PHY-E005".to_string(),
                         severity: LintSeverity::Error,
-                        category: "timestep_instability".to_string(),
+                        category: "numerical_instability".to_string(),
                         entity: Some(e.name.clone()),
                         related_entity: None,
                         span: e.source_span,
                         measured: json!({ "omega_dt": omega_dt, "dt_s": dt, "kp": act.kp }),
-                        limit: json!({ "max_omega_dt": cfg.max_omega_dt }),
+                        limit: json!({
+                            "max_omega_dt": cfg.max_omega_dt,
+                            "max_cfl": cfg.max_omega_dt
+                        }),
                         message: format!(
                             "Actuator on '{}' is unstable at dt={:.4}s (omega*dt = {:.2} > {:.2}).",
                             e.name, dt, omega_dt, cfg.max_omega_dt
@@ -616,26 +678,16 @@ fn check_e006_references_and_assets(
         }
     }
 
-    // Check mesh file existence & sandbox roots if not already loaded in-memory
+    // Always enforce sandbox roots for mesh assets (even if already loaded in-memory),
+    // and check file existence when mesh has not been loaded yet.
     for e in &scene.entities {
         if let GeometryPrimitive::Mesh { path, mesh, .. } = &e.primitive {
-            if mesh.is_none() && !path.is_empty() {
+            if !path.is_empty() {
                 let p = PathBuf::from(path);
-                let outside_sandbox = if !cfg.sandbox_roots.is_empty() {
-                    if let Ok(canon) = p.canonicalize() {
-                        !cfg.sandbox_roots.iter().any(|r| {
-                            r.canonicalize()
-                                .map(|rc| canon.starts_with(rc))
-                                .unwrap_or(false)
-                        })
-                    } else {
-                        true
-                    }
-                } else {
-                    false
-                };
+                let outside_sandbox = !is_path_within_sandbox(&p, &cfg.sandbox_roots);
+                let missing = mesh.is_none() && !p.exists();
 
-                if outside_sandbox || !p.exists() {
+                if outside_sandbox || missing {
                     diags.push(Diagnostic {
                         code: "PHY-E006".to_string(),
                         severity: LintSeverity::Error,
@@ -665,8 +717,8 @@ fn check_e007_control_rate(scene: &SceneSpec, diags: &mut Vec<Diagnostic>) {
             diags.push(Diagnostic {
                 code: "PHY-E007".to_string(),
                 severity: LintSeverity::Error,
-                category: "rate_mismatch".to_string(),
-                entity: None,
+                category: "control_rate_mismatch".to_string(),
+                entity: Some("world".to_string()),
                 related_entity: None,
                 span: None,
                 measured: json!({ "control_rate_hz": rate_hz, "dt_s": dt }),
@@ -683,8 +735,8 @@ fn check_e007_control_rate(scene: &SceneSpec, diags: &mut Vec<Diagnostic>) {
             diags.push(Diagnostic {
                 code: "PHY-E007".to_string(),
                 severity: LintSeverity::Error,
-                category: "rate_mismatch".to_string(),
-                entity: None,
+                category: "control_rate_mismatch".to_string(),
+                entity: Some("world".to_string()),
                 related_entity: None,
                 span: None,
                 measured: json!({ "control_rate_hz": rate_hz, "dt_s": dt, "substeps": substeps }),
@@ -746,7 +798,7 @@ fn check_w003_w004_meshes(scene: &SceneSpec, cfg: &LintConfig, diags: &mut Vec<D
                 diags.push(Diagnostic {
                     code: "PHY-W003".to_string(),
                     severity: LintSeverity::Warn,
-                    category: "concave_single_hull".to_string(),
+                    category: "concave_hull_distortion".to_string(),
                     entity: Some(e.name.clone()),
                     related_entity: None,
                     span: e.source_span,
@@ -769,7 +821,7 @@ fn check_w003_w004_meshes(scene: &SceneSpec, cfg: &LintConfig, diags: &mut Vec<D
                 diags.push(Diagnostic {
                     code: "PHY-W004".to_string(),
                     severity: LintSeverity::Warn,
-                    category: "non_watertight_mesh".to_string(),
+                    category: "non_watertight_repaired".to_string(),
                     entity: Some(e.name.clone()),
                     related_entity: None,
                     span: e.source_span,
@@ -806,7 +858,7 @@ fn check_w005_actuator_gains(scene: &SceneSpec, cfg: &LintConfig, diags: &mut Ve
                     diags.push(Diagnostic {
                         code: "PHY-W005".to_string(),
                         severity: LintSeverity::Warn,
-                        category: "actuator_underdamped".to_string(),
+                        category: "actuator_overgain".to_string(),
                         entity: Some(e.name.clone()),
                         related_entity: None,
                         span: e.source_span,
@@ -843,7 +895,7 @@ fn check_w005_actuator_gains(scene: &SceneSpec, cfg: &LintConfig, diags: &mut Ve
                     diags.push(Diagnostic {
                         code: "PHY-W005".to_string(),
                         severity: LintSeverity::Warn,
-                        category: "actuator_underdamped".to_string(),
+                        category: "actuator_overgain".to_string(),
                         entity: Some(j.name.clone()),
                         related_entity: Some(j.child.clone()),
                         span: j.source_span,
@@ -1371,5 +1423,229 @@ mod tests {
             "missing PHY-W004: {:?}",
             rm.diagnostics
         );
+    }
+
+    #[test]
+    fn lint_aligns_categories_entity_ordering_e003_e005_and_preloaded_mesh_sandbox() {
+        let cfg = LintConfig::default();
+
+        // 1. PHY-E001 prefers non-static entity even when static entity sorts earlier alphabetically
+        let mut s = base_scene();
+        let mut static_table = box_entity("alpha_table", [1.0, 1.0, 0.1], None);
+        static_table.is_static = true;
+        let dyn_slider = box_entity("zeta_slider", [0.2, 0.2, 0.2], Some(0.5));
+        s.entities.push(static_table);
+        s.entities.push(dyn_slider);
+        let contacts = vec![ContactRecord {
+            geom_a: "alpha_table_geom".to_string(),
+            geom_b: "zeta_slider_geom".to_string(),
+            body_a: "alpha_table".to_string(),
+            body_b: "zeta_slider".to_string(),
+            dist_m: -0.02,
+            pos: [0.0; 3],
+            normal: [0.0, 0.0, 1.0],
+            normal_force_n: 10.0,
+            tangent_force_n: 0.0,
+        }];
+        let mut diags = Vec::new();
+        check_contacts_e001_w001_w002(&s, &contacts, &cfg, &mut diags);
+        let e001 = diags.iter().find(|d| d.code == "PHY-E001").unwrap();
+        assert_eq!(e001.category, "interpenetration");
+        assert_eq!(e001.entity.as_deref(), Some("zeta_slider"));
+        assert_eq!(e001.related_entity.as_deref(), Some("alpha_table"));
+
+        // Minor penetration -> PHY-W001 category == minor_interpenetration
+        let minor_contacts = vec![ContactRecord {
+            dist_m: -0.001,
+            ..contacts[0].clone()
+        }];
+        let mut minor_diags = Vec::new();
+        check_contacts_e001_w001_w002(&s, &minor_contacts, &cfg, &mut minor_diags);
+        let w001 = minor_diags.iter().find(|d| d.code == "PHY-W001").unwrap();
+        assert_eq!(w001.category, "minor_interpenetration");
+        assert_eq!(w001.entity.as_deref(), Some("zeta_slider"));
+
+        // 2. PHY-E003 reports BOTH inverted limits AND concurrent q0 out-of-bounds
+        let mut s3 = base_scene();
+        s3.entities.push(box_entity("base", [0.3, 0.3, 0.1], None));
+        s3.entities
+            .push(box_entity("arm_link", [0.08, 0.08, 0.4], Some(1.2)));
+        s3.joints.push(JointSpec {
+            name: "elbow".to_string(),
+            kind: JointKind::Hinge,
+            parent: "base".to_string(),
+            child: "arm_link".to_string(),
+            anchor: [0.0, 0.0, -0.2],
+            axis: [0.0, 1.0, 0.0],
+            limit_min: Some(45.0_f64.to_radians()),
+            limit_max: Some((-30.0_f64).to_radians()),
+            initial_q: 60.0_f64.to_radians(),
+            damping: 0.0,
+            stiffness: 0.0,
+            armature: 0.0,
+            kp: None,
+            kd: None,
+            max_torque: None,
+            source_span: None,
+        });
+        let r3 = lint_scene_static(&s3, &cfg);
+        let e003s: Vec<_> = r3
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "PHY-E003")
+            .collect();
+        assert_eq!(
+            e003s.len(),
+            2,
+            "inverted limits and concurrent out-of-bounds q0 must both emit PHY-E003: {e003s:?}"
+        );
+        assert!(e003s.iter().all(|d| d.category == "joint_limit_conflict"
+            && d.entity.as_deref() == Some("elbow")
+            && d.measured.get("limit_min_deg").is_some()
+            && d.measured.get("limit_max_deg").is_some()));
+
+        // 3. PHY-E005 emits world diagnostic with max_cfl AND does not skip joint CFL check
+        let mut s5 = base_scene();
+        s5.world.dt_s = 0.5;
+        s5.world.control_rate_hz = Some(3.0); // also triggers PHY-E007
+        s5.entities.push(box_entity("base", [0.2, 0.2, 0.1], None));
+        s5.entities
+            .push(box_entity("pendulum", [0.05, 0.05, 0.2], Some(0.1)));
+        s5.joints.push(JointSpec {
+            name: "stiff_pivot".to_string(),
+            kind: JointKind::Hinge,
+            parent: "base".to_string(),
+            child: "pendulum".to_string(),
+            anchor: [0.0, 0.0, -0.1],
+            axis: [0.0, 1.0, 0.0],
+            limit_min: Some(-1.5),
+            limit_max: Some(1.5),
+            initial_q: 0.0,
+            damping: 0.0,
+            stiffness: 0.0,
+            armature: 0.0,
+            kp: Some(50000.0),
+            kd: Some(1.0),
+            max_torque: None,
+            source_span: None,
+        });
+        let r5 = lint_scene_static(&s5, &cfg);
+        let e005_world = r5
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "PHY-E005" && d.entity.as_deref() == Some("world"))
+            .expect("PHY-E005 must include entity='world'");
+        assert_eq!(e005_world.category, "numerical_instability");
+        assert!(e005_world.limit.get("max_cfl").is_some());
+        let e005_joint = r5
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "PHY-E005" && d.entity.as_deref() == Some("stiff_pivot"))
+            .expect("PHY-E005 must NOT skip joint CFL check when dt > max_dt_s");
+        assert_eq!(e005_joint.category, "numerical_instability");
+        assert!(e005_joint.limit.get("max_cfl").is_some());
+
+        let e007 = r5
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "PHY-E007")
+            .expect("expected PHY-E007");
+        assert_eq!(e007.category, "control_rate_mismatch");
+        let w005 = r5
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "PHY-W005")
+            .expect("expected PHY-W005");
+        assert_eq!(w005.category, "actuator_overgain");
+
+        // 4. PHY-W003 / PHY-W004 exact manifest categories
+        let mut s_mesh = base_scene();
+        let mut mug = box_entity("mug", [0.1, 0.1, 0.1], Some(0.3));
+        mug.collider.mode = ColliderMode::Hull;
+        mug.mesh_analysis = Some(crate::types::MeshAnalysis {
+            vertex_count: 8,
+            triangle_count: 12,
+            open_boundary_edges: 2,
+            non_manifold_edges: 0,
+            is_watertight: false,
+            has_non_finite: false,
+            mesh_volume_m3: 0.001,
+            single_hull_volume_m3: 0.002,
+            hull_inflation_ratio: 1.0,
+            repaired: true,
+            mass_props: crate::types::MassProperties {
+                volume_m3: 0.001,
+                mass_kg: 0.3,
+                com: [0.0; 3],
+                inertia_com: [[0.001, 0.0, 0.0], [0.0, 0.001, 0.0], [0.0, 0.0, 0.001]],
+                principal_inertia: [0.001, 0.001, 0.001],
+                is_valid: true,
+            },
+            hulls: Vec::new(),
+            cache_hit: false,
+            content_sha256: "test".to_string(),
+        });
+        s_mesh.entities.push(mug);
+        let rm = lint_scene_static(&s_mesh, &cfg);
+        assert_eq!(
+            rm.diagnostics
+                .iter()
+                .find(|d| d.code == "PHY-W003")
+                .unwrap()
+                .category,
+            "concave_hull_distortion"
+        );
+        assert_eq!(
+            rm.diagnostics
+                .iter()
+                .find(|d| d.code == "PHY-W004")
+                .unwrap()
+                .category,
+            "non_watertight_repaired"
+        );
+
+        // 5. P1-2: Sandbox check MUST run even when `mesh` is already loaded in memory
+        let sandbox_dir =
+            std::env::temp_dir().join(format!("actua-lint-sandbox-{}", std::process::id()));
+        let outside_dir =
+            std::env::temp_dir().join(format!("actua-lint-outside-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&sandbox_dir);
+        let _ = std::fs::create_dir_all(&outside_dir);
+        let outside_file = outside_dir.join("escape.stl");
+        std::fs::write(&outside_file, b"solid x\nendsolid x\n").unwrap();
+
+        let mut s_box = base_scene();
+        let mut preloaded = box_entity("preloaded_part", [0.1, 0.1, 0.1], Some(1.0));
+        preloaded.primitive = GeometryPrimitive::Mesh {
+            path: outside_file.to_string_lossy().into_owned(),
+            unit_scale: 1.0,
+            repair: false,
+            mesh: Some(crate::types::TriangleMesh {
+                vertices: vec![
+                    [0.0, 0.0, 0.0],
+                    [1.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                    [0.0, 0.0, 1.0],
+                ],
+                triangles: vec![[0, 1, 2], [0, 1, 3], [1, 2, 3], [2, 0, 3]],
+            }),
+        };
+        s_box.entities.push(preloaded);
+
+        let sandbox_cfg = LintConfig {
+            sandbox_roots: vec![sandbox_dir.clone()],
+            ..Default::default()
+        };
+        let rs = lint_scene_static(&s_box, &sandbox_cfg);
+        assert!(
+            rs.diagnostics
+                .iter()
+                .any(|d| d.code == "PHY-E006" && d.entity.as_deref() == Some("preloaded_part")),
+            "sandbox violation on preloaded mesh must emit PHY-E006: {:?}",
+            rs.diagnostics
+        );
+
+        let _ = std::fs::remove_dir_all(&sandbox_dir);
+        let _ = std::fs::remove_dir_all(&outside_dir);
     }
 }

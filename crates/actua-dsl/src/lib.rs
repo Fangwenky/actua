@@ -242,4 +242,187 @@ b = box(0.1m, 0.1m, 0.1m) | rot(ry=1.5707963267948966rad)
             );
         }
     }
+
+    #[test]
+    fn binary_expression_non_si_units_do_not_double_convert() {
+        let dsl = r#"
+world {
+  dt: 2ms + 3ms
+}
+p1 = box(10mm + 20mm, 2cm + 30mm, 1in + 1in)
+  | mass(500g + 250g)
+  | at(2 * 15mm, 100mm - 40mm, 0.5m)
+"#;
+        let scene = compile_dsl(dsl, &CompileOptions::default()).unwrap();
+        assert!(
+            (scene.world.dt_s - 0.005).abs() < 1e-12,
+            "2ms + 3ms must be 0.005s, got {}",
+            scene.world.dt_s
+        );
+        let p1 = scene.find_entity("p1").unwrap();
+        match p1.primitive {
+            actua_kernel::GeometryPrimitive::Box { size } => {
+                assert!(
+                    (size[0] - 0.03).abs() < 1e-12,
+                    "10mm + 20mm must be 0.03m, got {}",
+                    size[0]
+                );
+                assert!(
+                    (size[1] - 0.05).abs() < 1e-12,
+                    "2cm + 30mm must be 0.05m, got {}",
+                    size[1]
+                );
+                assert!(
+                    (size[2] - 0.0508).abs() < 1e-12,
+                    "1in + 1in must be 0.0508m, got {}",
+                    size[2]
+                );
+            }
+            _ => panic!("expected box"),
+        }
+        assert!(
+            (p1.mass_override.unwrap() - 0.75).abs() < 1e-12,
+            "500g + 250g must be 0.75kg, got {:?}",
+            p1.mass_override
+        );
+        assert!((p1.pose.pos[0] - 0.03).abs() < 1e-12);
+        assert!((p1.pose.pos[1] - 0.06).abs() < 1e-12);
+    }
+
+    #[test]
+    fn joint_accepts_singular_limit_and_resolves_anchor_into_child_local_pos() {
+        let dsl = r#"
+floor = plane() | mat("concrete")
+base = box(0.30m, 0.30m, 0.10m) | static | on(floor.top, at=(0, 0))
+arm_link = box(0.08m, 0.08m, 0.40m) | mass(1.2kg) | on(base.top, at=(0, 0))
+joint elbow: hinge(base.top, arm_link.bottom, axis=(0, 1, 0), limit=(45deg, -30deg), q0=60deg)
+"#;
+        let scene = compile_dsl(dsl, &CompileOptions::default()).unwrap();
+        assert_eq!(scene.joints.len(), 1);
+        let j = &scene.joints[0];
+        assert_eq!(j.name, "elbow");
+        assert!((j.limit_min.unwrap() - 45.0_f64.to_radians()).abs() < 1e-9);
+        assert!((j.limit_max.unwrap() - (-30.0_f64).to_radians()).abs() < 1e-9);
+        assert!((j.initial_q - 60.0_f64.to_radians()).abs() < 1e-9);
+        // arm_link.bottom in arm_link local frame is (0, 0, -0.20)
+        assert!((j.anchor[0]).abs() < 1e-9);
+        assert!((j.anchor[1]).abs() < 1e-9);
+        assert!(
+            (j.anchor[2] - (-0.20)).abs() < 1e-9,
+            "expected local anchor z=-0.20, got {:?}",
+            j.anchor
+        );
+    }
+
+    #[test]
+    fn mesh_sandbox_enforced_before_loading_from_disk() {
+        let pid = std::process::id();
+        let root_dir = std::env::temp_dir().join(format!("actua-dsl-sandbox-in-{pid}"));
+        let outside_dir = std::env::temp_dir().join(format!("actua-dsl-sandbox-out-{pid}"));
+        let _ = std::fs::remove_dir_all(&root_dir);
+        let _ = std::fs::remove_dir_all(&outside_dir);
+        std::fs::create_dir_all(&root_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let stl_text = "\
+solid tetra
+  facet normal 0 0 -1
+    outer loop
+      vertex 0 0 0
+      vertex 1 0 0
+      vertex 0 1 0
+    endloop
+  endfacet
+  facet normal 0 -1 0
+    outer loop
+      vertex 0 0 0
+      vertex 0 0 1
+      vertex 1 0 0
+    endloop
+  endfacet
+  facet normal -1 0 0
+    outer loop
+      vertex 0 0 0
+      vertex 0 1 0
+      vertex 0 0 1
+    endloop
+  endfacet
+  facet normal 1 1 1
+    outer loop
+      vertex 1 0 0
+      vertex 0 0 1
+      vertex 0 1 0
+    endloop
+  endfacet
+endsolid tetra
+";
+        let in_file = root_dir.join("ok.stl");
+        let out_file = outside_dir.join("secret.stl");
+        std::fs::write(&in_file, stl_text).unwrap();
+        std::fs::write(&out_file, stl_text).unwrap();
+
+        // Attempt to load mesh outside sandbox with load_meshes=true -> MUST NOT load
+        let dsl_out = format!(
+            "part = mesh(\"{}\", unit=\"m\") | at(0, 0, 0.5m)\n",
+            out_file.to_string_lossy()
+        );
+        let opts = CompileOptions {
+            sandbox_roots: vec![root_dir.clone()],
+            cache_dir: Some(root_dir.join(".actua-cache")),
+            load_meshes: true,
+            ..Default::default()
+        };
+        let scene_out = compile_dsl(&dsl_out, &opts).unwrap();
+        let part_out = scene_out.find_entity("part").unwrap();
+        assert!(
+            part_out.mesh_analysis.is_none(),
+            "outside-sandbox mesh must NOT be loaded or analyzed"
+        );
+        if let actua_kernel::GeometryPrimitive::Mesh { ref mesh, .. } = part_out.primitive {
+            assert!(mesh.is_none(), "outside-sandbox mesh must remain None");
+        } else {
+            panic!("expected Mesh primitive");
+        }
+        let lint_out = actua_kernel::lint_scene_static(
+            &scene_out,
+            &actua_kernel::LintConfig {
+                sandbox_roots: vec![root_dir.clone()],
+                ..Default::default()
+            },
+        );
+        assert!(lint_out.error_codes().contains(&"PHY-E006"));
+
+        // Mesh inside sandbox loads cleanly
+        let dsl_in = format!(
+            "part = mesh(\"{}\", unit=\"m\") | at(0, 0, 0.5m)\n",
+            in_file.to_string_lossy()
+        );
+        let scene_in = compile_dsl(&dsl_in, &opts).unwrap();
+        let part_in = scene_in.find_entity("part").unwrap();
+        assert!(part_in.mesh_analysis.is_some());
+
+        let _ = std::fs::remove_dir_all(&root_dir);
+        let _ = std::fs::remove_dir_all(&outside_dir);
+    }
+
+    #[test]
+    fn lexer_handles_multibyte_utf8_escape_and_parser_guards_recursion_depth() {
+        // P2-1: backslash followed by multi-byte UTF-8 character must not panic
+        let dsl = "box_a = box(1m, 1m, 1m) | mat(\"caf\\é\\中\")\n";
+        let scene = compile_dsl(dsl, &CompileOptions::default()).unwrap();
+        assert_eq!(scene.find_entity("box_a").unwrap().material.name, "café中");
+
+        // P2-2: deeply nested parens and unary chains return clean ParseError instead of stack overflow
+        let deep_parens = format!("param x = {}1{}\n", "(".repeat(300), ")".repeat(300));
+        assert!(
+            matches!(parse_dsl(&deep_parens), Err(ParseError::Syntax { .. })),
+            "deeply nested parens must return ParseError::Syntax"
+        );
+
+        let deep_unary = format!("param x = {}1\n", "-".repeat(300));
+        assert!(
+            matches!(parse_dsl(&deep_unary), Err(ParseError::Syntax { .. })),
+            "deeply nested unary ops must return ParseError::Syntax"
+        );
+    }
 }

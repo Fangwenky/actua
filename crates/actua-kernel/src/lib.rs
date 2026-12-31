@@ -12,15 +12,15 @@ pub mod types;
 pub use assets::{
     analyze_manifold, compute_convex_hull, compute_mass_properties, compute_mesh_cache_key,
     decompose_convex, load_mesh_bytes, load_mesh_file, repair_mesh, AssetCache, AssetError,
-    MeshFormat,
+    MeshFormat, MAX_MESH_TRIANGLES, MAX_MESH_VERTICES,
 };
 pub use kernel::{
     BodyState, ContactRecord, EnergySnapshot, EntityHandle, KernelError, KernelProvenance,
     Perturbation, SimKernel, SimStateBlob, StructuralOp,
 };
 pub use lint::{
-    is_valid_principal_inertia, lint_scene_static, lint_zero_step_kernel, DefineOutcome,
-    LintConfig, LintReport, TransactionalWorld,
+    is_path_within_sandbox, is_valid_principal_inertia, lint_scene_static, lint_zero_step_kernel,
+    DefineOutcome, LintConfig, LintReport, TransactionalWorld,
 };
 pub use types::{
     ActuatorSpec, AnchorFrame, CameraSpec, ColliderMode, ColliderSpec, ConvexHullMesh, Diagnostic,

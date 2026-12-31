@@ -99,15 +99,16 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
                     } else if c == '\\' && i + 1 < len {
                         i += 1;
                         col += 1;
-                        let esc = bytes[i] as char;
+                        let esc = src[i..].chars().next().unwrap();
                         match esc {
                             'n' => s.push('\n'),
                             't' => s.push('\t'),
+                            'r' => s.push('\r'),
                             '"' => s.push('"'),
                             '\\' => s.push('\\'),
                             other => s.push(other),
                         }
-                        i += 1;
+                        i += esc.len_utf8();
                         col += 1;
                     } else if c == '\n' {
                         return Err(LexError {
@@ -414,11 +415,12 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
                     span,
                 });
             }
-            other => {
+            _ => {
+                let unexpected = src[i..].chars().next().unwrap_or(ch);
                 return Err(LexError {
                     line,
                     col,
-                    message: format!("unexpected character '{other}'"),
+                    message: format!("unexpected character '{unexpected}'"),
                 });
             }
         }

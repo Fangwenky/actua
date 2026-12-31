@@ -18,6 +18,8 @@ pub type BranchName = String;
 
 /// Frozen default handoff blending window from `docs/alignment.md` (200 ms, configurable 100-500 ms).
 pub const DEFAULT_HANDOFF_BLENDING_MS: f64 = 200.0;
+pub const MIN_HANDOFF_BLENDING_MS: f64 = 100.0;
+pub const MAX_HANDOFF_BLENDING_MS: f64 = 500.0;
 
 /// Immutable compiled scene root shared CoW across timeline branches.
 #[derive(Debug, Clone)]
@@ -132,6 +134,153 @@ impl ArbiterState {
             reset_action_chunk: true,
         }
     }
+
+    /// Construct a `HandoffBlending` state clamping duration into `[100, 500] ms` with `reset_action_chunk = true`.
+    pub fn handoff_blending(duration_ms: f64) -> Self {
+        let clamped = if duration_ms.is_finite() && duration_ms > 0.0 {
+            duration_ms.clamp(MIN_HANDOFF_BLENDING_MS, MAX_HANDOFF_BLENDING_MS)
+        } else {
+            DEFAULT_HANDOFF_BLENDING_MS
+        };
+        Self::HandoffBlending {
+            remaining_ms: clamped,
+            total_ms: clamped,
+            reset_action_chunk: true,
+        }
+    }
+
+    /// Validate and perform a legal control-arbitration state transition.
+    ///
+    /// Enforces:
+    /// - `FaultEstop` may only transition to `Idle`, `HumanPausedEdit`, or `FaultEstop`
+    ///   (explicitly rejects `FaultEstop -> PolicyAutonomous`, `HumanTakeover`, `HandoffBlending`, etc.).
+    /// - Returning from `HumanTakeover` to policy control must pass through `HandoffBlending`.
+    /// - Entering `HandoffBlending` strictly requires `reset_action_chunk == true` and clamps
+    ///   blend duration to `[100, 500] ms`.
+    pub fn transition(
+        self,
+        target: ArbiterState,
+        event_reset_action_chunk: bool,
+    ) -> Result<ArbiterState, String> {
+        let allowed = match (self, target) {
+            // Emergency stop is always reachable from any state.
+            (_, ArbiterState::FaultEstop) => true,
+            // FaultEstop must be explicitly cleared to Idle or HumanPausedEdit first.
+            (ArbiterState::FaultEstop, ArbiterState::Idle | ArbiterState::HumanPausedEdit) => true,
+            (ArbiterState::FaultEstop, _) => false,
+
+            // Idle transitions
+            (
+                ArbiterState::Idle,
+                ArbiterState::Idle
+                | ArbiterState::PolicyAutonomous
+                | ArbiterState::HumanPausedEdit
+                | ArbiterState::HumanTakeover,
+            ) => true,
+            (ArbiterState::Idle, _) => false,
+
+            // PolicyAutonomous transitions
+            (
+                ArbiterState::PolicyAutonomous,
+                ArbiterState::PolicyAutonomous
+                | ArbiterState::PolicyUnderPerturbation
+                | ArbiterState::HumanPausedEdit
+                | ArbiterState::HumanTakeover
+                | ArbiterState::Idle,
+            ) => true,
+            (ArbiterState::PolicyAutonomous, _) => false,
+
+            // PolicyUnderPerturbation transitions
+            (
+                ArbiterState::PolicyUnderPerturbation,
+                ArbiterState::PolicyUnderPerturbation
+                | ArbiterState::PolicyAutonomous
+                | ArbiterState::HumanPausedEdit
+                | ArbiterState::HumanTakeover
+                | ArbiterState::Idle,
+            ) => true,
+            (ArbiterState::PolicyUnderPerturbation, _) => false,
+
+            // HumanPausedEdit transitions
+            (
+                ArbiterState::HumanPausedEdit,
+                ArbiterState::HumanPausedEdit
+                | ArbiterState::Idle
+                | ArbiterState::HumanTakeover
+                | ArbiterState::HandoffBlending { .. }
+                | ArbiterState::PolicyAutonomous,
+            ) => true,
+            (ArbiterState::HumanPausedEdit, _) => false,
+
+            // HumanTakeover must blend via HandoffBlending before PolicyAutonomous
+            (
+                ArbiterState::HumanTakeover,
+                ArbiterState::HumanTakeover
+                | ArbiterState::HumanPausedEdit
+                | ArbiterState::HandoffBlending { .. }
+                | ArbiterState::Idle,
+            ) => true,
+            (ArbiterState::HumanTakeover, _) => false,
+
+            // HandoffBlending transitions
+            (
+                ArbiterState::HandoffBlending { .. },
+                ArbiterState::HandoffBlending { .. }
+                | ArbiterState::PolicyAutonomous
+                | ArbiterState::HumanTakeover
+                | ArbiterState::HumanPausedEdit
+                | ArbiterState::Idle,
+            ) => true,
+            (ArbiterState::HandoffBlending { .. }, _) => false,
+        };
+
+        if !allowed {
+            return Err(format!(
+                "illegal arbiter transition from {:?} to {:?}",
+                self, target
+            ));
+        }
+
+        if let ArbiterState::HandoffBlending {
+            remaining_ms,
+            total_ms,
+            reset_action_chunk: state_reset,
+        } = target
+        {
+            if !event_reset_action_chunk || !state_reset {
+                return Err(
+                    "HandoffBlending strictly requires reset_action_chunk == true".to_string(),
+                );
+            }
+            let clamped_total = if total_ms.is_finite() && total_ms > 0.0 {
+                total_ms.clamp(MIN_HANDOFF_BLENDING_MS, MAX_HANDOFF_BLENDING_MS)
+            } else {
+                DEFAULT_HANDOFF_BLENDING_MS
+            };
+            let clamped_rem = if remaining_ms.is_finite() && remaining_ms > 0.0 {
+                remaining_ms.clamp(MIN_HANDOFF_BLENDING_MS, clamped_total)
+            } else {
+                clamped_total
+            };
+            return Ok(ArbiterState::HandoffBlending {
+                remaining_ms: clamped_rem,
+                total_ms: clamped_total,
+                reset_action_chunk: true,
+            });
+        }
+
+        Ok(target)
+    }
+
+    /// Advance `HandoffBlending` countdown by `dt_ms`; transitions to `PolicyAutonomous` at `<= 0`.
+    pub fn step_countdown(&mut self, dt_ms: f64) {
+        if let ArbiterState::HandoffBlending { remaining_ms, .. } = self {
+            *remaining_ms -= dt_ms;
+            if *remaining_ms <= 1e-9 {
+                *self = ArbiterState::PolicyAutonomous;
+            }
+        }
+    }
 }
 
 /// Compact node-level physical metrics digest used for fast A/B branch comparison.
@@ -182,4 +331,10 @@ pub struct KeyframeSnapshot {
     pub rng_state: [u8; 32],
     pub arbiter_state: ArbiterState,
     pub event_aggregator_state: AggregatorState,
+    /// Active finite-duration wrenches keyed by entity name -> step at which to clear.
+    pub active_wrenches: BTreeMap<String, u64>,
+    /// Persistent model-level geom friction overrides applied on this branch up to `step`.
+    pub friction_overrides: BTreeMap<String, [f64; 3]>,
+    /// Persistent model-level body mass overrides applied on this branch up to `step`.
+    pub mass_overrides: BTreeMap<String, f64>,
 }

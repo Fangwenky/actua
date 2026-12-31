@@ -15,6 +15,6 @@ pub use aggregator::{
 pub use model::{
     ActorKind, ArbiterState, BranchName, CompiledRoot, InterventionEvent, InterventionKind,
     InterventionPayload, KeyframeSnapshot, MetricsDigest, NodeId, TimelineNode,
-    DEFAULT_HANDOFF_BLENDING_MS,
+    DEFAULT_HANDOFF_BLENDING_MS, MAX_HANDOFF_BLENDING_MS, MIN_HANDOFF_BLENDING_MS,
 };
 pub use store::{replay_from_root, BranchComparison, ReplayResult, TimelineError, TimelineStore};

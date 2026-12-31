@@ -23,18 +23,40 @@ pub enum ParseError {
     },
 }
 
+/// Maximum expression / container nesting depth permitted by the recursive-descent parser.
+pub const MAX_PARSE_DEPTH: usize = 128;
+
 pub fn parse_dsl(src: &str) -> Result<Program, ParseError> {
     let tokens = tokenize(src)?;
-    let mut parser = Parser { tokens, pos: 0 };
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+    };
     parser.parse_program()
 }
 
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
+    fn with_depth<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, ParseError>,
+    ) -> Result<T, ParseError> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            return self.err(format!(
+                "expression nesting depth exceeded maximum limit ({MAX_PARSE_DEPTH})"
+            ));
+        }
+        self.depth += 1;
+        let res = f(self);
+        self.depth -= 1;
+        res
+    }
     fn peek(&self) -> &Token {
         self.tokens
             .get(self.pos)
@@ -326,7 +348,7 @@ impl Parser {
     }
 
     fn parse_expr(&mut self) -> Result<Expr, ParseError> {
-        self.parse_or()
+        self.with_depth(|p| p.parse_or())
     }
 
     fn parse_or(&mut self) -> Result<Expr, ParseError> {
@@ -420,10 +442,10 @@ impl Parser {
     }
 
     fn parse_unary(&mut self) -> Result<Expr, ParseError> {
-        match self.peek().kind {
+        self.with_depth(|p| match p.peek().kind {
             TokenKind::Minus => {
-                self.bump();
-                let inner = self.parse_unary()?;
+                p.bump();
+                let inner = p.parse_unary()?;
                 match inner {
                     Expr::Number { value, unit } => Ok(Expr::Number {
                         value: -value,
@@ -433,11 +455,11 @@ impl Parser {
                 }
             }
             TokenKind::Plus => {
-                self.bump();
-                self.parse_unary()
+                p.bump();
+                p.parse_unary()
             }
-            _ => self.parse_primary(),
-        }
+            _ => p.parse_primary(),
+        })
     }
 
     fn parse_primary(&mut self) -> Result<Expr, ParseError> {

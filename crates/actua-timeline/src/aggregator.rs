@@ -73,12 +73,167 @@ pub struct ObserveSummary {
 }
 
 impl ObserveSummary {
-    /// Deterministic SHA-256 hash of canonical JSON telemetry for determinism verification.
+    /// Deterministic SHA-256 hash of canonical summary telemetry for determinism verification.
+    ///
+    /// Handles `NaN`, `+Inf`, and `-Inf` cleanly via explicit canonical encoding instead of
+    /// relying on `serde_json` (which fails on non-finite floats).
     pub fn sha256(&self) -> [u8; 32] {
-        let json = serde_json::to_vec(self).unwrap_or_default();
         let mut h = Sha256::new();
-        h.update(&json);
+        h.update(b"actua-observe-summary-v2:");
+        hash_str(&mut h, &self.branch);
+        hash_str(&mut h, &self.node_id);
+        hash_f64(&mut h, self.window_s[0]);
+        hash_f64(&mut h, self.window_s[1]);
+
+        h.update((self.event_timeline.len() as u64).to_le_bytes());
+        for ev in &self.event_timeline {
+            match ev {
+                PhysicalEvent::ContactStart {
+                    t_s,
+                    pair,
+                    normal_n,
+                } => {
+                    h.update([1u8]);
+                    hash_f64(&mut h, *t_s);
+                    hash_str(&mut h, &pair[0]);
+                    hash_str(&mut h, &pair[1]);
+                    hash_f64(&mut h, *normal_n);
+                }
+                PhysicalEvent::ContactLost { t_s, pair } => {
+                    h.update([2u8]);
+                    hash_f64(&mut h, *t_s);
+                    hash_str(&mut h, &pair[0]);
+                    hash_str(&mut h, &pair[1]);
+                }
+                PhysicalEvent::Impact {
+                    t_s,
+                    pair,
+                    peak_force_n,
+                    impulse_ns,
+                    bounces,
+                } => {
+                    h.update([3u8]);
+                    hash_f64(&mut h, *t_s);
+                    hash_str(&mut h, &pair[0]);
+                    hash_str(&mut h, &pair[1]);
+                    hash_f64(&mut h, *peak_force_n);
+                    hash_f64(&mut h, *impulse_ns);
+                    h.update(bounces.to_le_bytes());
+                }
+            }
+        }
+
+        match &self.max_contact_force_n {
+            Some(peak) => {
+                h.update([1u8]);
+                hash_f64(&mut h, peak.value);
+                hash_f64(&mut h, peak.t_s);
+                hash_str(&mut h, &peak.pair[0]);
+                hash_str(&mut h, &peak.pair[1]);
+            }
+            None => h.update([0u8]),
+        }
+
+        hash_f64(&mut h, self.energy_and_health.e_initial_j);
+        hash_f64(&mut h, self.energy_and_health.e_final_j);
+        hash_f64(&mut h, self.energy_and_health.dissipated_j);
+        hash_f64(&mut h, self.energy_and_health.energy_drift_pct);
+        hash_f64(&mut h, self.energy_and_health.max_penetration_mm);
+        h.update(self.energy_and_health.solver_iters_max.to_le_bytes());
+
+        match self.settling_time_s {
+            Some(t) => {
+                h.update([1u8]);
+                hash_f64(&mut h, t);
+            }
+            None => h.update([0u8]),
+        }
+
+        h.update((self.final_states.len() as u64).to_le_bytes());
+        for (name, st) in &self.final_states {
+            hash_str(&mut h, name);
+            for coord in st.pos {
+                hash_f64(&mut h, coord);
+            }
+            hash_f64(&mut h, st.speed_mps);
+            hash_f64(&mut h, st.upright_deg);
+            hash_f64(&mut h, st.max_displacement_m);
+        }
+
         h.finalize().into()
+    }
+
+    /// Build a compact `ObserveSummary` directly from a persisted `MetricsDigest`
+    /// (used as a fallback if a keyframe snapshot has been evicted and no kernel is provided).
+    pub fn from_metrics_digest(
+        branch: &str,
+        node_id: u64,
+        end_t_s: f64,
+        digest: &MetricsDigest,
+    ) -> Self {
+        let mut final_states = BTreeMap::new();
+        for (name, &pos) in &digest.final_positions {
+            final_states.insert(
+                name.clone(),
+                EntityFinalSummary {
+                    pos,
+                    speed_mps: digest.final_speeds.get(name).copied().unwrap_or(0.0),
+                    upright_deg: digest.upright_angles_deg.get(name).copied().unwrap_or(0.0),
+                    max_displacement_m: digest
+                        .max_displacements_m
+                        .get(name)
+                        .copied()
+                        .unwrap_or(0.0),
+                },
+            );
+        }
+        let max_contact_force_n = digest
+            .max_contact_pair
+            .as_ref()
+            .map(|pair| ContactForcePeak {
+                value: digest.max_contact_force_n,
+                t_s: digest.max_contact_force_t_s.unwrap_or(end_t_s),
+                pair: [pair.0.clone(), pair.1.clone()],
+            });
+        Self {
+            branch: branch.to_string(),
+            node_id: format!("n_{node_id:04}"),
+            window_s: [0.0, end_t_s],
+            event_timeline: Vec::new(),
+            max_contact_force_n,
+            energy_and_health: EnergyHealthSummary {
+                e_initial_j: digest.e_initial_j,
+                e_final_j: digest.e_final_j,
+                dissipated_j: digest.dissipated_j,
+                energy_drift_pct: digest.energy_drift_pct,
+                max_penetration_mm: digest.max_penetration_mm,
+                solver_iters_max: digest.solver_iters_max,
+            },
+            settling_time_s: digest.settling_time_s,
+            final_states,
+        }
+    }
+}
+
+fn hash_str(h: &mut Sha256, s: &str) {
+    h.update((s.len() as u64).to_le_bytes());
+    h.update(s.as_bytes());
+}
+
+fn hash_f64(h: &mut Sha256, v: f64) {
+    if v.is_nan() {
+        h.update([0x01u8]);
+    } else if v.is_infinite() {
+        if v.is_sign_positive() {
+            h.update([0x02u8]);
+        } else {
+            h.update([0x03u8]);
+        }
+    } else {
+        h.update([0x00u8]);
+        // Normalize -0.0 to +0.0 for canonical hashing.
+        let canonical = if v == 0.0 { 0.0f64 } else { v };
+        h.update(canonical.to_bits().to_le_bytes());
     }
 }
 

@@ -23,7 +23,7 @@ use actua_mujoco_sys as sys;
 use glam::{DQuat, DVec3};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::ffi::{CStr, CString};
+use std::ffi::{c_char, CStr, CString};
 use std::ptr;
 
 /// Native MuJoCo 4.2.x simulation kernel.
@@ -53,6 +53,16 @@ pub struct MuJoCoKernel {
     act_name_to_handle: HashMap<String, EntityHandle>,
     act_handle_to_name: HashMap<EntityHandle, String>,
     act_handle_to_id: HashMap<EntityHandle, i32>,
+
+    eq_name_to_handle: HashMap<String, EntityHandle>,
+    eq_handle_to_name: HashMap<EntityHandle, String>,
+    eq_handle_to_id: HashMap<EntityHandle, i32>,
+
+    // Baseline compiled model parameters for exact cross-branch restoration (P0-5)
+    baseline_geom_friction: Vec<f64>,
+    baseline_body_mass: Vec<f64>,
+    baseline_body_inertia: Vec<f64>,
+    model_params_dirty: bool,
 }
 
 // Safety: MuJoCoKernel exclusively owns its mjSpec/mjModel/mjData/mjVFS pointers.
@@ -98,7 +108,7 @@ impl MuJoCoKernel {
 
         unsafe {
             let vfs = sys::actua_mj_vfs_create();
-            let mut err_buf = [0i8; 2048];
+            let mut err_buf = [0 as c_char; 2048];
             let spec = sys::mj_parseXMLString(
                 c_xml.as_ptr(),
                 vfs,
@@ -157,8 +167,16 @@ impl MuJoCoKernel {
                 act_name_to_handle: HashMap::new(),
                 act_handle_to_name: HashMap::new(),
                 act_handle_to_id: HashMap::new(),
+                eq_name_to_handle: HashMap::new(),
+                eq_handle_to_name: HashMap::new(),
+                eq_handle_to_id: HashMap::new(),
+                baseline_geom_friction: Vec::new(),
+                baseline_body_mass: Vec::new(),
+                baseline_body_inertia: Vec::new(),
+                model_params_dirty: false,
             };
             kernel.rebuild_name_tables();
+            kernel.capture_baseline_model_params();
             Ok(kernel)
         }
     }
@@ -252,6 +270,92 @@ impl MuJoCoKernel {
                 };
                 self.act_handle_to_id.insert(handle, id as i32);
             }
+
+            let neq = sys::actua_mj_model_neq(self.model) as usize;
+            self.eq_handle_to_id.clear();
+            for id in 0..neq {
+                let ptr = sys::mj_id2name(self.model, sys::mjOBJ_EQUALITY, id as i32);
+                let name = if ptr.is_null() {
+                    format!("eq_{id}")
+                } else {
+                    CStr::from_ptr(ptr).to_string_lossy().into_owned()
+                };
+                let handle = if let Some(&h) = self.eq_name_to_handle.get(&name) {
+                    h
+                } else {
+                    let h = self.alloc_handle();
+                    self.eq_name_to_handle.insert(name.clone(), h);
+                    self.eq_handle_to_name.insert(h, name.clone());
+                    h
+                };
+                self.eq_handle_to_id.insert(handle, id as i32);
+            }
+        }
+    }
+
+    fn capture_baseline_model_params(&mut self) {
+        unsafe {
+            let ngeom = sys::actua_mj_model_ngeom(self.model).max(0) as usize;
+            let nbody = sys::actua_mj_model_nbody(self.model).max(0) as usize;
+            self.baseline_geom_friction = if ngeom > 0 {
+                std::slice::from_raw_parts(sys::actua_mj_model_geom_friction(self.model), ngeom * 3)
+                    .to_vec()
+            } else {
+                Vec::new()
+            };
+            self.baseline_body_mass = if nbody > 0 {
+                std::slice::from_raw_parts(sys::actua_mj_model_body_mass(self.model), nbody)
+                    .to_vec()
+            } else {
+                Vec::new()
+            };
+            self.baseline_body_inertia = if nbody > 0 {
+                std::slice::from_raw_parts(sys::actua_mj_model_body_inertia(self.model), nbody * 3)
+                    .to_vec()
+            } else {
+                Vec::new()
+            };
+            self.model_params_dirty = false;
+        }
+    }
+
+    fn to_mjcf_xml_with_initial_cap(&self, initial_cap: usize) -> Result<String, KernelError> {
+        const MAX_XML_BYTES: usize = 64 * 1024 * 1024;
+        unsafe {
+            let mut cap = initial_cap.max(64);
+            let mut err_buf = [0 as c_char; 1024];
+            for _ in 0..4 {
+                let mut xml_buf = vec![0 as c_char; cap];
+                let rc = sys::mj_saveXMLString(
+                    self.spec,
+                    xml_buf.as_mut_ptr(),
+                    xml_buf.len() as i32,
+                    err_buf.as_mut_ptr(),
+                    err_buf.len() as i32,
+                );
+                if rc == 0 {
+                    return Ok(CStr::from_ptr(xml_buf.as_ptr())
+                        .to_string_lossy()
+                        .into_owned());
+                }
+                if rc > 0 {
+                    let needed = (rc as usize).saturating_add(1);
+                    if needed > MAX_XML_BYTES {
+                        return Err(KernelError::Backend(format!(
+                            "mj_saveXMLString required buffer {needed} exceeds limit {MAX_XML_BYTES}"
+                        )));
+                    }
+                    cap = needed.max(cap.saturating_mul(2));
+                    continue;
+                }
+                let msg = CStr::from_ptr(err_buf.as_ptr())
+                    .to_string_lossy()
+                    .into_owned();
+                return Err(KernelError::Backend(format!("mj_saveXMLString: {msg}")));
+            }
+            Err(KernelError::Backend(
+                "mj_saveXMLString did not fit after buffer retries".to_string(),
+            ))
         }
     }
 
@@ -392,6 +496,59 @@ impl SimKernel for MuJoCoKernel {
             .copied()
     }
 
+    fn resolve_equality(&self, name: &str) -> Option<EntityHandle> {
+        self.eq_name_to_handle.get(name).copied()
+    }
+
+    fn reset_model_params(&mut self, _baseline: &SceneSpec) -> Result<(), KernelError> {
+        if !self.model_params_dirty {
+            return Ok(());
+        }
+        unsafe {
+            let ngeom = sys::actua_mj_model_ngeom(self.model).max(0) as usize;
+            let nbody = sys::actua_mj_model_nbody(self.model).max(0) as usize;
+            if ngeom > 0 && self.baseline_geom_friction.len() == ngeom * 3 {
+                let dst = std::slice::from_raw_parts_mut(
+                    sys::actua_mj_model_geom_friction(self.model),
+                    ngeom * 3,
+                );
+                dst.copy_from_slice(&self.baseline_geom_friction);
+            }
+            let mut mass_changed = false;
+            if nbody > 0 && self.baseline_body_mass.len() == nbody {
+                let dst = std::slice::from_raw_parts_mut(
+                    sys::actua_mj_model_body_mass(self.model),
+                    nbody,
+                );
+                if dst != self.baseline_body_mass.as_slice() {
+                    dst.copy_from_slice(&self.baseline_body_mass);
+                    mass_changed = true;
+                }
+            }
+            if nbody > 0 && self.baseline_body_inertia.len() == nbody * 3 {
+                let dst = std::slice::from_raw_parts_mut(
+                    sys::actua_mj_model_body_inertia(self.model),
+                    nbody * 3,
+                );
+                if dst != self.baseline_body_inertia.as_slice() {
+                    dst.copy_from_slice(&self.baseline_body_inertia);
+                    mass_changed = true;
+                }
+            }
+            if mass_changed {
+                let sig = sys::mjSTATE_INTEGRATION;
+                let len = sys::mj_stateSize(self.model, sig).max(0) as usize;
+                let mut saved = vec![0.0f64; len];
+                sys::mj_getState(self.model, self.data, saved.as_mut_ptr(), sig);
+                sys::mj_setConst(self.model, self.data);
+                sys::mj_setState(self.model, self.data, saved.as_ptr(), sig);
+                sys::mj_forward(self.model, self.data);
+            }
+            self.model_params_dirty = false;
+        }
+        Ok(())
+    }
+
     #[inline]
     fn apply_perturbation(&mut self, perturbation: &Perturbation) -> Result<(), KernelError> {
         match perturbation {
@@ -438,6 +595,7 @@ impl SimKernel for MuJoCoKernel {
                     *base.add(1) = friction[1];
                     *base.add(2) = friction[2];
                 }
+                self.model_params_dirty = true;
             }
             Perturbation::SetBodyMass { body, mass_kg } => {
                 if !mass_kg.is_finite() || *mass_kg <= 0.0 {
@@ -450,6 +608,11 @@ impl SimKernel for MuJoCoKernel {
                     .get(body)
                     .ok_or_else(|| KernelError::InvalidHandle(format!("body {body:?}")))?;
                 unsafe {
+                    let sig = sys::mjSTATE_INTEGRATION;
+                    let len = sys::mj_stateSize(self.model, sig).max(0) as usize;
+                    let mut saved = vec![0.0f64; len];
+                    sys::mj_getState(self.model, self.data, saved.as_mut_ptr(), sig);
+
                     let mass_ptr = sys::actua_mj_model_body_mass(self.model).add(bid as usize);
                     let old_mass = *mass_ptr;
                     let scale = if old_mass > 1e-12 {
@@ -464,7 +627,10 @@ impl SimKernel for MuJoCoKernel {
                     *inert_ptr.add(1) *= scale;
                     *inert_ptr.add(2) *= scale;
                     sys::mj_setConst(self.model, self.data);
+                    sys::mj_setState(self.model, self.data, saved.as_ptr(), sig);
+                    sys::mj_forward(self.model, self.data);
                 }
+                self.model_params_dirty = true;
             }
             Perturbation::SetBodyPose { body, pos, quat } => {
                 let &bid = self
@@ -508,17 +674,23 @@ impl SimKernel for MuJoCoKernel {
                     *qvel.add(5) = ang_vel[2];
                 }
             }
-            Perturbation::SetEqualityActive { equality, active } => unsafe {
-                let ok = sys::actua_mj_data_set_eq_active(
-                    self.data,
-                    self.model,
-                    equality.0 as i32,
-                    i32::from(*active),
-                );
-                if ok == 0 {
-                    return Err(KernelError::InvalidHandle(format!("equality {equality:?}")));
+            Perturbation::SetEqualityActive { equality, active } => {
+                let &eq_id = self
+                    .eq_handle_to_id
+                    .get(equality)
+                    .ok_or_else(|| KernelError::InvalidHandle(format!("equality {equality:?}")))?;
+                unsafe {
+                    let ok = sys::actua_mj_data_set_eq_active(
+                        self.data,
+                        self.model,
+                        eq_id,
+                        i32::from(*active),
+                    );
+                    if ok == 0 {
+                        return Err(KernelError::InvalidHandle(format!("equality {equality:?}")));
+                    }
                 }
-            },
+            }
             Perturbation::SetControl { actuator, value } => {
                 let &aid = self
                     .act_handle_to_id
@@ -533,11 +705,171 @@ impl SimKernel for MuJoCoKernel {
     }
 
     fn apply_structural_edit(&mut self, op: StructuralOp) -> Result<(), KernelError> {
+        // Phase 1: Validate all arguments and primitives BEFORE mutating spec or scene.
+        enum ValidatedOp {
+            AddEntity {
+                entity: Box<actua_kernel::EntitySpec>,
+                bname: CString,
+                jname: Option<CString>,
+                gname: CString,
+                gtype: i32,
+                size: [f64; 3],
+                friction: [f64; 3],
+            },
+            RemoveEntity {
+                name: String,
+                cname: CString,
+            },
+            UpdateGeomSize {
+                gname: String,
+                cname: CString,
+                size: [f64; 3],
+            },
+        }
+
+        let validated = match op {
+            StructuralOp::AddEntity(entity) => {
+                if entity.name.is_empty() || entity.name == "world" {
+                    return Err(KernelError::Recompile(format!(
+                        "invalid entity name '{}'",
+                        entity.name
+                    )));
+                }
+                if self.body_name_to_handle.contains_key(&entity.name) {
+                    return Err(KernelError::Recompile(format!(
+                        "body '{}' already exists",
+                        entity.name
+                    )));
+                }
+                if !entity.pose.pos.iter().all(|v| v.is_finite())
+                    || !entity.pose.quat.iter().all(|v| v.is_finite())
+                {
+                    return Err(KernelError::Recompile(format!(
+                        "body '{}' has non-finite pose",
+                        entity.name
+                    )));
+                }
+                if let Some(m) = entity.mass_override {
+                    if !m.is_finite() || m <= 0.0 {
+                        return Err(KernelError::Recompile(format!(
+                            "body '{}' has invalid mass_override {m}",
+                            entity.name
+                        )));
+                    }
+                }
+                let (gtype, size) = match entity.primitive {
+                    GeometryPrimitive::Box { size } => {
+                        if !size.iter().all(|v| v.is_finite() && *v > 0.0) {
+                            return Err(KernelError::Recompile(format!(
+                                "invalid box dimensions {:?}",
+                                size
+                            )));
+                        }
+                        (
+                            sys::mjGEOM_BOX,
+                            [size[0] * 0.5, size[1] * 0.5, size[2] * 0.5],
+                        )
+                    }
+                    GeometryPrimitive::Sphere { radius } => {
+                        if !radius.is_finite() || radius <= 0.0 {
+                            return Err(KernelError::Recompile(format!(
+                                "invalid sphere radius {radius}"
+                            )));
+                        }
+                        (sys::mjGEOM_SPHERE, [radius, 0.0, 0.0])
+                    }
+                    GeometryPrimitive::Cylinder { radius, height } => {
+                        if !radius.is_finite()
+                            || radius <= 0.0
+                            || !height.is_finite()
+                            || height <= 0.0
+                        {
+                            return Err(KernelError::Recompile(format!(
+                                "invalid cylinder dimensions radius={radius}, height={height}"
+                            )));
+                        }
+                        (sys::mjGEOM_CYLINDER, [radius, height * 0.5, 0.0])
+                    }
+                    _ => {
+                        return Err(KernelError::Recompile(
+                            "structural AddEntity supports Box/Sphere/Cylinder primitives".into(),
+                        ));
+                    }
+                };
+                let bname = CString::new(entity.name.as_str())
+                    .map_err(|e| KernelError::Recompile(e.to_string()))?;
+                let jname = if !entity.is_static {
+                    Some(
+                        CString::new(format!("{}_free", entity.name))
+                            .map_err(|e| KernelError::Recompile(e.to_string()))?,
+                    )
+                } else {
+                    None
+                };
+                let gname = CString::new(format!("{}_geom", entity.name))
+                    .map_err(|e| KernelError::Recompile(e.to_string()))?;
+                let friction = [
+                    entity.material.mu_slide,
+                    entity.material.mu_spin,
+                    entity.material.mu_roll,
+                ];
+                ValidatedOp::AddEntity {
+                    entity,
+                    bname,
+                    jname,
+                    gname,
+                    gtype,
+                    size,
+                    friction,
+                }
+            }
+            StructuralOp::RemoveEntity { name } => {
+                if name.is_empty() || name == "world" {
+                    return Err(KernelError::InvalidHandle(format!(
+                        "cannot remove body '{name}'"
+                    )));
+                }
+                let cname = CString::new(name.as_str())
+                    .map_err(|e| KernelError::Recompile(e.to_string()))?;
+                ValidatedOp::RemoveEntity { name, cname }
+            }
+            StructuralOp::UpdateGeomSize { name, size } => {
+                if !size.iter().all(|v| v.is_finite() && *v >= 0.0) || size[0] <= 0.0 {
+                    return Err(KernelError::Recompile(format!(
+                        "invalid geom size {:?}",
+                        size
+                    )));
+                }
+                let gname = if name.ends_with("_geom") {
+                    name
+                } else {
+                    format!("{name}_geom")
+                };
+                let cname = CString::new(gname.as_str())
+                    .map_err(|e| KernelError::Recompile(e.to_string()))?;
+                ValidatedOp::UpdateGeomSize { gname, cname, size }
+            }
+        };
+
+        // Phase 2: Mutate an isolated copy of mjSpec so failures leave self.spec & self.scene intact.
         unsafe {
-            match op {
-                StructuralOp::AddEntity(entity) => {
+            let candidate_spec = sys::mj_copySpec(self.spec);
+            if candidate_spec.is_null() {
+                return Err(KernelError::Recompile("mj_copySpec returned null".into()));
+            }
+
+            let apply_res: Result<(), KernelError> = (|| match &validated {
+                ValidatedOp::AddEntity {
+                    entity,
+                    bname,
+                    jname,
+                    gname,
+                    gtype,
+                    size,
+                    friction,
+                } => {
                     let world_c = CString::new("world").unwrap();
-                    let world = sys::mjs_findBody(self.spec, world_c.as_ptr());
+                    let world = sys::mjs_findBody(candidate_spec, world_c.as_ptr());
                     if world.is_null() {
                         return Err(KernelError::Recompile(
                             "world body not found in mjSpec".into(),
@@ -545,105 +877,124 @@ impl SimKernel for MuJoCoKernel {
                     }
                     let body = sys::mjs_addBody(world, ptr::null());
                     if body.is_null() {
-                        return Err(KernelError::Recompile("mjs_addBody failed".into()));
+                        return Err(KernelError::Recompile("mjs_addBody returned null".into()));
                     }
-                    let bname = CString::new(entity.name.as_str())
-                        .map_err(|e| KernelError::Recompile(e.to_string()))?;
-                    sys::mjs_setName(sys::actua_mjs_body_element(body), bname.as_ptr());
+                    let body_elem = sys::actua_mjs_body_element(body);
+                    if body_elem.is_null() {
+                        return Err(KernelError::Recompile("body element was null".into()));
+                    }
+                    sys::mjs_setName(body_elem, bname.as_ptr());
                     sys::actua_mjs_body_set_pose(
                         body,
                         entity.pose.pos.as_ptr(),
                         entity.pose.quat.as_ptr(),
                     );
 
-                    if !entity.is_static {
+                    if let Some(jname) = jname {
                         let jnt = sys::mjs_addJoint(body, ptr::null());
-                        let jname = CString::new(format!("{}_free", entity.name)).unwrap();
-                        sys::mjs_setName(sys::actua_mjs_joint_element(jnt), jname.as_ptr());
+                        if jnt.is_null() {
+                            return Err(KernelError::Recompile(
+                                "mjs_addJoint returned null".into(),
+                            ));
+                        }
+                        let jnt_elem = sys::actua_mjs_joint_element(jnt);
+                        if jnt_elem.is_null() {
+                            return Err(KernelError::Recompile("joint element was null".into()));
+                        }
+                        sys::mjs_setName(jnt_elem, jname.as_ptr());
                         sys::actua_mjs_joint_set_type(jnt, sys::mjJNT_FREE);
                     }
 
-                    let (gtype, size) = match entity.primitive {
-                        GeometryPrimitive::Box { size } => (
-                            sys::mjGEOM_BOX,
-                            [size[0] * 0.5, size[1] * 0.5, size[2] * 0.5],
-                        ),
-                        GeometryPrimitive::Sphere { radius } => {
-                            (sys::mjGEOM_SPHERE, [radius, 0.0, 0.0])
-                        }
-                        GeometryPrimitive::Cylinder { radius, height } => {
-                            (sys::mjGEOM_CYLINDER, [radius, height * 0.5, 0.0])
-                        }
-                        _ => {
-                            return Err(KernelError::Recompile(
-                                "structural AddEntity supports Box/Sphere/Cylinder primitives"
-                                    .into(),
-                            ));
-                        }
-                    };
                     let geom = sys::mjs_addGeom(body, ptr::null());
-                    let gname = CString::new(format!("{}_geom", entity.name)).unwrap();
-                    sys::mjs_setName(sys::actua_mjs_geom_element(geom), gname.as_ptr());
-                    let friction = [
-                        entity.material.mu_slide,
-                        entity.material.mu_spin,
-                        entity.material.mu_roll,
-                    ];
+                    if geom.is_null() {
+                        return Err(KernelError::Recompile("mjs_addGeom returned null".into()));
+                    }
+                    let geom_elem = sys::actua_mjs_geom_element(geom);
+                    if geom_elem.is_null() {
+                        return Err(KernelError::Recompile("geom element was null".into()));
+                    }
+                    sys::mjs_setName(geom_elem, gname.as_ptr());
                     sys::actua_mjs_geom_configure(
                         geom,
-                        gtype,
+                        *gtype,
                         size.as_ptr(),
                         friction.as_ptr(),
                         entity.material.density_kg_m3,
                         entity.mass_override.unwrap_or(0.0),
                         entity.material.rgba.as_ptr(),
                     );
-                    self.scene.entities.push(*entity);
+                    Ok(())
                 }
-                StructuralOp::RemoveEntity { name } => {
-                    let cname = CString::new(name.as_str())
-                        .map_err(|e| KernelError::Recompile(e.to_string()))?;
-                    let body = sys::mjs_findBody(self.spec, cname.as_ptr());
+                ValidatedOp::RemoveEntity { name, cname } => {
+                    let body = sys::mjs_findBody(candidate_spec, cname.as_ptr());
                     if body.is_null() {
                         return Err(KernelError::InvalidHandle(format!("body '{name}'")));
                     }
-                    let rc = sys::mjs_delete(self.spec, sys::actua_mjs_body_element(body));
+                    let body_elem = sys::actua_mjs_body_element(body);
+                    if body_elem.is_null() {
+                        return Err(KernelError::Recompile(format!(
+                            "body element for '{name}' was null"
+                        )));
+                    }
+                    let rc = sys::mjs_delete(candidate_spec, body_elem);
                     if rc != 0 {
                         return Err(KernelError::Recompile(format!(
                             "mjs_delete failed for '{name}' (rc={rc})"
                         )));
                     }
-                    self.scene.entities.retain(|e| e.name != name);
+                    Ok(())
                 }
-                StructuralOp::UpdateGeomSize { name, size } => {
-                    let gname = if name.ends_with("_geom") {
-                        name.clone()
-                    } else {
-                        format!("{name}_geom")
-                    };
-                    let cname = CString::new(gname.as_str())
-                        .map_err(|e| KernelError::Recompile(e.to_string()))?;
-                    let elem = sys::mjs_findElement(self.spec, sys::mjOBJ_GEOM, cname.as_ptr());
+                ValidatedOp::UpdateGeomSize { gname, cname, size } => {
+                    let elem =
+                        sys::mjs_findElement(candidate_spec, sys::mjOBJ_GEOM, cname.as_ptr());
                     if elem.is_null() {
                         return Err(KernelError::InvalidHandle(format!("geom '{gname}'")));
                     }
                     let geom = sys::mjs_asGeom(elem);
+                    if geom.is_null() {
+                        return Err(KernelError::Recompile(format!(
+                            "mjs_asGeom returned null for '{gname}'"
+                        )));
+                    }
                     sys::actua_mjs_geom_set_size(geom, size.as_ptr());
+                    Ok(())
                 }
+            })();
+
+            if let Err(e) = apply_res {
+                sys::mj_deleteSpec(candidate_spec);
+                return Err(e);
             }
 
-            let rc = sys::mj_recompile(self.spec, self.vfs, self.model, self.data);
+            let rc = sys::mj_recompile(candidate_spec, self.vfs, self.model, self.data);
             if rc != 0 {
-                let err_ptr = sys::mjs_getError(self.spec);
+                let err_ptr = sys::mjs_getError(candidate_spec);
                 let msg = if err_ptr.is_null() {
                     format!("mj_recompile returned {rc}")
                 } else {
                     CStr::from_ptr(err_ptr).to_string_lossy().into_owned()
                 };
+                sys::mj_deleteSpec(candidate_spec);
                 return Err(KernelError::Recompile(msg));
             }
+
+            // Phase 3: Commit spec & scene only after mj_recompile succeeds.
+            sys::mj_deleteSpec(self.spec);
+            self.spec = candidate_spec;
         }
+
+        match validated {
+            ValidatedOp::AddEntity { entity, .. } => {
+                self.scene.entities.push(*entity);
+            }
+            ValidatedOp::RemoveEntity { name, .. } => {
+                self.scene.entities.retain(|e| e.name != name);
+            }
+            ValidatedOp::UpdateGeomSize { .. } => {}
+        }
+
         self.rebuild_name_tables();
+        self.capture_baseline_model_params();
         self.forward()?;
         Ok(())
     }
@@ -755,47 +1106,28 @@ impl SimKernel for MuJoCoKernel {
     fn contacts(&self) -> Vec<ContactRecord> {
         unsafe {
             let ncon = sys::actua_mj_data_ncon(self.data);
-            let geom_bodyid = sys::actua_mj_model_geom_bodyid(self.model);
             let mut out = Vec::with_capacity(ncon.max(0) as usize);
             let mut raw = sys::ActuaMjContact::default();
             for i in 0..ncon {
-                if sys::actua_mj_data_get_contact(self.data, i, &mut raw) == 0 {
+                if sys::actua_mj_data_get_contact(self.model, self.data, i, &mut raw) == 0 {
                     continue;
                 }
                 let mut wrench = [0.0f64; 6];
                 if raw.exclude == 0 {
                     sys::mj_contactForce(self.model, self.data, i, wrench.as_mut_ptr());
                 }
-                let g1 = raw.geom1 as usize;
-                let g2 = raw.geom2 as usize;
-                let geom_a = self
-                    .geom_id_to_name
-                    .get(g1)
-                    .cloned()
-                    .unwrap_or_else(|| format!("geom_{g1}"));
-                let geom_b = self
-                    .geom_id_to_name
-                    .get(g2)
-                    .cloned()
-                    .unwrap_or_else(|| format!("geom_{g2}"));
-                let b1 = *geom_bodyid.add(g1) as usize;
-                let b2 = *geom_bodyid.add(g2) as usize;
-                let body_a = if b1 == 0 {
-                    geom_a.clone()
-                } else {
-                    self.body_id_to_name
-                        .get(b1)
-                        .cloned()
-                        .unwrap_or_else(|| format!("body_{b1}"))
-                };
-                let body_b = if b2 == 0 {
-                    geom_b.clone()
-                } else {
-                    self.body_id_to_name
-                        .get(b2)
-                        .cloned()
-                        .unwrap_or_else(|| format!("body_{b2}"))
-                };
+                let (geom_a, body_a) = resolve_contact_endpoint_names(
+                    raw.geom1,
+                    raw.body1,
+                    &self.geom_id_to_name,
+                    &self.body_id_to_name,
+                );
+                let (geom_b, body_b) = resolve_contact_endpoint_names(
+                    raw.geom2,
+                    raw.body2,
+                    &self.geom_id_to_name,
+                    &self.body_id_to_name,
+                );
 
                 let normal_force_n = wrench[0].abs();
                 let tangent_force_n = (wrench[1] * wrench[1] + wrench[2] * wrench[2]).sqrt();
@@ -854,9 +1186,11 @@ impl SimKernel for MuJoCoKernel {
             qpos.iter().any(|x| !x.is_finite())
                 || qvel.iter().any(|x| !x.is_finite())
                 || qacc.iter().any(|x| !x.is_finite())
+                || sys::actua_mj_data_has_bad_state_warning(self.data) != 0
                 || sys::actua_mj_data_warning_count(self.data, sys::mjWARN_BADQPOS) > 0
                 || sys::actua_mj_data_warning_count(self.data, sys::mjWARN_BADQVEL) > 0
                 || sys::actua_mj_data_warning_count(self.data, sys::mjWARN_BADQACC) > 0
+                || sys::actua_mj_data_warning_count(self.data, sys::mjWARN_BADCTRL) > 0
         }
     }
 
@@ -900,31 +1234,40 @@ impl SimKernel for MuJoCoKernel {
     }
 
     fn to_mjcf_xml(&self) -> Result<String, KernelError> {
-        unsafe {
-            let mut xml_buf = vec![0i8; 256 * 1024];
-            let mut err_buf = [0i8; 1024];
-            let rc = sys::mj_saveXMLString(
-                self.spec,
-                xml_buf.as_mut_ptr(),
-                xml_buf.len() as i32,
-                err_buf.as_mut_ptr(),
-                err_buf.len() as i32,
-            );
-            if rc != 0 {
-                let msg = CStr::from_ptr(err_buf.as_ptr())
-                    .to_string_lossy()
-                    .into_owned();
-                return Err(KernelError::Backend(format!("mj_saveXMLString: {msg}")));
-            }
-            Ok(CStr::from_ptr(xml_buf.as_ptr())
-                .to_string_lossy()
-                .into_owned())
-        }
+        self.to_mjcf_xml_with_initial_cap(256 * 1024)
     }
 
     fn compile_scene(scene: &SceneSpec) -> Result<Self, KernelError> {
         Self::from_scene(scene)
     }
+}
+
+/// Bounds-safe contact geom/body name resolver handling negative MuJoCo geom IDs (e.g. flex contacts).
+fn resolve_contact_endpoint_names(
+    geom_id: i32,
+    body_id: i32,
+    geom_id_to_name: &[String],
+    body_id_to_name: &[String],
+) -> (String, String) {
+    let geom_name = if geom_id >= 0 {
+        geom_id_to_name
+            .get(geom_id as usize)
+            .cloned()
+            .unwrap_or_else(|| format!("geom_{geom_id}"))
+    } else {
+        format!("geom_invalid_{geom_id}")
+    };
+    let body_name = if body_id < 0 {
+        format!("body_invalid_{body_id}")
+    } else if body_id == 0 {
+        geom_name.clone()
+    } else {
+        body_id_to_name
+            .get(body_id as usize)
+            .cloned()
+            .unwrap_or_else(|| format!("body_{body_id}"))
+    };
+    (geom_name, body_name)
 }
 
 /// Signed margin of a 2D point relative to the convex hull of contact points (>0 inside, <0 outside).
@@ -1238,5 +1581,268 @@ mod tests {
             "expected PHY-W001 warning, got {:?}",
             minor.lints
         );
+    }
+
+    #[test]
+    fn negative_contact_geom_id_handled_safely() {
+        let geom_names = vec!["floor".to_string(), "block_geom".to_string()];
+        let body_names = vec!["world".to_string(), "block".to_string()];
+
+        // Negative geom & body sentinel (e.g. MuJoCo flex contact where geom[i] == -1)
+        let (ga, ba) = resolve_contact_endpoint_names(-1, -1, &geom_names, &body_names);
+        assert_eq!(ga, "geom_invalid_-1");
+        assert_eq!(ba, "body_invalid_-1");
+
+        // Out-of-bounds positive indices never panic
+        let (gb, bb) = resolve_contact_endpoint_names(999, 999, &geom_names, &body_names);
+        assert_eq!(gb, "geom_999");
+        assert_eq!(bb, "body_999");
+
+        // Valid world geom (body_id == 0) maps body name to geom name
+        let (gw, bw) = resolve_contact_endpoint_names(0, 0, &geom_names, &body_names);
+        assert_eq!(gw, "floor");
+        assert_eq!(bw, "floor");
+
+        // Valid dynamic geom maps to its body name
+        let (gd, bd) = resolve_contact_endpoint_names(1, 1, &geom_names, &body_names);
+        assert_eq!(gd, "block_geom");
+        assert_eq!(bd, "block");
+    }
+
+    #[test]
+    fn warning_badqpos_detected_by_has_non_finite_state() {
+        unsafe extern "C" fn silent_warning(_msg: *const c_char) {}
+
+        let kernel = MuJoCoKernel::from_scene(&sample_drop_scene(0.5)).unwrap();
+        assert!(!kernel.has_non_finite_state());
+        unsafe {
+            let prev_cb = sys::mju_user_warning;
+            sys::mju_user_warning = Some(silent_warning);
+            // Inject NaN into qpos[2] and step to trigger MuJoCo 4.2.0 mjWARN_BADQPOS (index 3)
+            *sys::actua_mj_data_qpos(kernel.data).add(2) = f64::NAN;
+            sys::mj_step(kernel.model, kernel.data);
+            sys::mju_user_warning = prev_cb;
+            assert!(
+                sys::actua_mj_data_warning_count(kernel.data, sys::mjWARN_BADQPOS) > 0,
+                "expected mjWARN_BADQPOS (index 3) warning count > 0"
+            );
+        }
+        assert!(kernel.has_non_finite_state());
+    }
+
+    #[test]
+    fn nested_joint_child_body_uses_local_coordinates_and_detects_cycles() {
+        // Parent base at z=0.05 (rotated 90deg around Z), child arm_link at world (0.2, 0.1, 0.3001)
+        let rot90_z = DQuat::from_rotation_z(std::f64::consts::FRAC_PI_2);
+        let parent_pose = Pose {
+            pos: [1.0, 2.0, 0.05],
+            quat: [rot90_z.w, rot90_z.x, rot90_z.y, rot90_z.z],
+        };
+        let child_world_pos = [1.0, 2.0, 0.3001];
+        let mut scene = SceneSpec::default();
+        scene.entities.push(EntitySpec {
+            name: "base".to_string(),
+            primitive: GeometryPrimitive::Box {
+                size: [0.3, 0.3, 0.1],
+            },
+            is_static: true,
+            material: MaterialSpec::default(),
+            mass_override: None,
+            inertia_override: None,
+            collider: Default::default(),
+            pose: parent_pose,
+            initial_vel: [0.0; 3],
+            initial_ang_vel: [0.0; 3],
+            probes: Vec::new(),
+            mount_parent: None,
+            actuator: None,
+            camera: None,
+            source_span: None,
+            mesh_analysis: None,
+        });
+        scene.entities.push(EntitySpec {
+            name: "arm_link".to_string(),
+            primitive: GeometryPrimitive::Box {
+                size: [0.08, 0.08, 0.4],
+            },
+            is_static: false,
+            material: MaterialSpec::default(),
+            mass_override: Some(1.2),
+            inertia_override: None,
+            collider: Default::default(),
+            pose: Pose::from_pos(child_world_pos),
+            initial_vel: [0.0; 3],
+            initial_ang_vel: [0.0; 3],
+            probes: Vec::new(),
+            mount_parent: None,
+            actuator: None,
+            camera: None,
+            source_span: None,
+            mesh_analysis: None,
+        });
+        scene.joints.push(JointSpec {
+            name: "elbow".to_string(),
+            kind: JointKind::Hinge,
+            parent: "base".to_string(),
+            child: "arm_link".to_string(),
+            anchor: [0.0, 0.0, -0.2],
+            axis: [0.0, 1.0, 0.0],
+            limit_min: Some(-1.0),
+            limit_max: Some(1.0),
+            initial_q: 0.0,
+            damping: 0.1,
+            stiffness: 0.0,
+            armature: 0.0,
+            kp: None,
+            kd: None,
+            max_torque: None,
+            source_span: None,
+        });
+
+        let kernel = MuJoCoKernel::from_scene(&scene).unwrap();
+        let arm_state = kernel.body_state("arm_link").unwrap();
+        for k in 0..3 {
+            assert!(
+                (arm_state.pos[k] - child_world_pos[k]).abs() < 1e-6,
+                "nested child body world pos[{k}]={} expected {} (parent offset must not double-count)",
+                arm_state.pos[k],
+                child_world_pos[k]
+            );
+        }
+
+        // Cycle detection: adding arm_link -> base cycle must NOT stack-overflow or duplicate bodies
+        let mut cyclic = scene.clone();
+        cyclic.joints.push(JointSpec {
+            name: "back_edge".to_string(),
+            kind: JointKind::Hinge,
+            parent: "arm_link".to_string(),
+            child: "base".to_string(),
+            anchor: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            limit_min: None,
+            limit_max: None,
+            initial_q: 0.0,
+            damping: 0.0,
+            stiffness: 0.0,
+            armature: 0.0,
+            kp: None,
+            kd: None,
+            max_torque: None,
+            source_span: None,
+        });
+        let xml = mjcf::scene_to_mjcf(&cyclic);
+        assert_eq!(xml.matches("name=\"base\"").count(), 1);
+        assert_eq!(xml.matches("name=\"arm_link\"").count(), 1);
+    }
+
+    #[test]
+    fn structural_edit_is_transactional_on_error_and_equality_handles_are_mapped() {
+        let mut kernel = MuJoCoKernel::from_scene(&sample_drop_scene(0.5)).unwrap();
+        let orig_nbody = kernel.nbody();
+        let orig_ngeom = kernel.ngeom();
+        let orig_xml = kernel.to_mjcf_xml().unwrap();
+
+        // Failing structural edit: unsupported Plane primitive must NOT contaminate mjSpec or scene
+        let err = kernel.apply_structural_edit(StructuralOp::AddEntity(Box::new(EntitySpec {
+            name: "bad_plane".to_string(),
+            primitive: GeometryPrimitive::Plane { size: [1.0, 1.0] },
+            is_static: true,
+            material: MaterialSpec::default(),
+            mass_override: None,
+            inertia_override: None,
+            collider: Default::default(),
+            pose: Pose::identity(),
+            initial_vel: [0.0; 3],
+            initial_ang_vel: [0.0; 3],
+            probes: Vec::new(),
+            mount_parent: None,
+            actuator: None,
+            camera: None,
+            source_span: None,
+            mesh_analysis: None,
+        })));
+        assert!(err.is_err());
+        assert_eq!(kernel.nbody(), orig_nbody);
+        assert_eq!(kernel.ngeom(), orig_ngeom);
+        assert!(kernel.resolve_body("bad_plane").is_none());
+        assert_eq!(kernel.to_mjcf_xml().unwrap(), orig_xml);
+
+        // Failing structural edit: duplicate body name must also fail cleanly
+        let dup_err = kernel.apply_structural_edit(StructuralOp::AddEntity(Box::new(EntitySpec {
+            name: "block".to_string(),
+            primitive: GeometryPrimitive::Sphere { radius: 0.05 },
+            is_static: false,
+            material: MaterialSpec::default(),
+            mass_override: Some(0.5),
+            inertia_override: None,
+            collider: Default::default(),
+            pose: Pose::from_pos([1.0, 0.0, 0.5]),
+            initial_vel: [0.0; 3],
+            initial_ang_vel: [0.0; 3],
+            probes: Vec::new(),
+            mount_parent: None,
+            actuator: None,
+            camera: None,
+            source_span: None,
+            mesh_analysis: None,
+        })));
+        assert!(dup_err.is_err());
+        assert_eq!(kernel.nbody(), orig_nbody);
+
+        // Stable equality handle mapping: raw indices must NOT be accepted, mapped handles work
+        let eq_xml = r#"
+        <mujoco model="eq_test">
+          <option timestep="0.002" gravity="0 0 -9.81"/>
+          <worldbody>
+            <body name="a" pos="0 0 0.5">
+              <freejoint name="a_free"/>
+              <geom name="a_geom" type="box" size="0.1 0.1 0.1" mass="1.0"/>
+            </body>
+            <body name="b" pos="0.5 0 0.5">
+              <freejoint name="b_free"/>
+              <geom name="b_geom" type="box" size="0.1 0.1 0.1" mass="1.0"/>
+            </body>
+          </worldbody>
+          <equality>
+            <weld name="ab_weld" body1="a" body2="b"/>
+          </equality>
+        </mujoco>
+        "#;
+        let mut eq_kernel = MuJoCoKernel::from_mjcf(eq_xml).unwrap();
+        let eq_handle = eq_kernel
+            .resolve_equality("ab_weld")
+            .expect("equality handle must be resolved by name");
+        // Raw index 0 is NOT the allocated EntityHandle (handles start at 1 and bodies/geoms/joints come first)
+        assert_ne!(eq_handle, EntityHandle(0));
+        assert!(
+            eq_kernel
+                .apply_perturbation(&Perturbation::SetEqualityActive {
+                    equality: EntityHandle(0),
+                    active: false,
+                })
+                .is_err(),
+            "raw equality index 0 must be rejected"
+        );
+        eq_kernel
+            .apply_perturbation(&Perturbation::SetEqualityActive {
+                equality: eq_handle,
+                active: false,
+            })
+            .unwrap();
+        eq_kernel
+            .apply_perturbation(&Perturbation::SetEqualityActive {
+                equality: eq_handle,
+                active: true,
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn to_mjcf_xml_grows_buffer_on_small_initial_capacity() {
+        let kernel = MuJoCoKernel::from_scene(&sample_drop_scene(0.5)).unwrap();
+        let full = kernel.to_mjcf_xml().unwrap();
+        let grown = kernel.to_mjcf_xml_with_initial_cap(64).unwrap();
+        assert_eq!(grown, full);
+        assert!(grown.contains("<mujoco"));
     }
 }

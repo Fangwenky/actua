@@ -55,6 +55,7 @@ fn main() {
     cc::Build::new()
         .file("csrc/actua_mj_bridge.c")
         .include(&resolved.include_dir)
+        .flag_if_supported("-std=c11")
         .warnings(true)
         .compile("actua_mj_bridge");
 
@@ -85,14 +86,16 @@ fn main() {
 fn resolve_mujoco(target_os: &str, target_arch: &str) -> ResolvedMuJoCo {
     // 1. Highest priority: MUJOCO_STATIC_DIR (precompiled static archives for single-binary builds)
     if let Ok(static_dir) = env::var("MUJOCO_STATIC_DIR") {
-        let root = PathBuf::from(&static_dir);
-        let lib_dir = find_lib_dir(&root);
-        let include_dir = find_include_dir(&root);
-        return ResolvedMuJoCo {
-            include_dir,
-            lib_dir,
-            link_mode: LinkMode::Static,
-        };
+        if !static_dir.is_empty() {
+            let root = PathBuf::from(&static_dir);
+            let lib_dir = find_lib_dir(&root);
+            let include_dir = find_include_dir(&root);
+            return ResolvedMuJoCo {
+                include_dir,
+                lib_dir,
+                link_mode: LinkMode::Static,
+            };
+        }
     }
 
     // 2. Optional feature hook: build static libmujoco.a from source via CMake
@@ -102,23 +105,21 @@ fn resolve_mujoco(target_os: &str, target_arch: &str) -> ResolvedMuJoCo {
 
     // 3. Explicit MUJOCO_DIR override
     if let Ok(mj_dir) = env::var("MUJOCO_DIR") {
-        let root = PathBuf::from(&mj_dir);
-        let lib_dir = find_lib_dir(&root);
-        let include_dir = find_include_dir(&root);
-        return ResolvedMuJoCo {
-            include_dir,
-            lib_dir,
-            link_mode: LinkMode::Dynamic,
-        };
+        if !mj_dir.is_empty() {
+            let root = PathBuf::from(&mj_dir);
+            let lib_dir = find_lib_dir(&root);
+            let include_dir = find_include_dir(&root);
+            return ResolvedMuJoCo {
+                include_dir,
+                lib_dir,
+                link_mode: LinkMode::Dynamic,
+            };
+        }
     }
 
     // 4. Default: cached official Apache-2.0 MuJoCo 4.2.0 prebuilt archive with SHA-256 verification
     let cache_dir = default_cache_dir();
-    let expected_header = cache_dir.join("include").join("mujoco").join("mujoco.h");
-    let lib_dir = find_lib_dir(&cache_dir);
-    let expected_lib = expected_shared_lib_path(&lib_dir, target_os);
-
-    if !expected_header.exists() || !expected_lib.exists() {
+    if !verify_cache_integrity(&cache_dir, target_os) {
         download_and_extract_prebuilt(&cache_dir, target_os, target_arch);
     }
 
@@ -131,9 +132,37 @@ fn resolve_mujoco(target_os: &str, target_arch: &str) -> ResolvedMuJoCo {
     }
 }
 
+fn verify_cache_integrity(cache_dir: &Path, target_os: &str) -> bool {
+    let inc_mj = find_include_dir(cache_dir).join("mujoco");
+    let required_headers = [
+        "mujoco.h",
+        "mjmodel.h",
+        "mjdata.h",
+        "mjtype.h",
+        "mjspec.h",
+        "mjexport.h",
+    ];
+    for header in required_headers {
+        let p = inc_mj.join(header);
+        let ok = fs::metadata(&p)
+            .map(|m| m.is_file() && m.len() > 0)
+            .unwrap_or(false);
+        if !ok {
+            return false;
+        }
+    }
+    let lib_dir = find_lib_dir(cache_dir);
+    let expected_lib = expected_shared_lib_path(&lib_dir, target_os);
+    fs::metadata(&expected_lib)
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false)
+}
+
 fn default_cache_dir() -> PathBuf {
     if let Ok(custom) = env::var("ACTUA_MUJOCO_CACHE_DIR") {
-        return PathBuf::from(custom);
+        if !custom.is_empty() {
+            return PathBuf::from(custom);
+        }
     }
     if let Ok(xdg) = env::var("XDG_CACHE_HOME") {
         if !xdg.is_empty() {
@@ -271,12 +300,32 @@ fn download_and_extract_prebuilt(cache_dir: &Path, target_os: &str, target_arch:
         panic!("actua-mujoco-sys: failed to extract {asset_name} (exit={extract_status})");
     }
 
+    if !verify_cache_integrity(&staging_dir, target_os) {
+        let _ = fs::remove_dir_all(&staging_dir);
+        panic!(
+            "actua-mujoco-sys: extracted archive {asset_name} failed integrity verification (missing headers or shared library)"
+        );
+    }
+
     if cache_dir.exists() {
-        // Another parallel build may have populated cache_dir first.
+        if verify_cache_integrity(cache_dir, target_os) {
+            // Another parallel build already populated a complete cache_dir.
+            let _ = fs::remove_dir_all(&staging_dir);
+            return;
+        }
+        // Existing cache_dir is incomplete/corrupted: quarantine and replace atomically.
+        let broken = parent.join(format!("mujoco-{MUJOCO_VERSION}.broken.{pid}"));
+        let _ = fs::remove_dir_all(&broken);
+        if fs::rename(cache_dir, &broken).is_ok() {
+            let _ = fs::remove_dir_all(&broken);
+        } else {
+            let _ = fs::remove_dir_all(cache_dir);
+        }
+    }
+
+    if fs::rename(&staging_dir, cache_dir).is_err() {
         let _ = fs::remove_dir_all(&staging_dir);
-    } else if fs::rename(&staging_dir, cache_dir).is_err() {
-        let _ = fs::remove_dir_all(&staging_dir);
-        if !cache_dir.exists() {
+        if !verify_cache_integrity(cache_dir, target_os) {
             panic!(
                 "actua-mujoco-sys: failed to move extracted MuJoCo cache into {}",
                 cache_dir.display()

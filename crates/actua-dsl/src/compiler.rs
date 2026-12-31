@@ -11,9 +11,9 @@ use crate::ast::{BinOp, CallArg, EntityDecl, Expr, JointDecl, Program, Statement
 use crate::materials::lookup_material;
 use crate::parser::{parse_dsl, ParseError};
 use actua_kernel::{
-    load_mesh_file, ActuatorSpec, AnchorFrame, AssetCache, CameraSpec, ColliderMode, ColliderSpec,
-    EntitySpec, GeometryPrimitive, GoalSpec, Integrator, JointKind, JointSpec, MaterialSpec,
-    ParamSpec, Pose, SceneSpec, SourceSpan, UnresolvedRef, WorldConfig,
+    is_path_within_sandbox, load_mesh_file, ActuatorSpec, AnchorFrame, AssetCache, CameraSpec,
+    ColliderMode, ColliderSpec, EntitySpec, GeometryPrimitive, GoalSpec, Integrator, JointKind,
+    JointSpec, MaterialSpec, ParamSpec, Pose, SceneSpec, SourceSpan, UnresolvedRef, WorldConfig,
 };
 use glam::{DQuat, DVec3, EulerRot};
 use std::collections::BTreeMap;
@@ -43,6 +43,8 @@ pub struct CompileOptions {
     pub base_dir: Option<PathBuf>,
     /// Directory for `.actua-cache/` convex decomposition cache.
     pub cache_dir: Option<PathBuf>,
+    /// Optional allowed sandbox roots (`--root`) enforced BEFORE loading any mesh asset.
+    pub sandbox_roots: Vec<PathBuf>,
     /// Whether to load existing mesh files from disk during compilation.
     pub load_meshes: bool,
 }
@@ -129,7 +131,7 @@ pub fn compile_program(
                 }
             }
             Statement::Joint(j) => {
-                let compiled = compile_joint(j, &env)?;
+                let compiled = compile_joint(j, &scene, &env)?;
                 scene.joints.push(compiled);
             }
             Statement::Goal(g) => {
@@ -193,6 +195,16 @@ pub fn convert_to_si(val: f64, unit: Option<&str>) -> f64 {
     }
 }
 
+/// Normalize a non-SI unit tag to its SI base unit once its numeric value has been converted to SI.
+fn normalize_to_si_unit(unit: Option<&str>) -> Option<String> {
+    unit.map(|u| match u {
+        "mm" | "cm" | "in" | "m" => "m".to_string(),
+        "g" | "kg" => "kg".to_string(),
+        "ms" | "s" => "s".to_string(),
+        other => other.to_string(),
+    })
+}
+
 fn eval_expr(
     expr: &Expr,
     env: &BTreeMap<String, EvalVal>,
@@ -239,9 +251,10 @@ fn eval_expr(
                     })
                 }
             };
+            let result_unit = normalize_to_si_unit(l.unit.as_deref().or(r.unit.as_deref()));
             Ok(EvalVal {
                 num,
-                unit: l.unit.or(r.unit),
+                unit: result_unit,
             })
         }
         _ => Err(CompileError::Semantic {
@@ -694,32 +707,37 @@ fn compile_entity(
         }
     }
 
-    // Optional mesh loading & cached convex decomposition before spatial anchor placement
-    if opts.load_meshes {
-        if let GeometryPrimitive::Mesh {
-            ref path,
-            unit_scale,
-            repair,
-            ref mut mesh,
-        } = entity.primitive
+    // Optional mesh loading & cached convex decomposition before spatial anchor placement.
+    // Enforce sandbox_roots (`--root`) BEFORE touching or loading any mesh file!
+    if let GeometryPrimitive::Mesh {
+        ref mut path,
+        unit_scale,
+        repair,
+        ref mut mesh,
+    } = entity.primitive
+    {
+        let resolved = resolve_asset_path(path, opts.base_dir.as_deref());
+        if opts.base_dir.is_some() {
+            *path = resolved.to_string_lossy().into_owned();
+        }
+        if opts.load_meshes
+            && is_path_within_sandbox(&resolved, &opts.sandbox_roots)
+            && resolved.exists()
         {
-            let resolved = resolve_asset_path(path, opts.base_dir.as_deref());
-            if resolved.exists() {
-                if let Ok(loaded) = load_mesh_file(&resolved, unit_scale) {
-                    let cache = match &opts.cache_dir {
-                        Some(dir) => AssetCache::new(dir),
-                        None => AssetCache::default_workspace_cache(),
-                    };
-                    let analysis = cache.analyze_and_decompose(
-                        &loaded,
-                        entity.material.density_kg_m3,
-                        entity.mass_override,
-                        &entity.collider,
-                        repair,
-                    );
-                    *mesh = Some(loaded);
-                    entity.mesh_analysis = Some(analysis);
-                }
+            if let Ok(loaded) = load_mesh_file(&resolved, unit_scale) {
+                let cache = match &opts.cache_dir {
+                    Some(dir) => AssetCache::new(dir),
+                    None => AssetCache::default_workspace_cache(),
+                };
+                let analysis = cache.analyze_and_decompose(
+                    &loaded,
+                    entity.material.density_kg_m3,
+                    entity.mass_override,
+                    &entity.collider,
+                    repair,
+                );
+                *mesh = Some(loaded);
+                entity.mesh_analysis = Some(analysis);
             }
         }
     }
@@ -1224,6 +1242,7 @@ fn register_entity_anchors(entity: &EntitySpec, anchors: &mut BTreeMap<String, A
 
 fn compile_joint(
     decl: &JointDecl,
+    scene: &SceneSpec,
     env: &BTreeMap<String, EvalVal>,
 ) -> Result<JointSpec, CompileError> {
     let kind = match decl.kind.to_ascii_lowercase().as_str() {
@@ -1265,18 +1284,48 @@ fn compile_joint(
         .unwrap_or(&child_full)
         .to_string();
 
-    let anchor = find_arg(&decl.args, "anchor", 99)
-        .map(|a| eval_vec3(&a.value, env, a.span))
-        .transpose()?
-        .unwrap_or([0.0; 3]);
+    let anchor = if let Some(explicit_anchor) = find_arg(&decl.args, "anchor", 99) {
+        eval_vec3(&explicit_anchor.value, env, explicit_anchor.span)?
+    } else if let Some(child_entity) = scene.find_entity(&child) {
+        // Resolve semantic anchor expression (e.g. `arm_link.bottom` or `base.top`) into child-local joint `pos`.
+        let world_anchor = if child_full.contains('.') {
+            scene.anchors.get(&child_full)
+        } else {
+            None
+        }
+        .or_else(|| {
+            if parent_full.contains('.') {
+                scene.anchors.get(&parent_full)
+            } else {
+                None
+            }
+        });
+        if let Some(af) = world_anchor {
+            let child_pos = DVec3::from_array(child_entity.pose.pos);
+            let child_q = DQuat::from_xyzw(
+                child_entity.pose.quat[1],
+                child_entity.pose.quat[2],
+                child_entity.pose.quat[3],
+                child_entity.pose.quat[0],
+            )
+            .normalize();
+            let local_anchor = child_q.inverse() * (DVec3::from_array(af.pos) - child_pos);
+            local_anchor.to_array()
+        } else {
+            [0.0; 3]
+        }
+    } else {
+        [0.0; 3]
+    };
     let axis = find_arg(&decl.args, "axis", 99)
         .map(|a| eval_vec3(&a.value, env, a.span))
         .transpose()?
         .unwrap_or([0.0, 0.0, 1.0]);
 
     let (mut limit_min, mut limit_max) = (None, None);
-    if let Some(lim) =
-        find_arg(&decl.args, "limits", 99).or_else(|| find_arg(&decl.args, "range", 99))
+    if let Some(lim) = find_arg(&decl.args, "limit", 99)
+        .or_else(|| find_arg(&decl.args, "limits", 99))
+        .or_else(|| find_arg(&decl.args, "range", 99))
     {
         if let Expr::Tuple(items) | Expr::List(items) = &lim.value {
             if items.len() == 2 {

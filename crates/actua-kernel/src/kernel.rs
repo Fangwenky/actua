@@ -168,6 +168,39 @@ pub trait SimKernel {
     fn resolve_geom(&self, name: &str) -> Option<EntityHandle>;
     fn resolve_joint(&self, name: &str) -> Option<EntityHandle>;
     fn resolve_actuator(&self, name: &str) -> Option<EntityHandle>;
+    fn resolve_equality(&self, _name: &str) -> Option<EntityHandle> {
+        None
+    }
+
+    /// Reset mutable model-level parameters (geom friction, body mass/inertia) back to baseline.
+    ///
+    /// Default implementation replays `baseline: &SceneSpec` values via `apply_perturbation`.
+    /// Backends like `MuJoCoKernel` override this to restore exact compiled baseline buffers
+    /// and recompute model constants (`mj_setConst`) for bit-exact branch isolation.
+    fn reset_model_params(&mut self, baseline: &SceneSpec) -> Result<(), KernelError> {
+        for entity in &baseline.entities {
+            if let Some(geom) = self.resolve_geom(&entity.name) {
+                self.apply_perturbation(&Perturbation::SetGeomFriction {
+                    geom,
+                    friction: [
+                        entity.material.mu_slide,
+                        entity.material.mu_spin,
+                        entity.material.mu_roll,
+                    ],
+                })?;
+            }
+            if !entity.is_static {
+                if let (Some(body), Some(mass_kg)) =
+                    (self.resolve_body(&entity.name), entity.estimated_mass_kg())
+                {
+                    if mass_kg.is_finite() && mass_kg > 0.0 {
+                        self.apply_perturbation(&Perturbation::SetBodyMass { body, mass_kg })?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 
     /// High-frequency in-place perturbation (`< 10 us` target, no recompilation).
     fn apply_perturbation(&mut self, perturbation: &Perturbation) -> Result<(), KernelError>;

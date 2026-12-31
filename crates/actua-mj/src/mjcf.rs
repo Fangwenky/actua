@@ -3,7 +3,10 @@
 
 //! Deterministic `SceneSpec` -> MJCF XML compiler for MuJoCo 4.2.x.
 
-use actua_kernel::{EntitySpec, GeometryPrimitive, Integrator, JointKind, JointSpec, SceneSpec};
+use actua_kernel::{
+    EntitySpec, GeometryPrimitive, Integrator, JointKind, JointSpec, Pose, SceneSpec,
+};
+use glam::{DQuat, DVec3};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
@@ -190,15 +193,11 @@ pub fn scene_to_mjcf(scene: &SceneSpec) -> String {
         }
     }
 
+    let mut visited: HashSet<&str> = HashSet::new();
+
     // 2. Top-level physical bodies (not attached as a child of another body via JointSpec)
     for entity in &scene.entities {
-        if matches!(
-            entity.primitive,
-            GeometryPrimitive::Plane { .. }
-                | GeometryPrimitive::Camera
-                | GeometryPrimitive::RegionCircle { .. }
-                | GeometryPrimitive::RegionBox { .. }
-        ) {
+        if is_non_body_primitive(&entity.primitive) {
             continue;
         }
         if attached_children.contains(entity.name.as_str()) {
@@ -208,8 +207,10 @@ pub fn scene_to_mjcf(scene: &SceneSpec) -> String {
             &mut xml,
             entity,
             None,
+            None,
             &child_joints,
             &entity_map,
+            &mut visited,
             scene.world.dt_s,
             2,
         );
@@ -222,14 +223,34 @@ pub fn scene_to_mjcf(scene: &SceneSpec) -> String {
                 write_body_recursive(
                     &mut xml,
                     child,
+                    None,
                     Some(j),
                     &child_joints,
                     &entity_map,
+                    &mut visited,
                     scene.world.dt_s,
                     2,
                 );
             }
         }
+    }
+
+    // 3b. Fallback for disconnected cycles where every body in a cycle had an incoming joint
+    for entity in &scene.entities {
+        if is_non_body_primitive(&entity.primitive) || visited.contains(entity.name.as_str()) {
+            continue;
+        }
+        write_body_recursive(
+            &mut xml,
+            entity,
+            None,
+            None,
+            &child_joints,
+            &entity_map,
+            &mut visited,
+            scene.world.dt_s,
+            2,
+        );
     }
 
     let _ = writeln!(xml, "  </worldbody>");
@@ -264,29 +285,78 @@ pub fn scene_to_mjcf(scene: &SceneSpec) -> String {
     xml
 }
 
-fn write_body_recursive(
+fn is_non_body_primitive(prim: &GeometryPrimitive) -> bool {
+    matches!(
+        prim,
+        GeometryPrimitive::Plane { .. }
+            | GeometryPrimitive::Camera
+            | GeometryPrimitive::RegionCircle { .. }
+            | GeometryPrimitive::RegionBox { .. }
+    )
+}
+
+/// Convert a child entity's world pose into local coordinates relative to `parent_pose`
+/// (required because `<compiler coordinate="local"/>`).
+fn world_to_local_pose(child_world: Pose, parent_world: Option<Pose>) -> Pose {
+    let Some(parent) = parent_world else {
+        return child_world;
+    };
+    let p_pos = DVec3::from_array(parent.pos);
+    let p_q = DQuat::from_xyzw(
+        parent.quat[1],
+        parent.quat[2],
+        parent.quat[3],
+        parent.quat[0],
+    )
+    .normalize();
+    let c_pos = DVec3::from_array(child_world.pos);
+    let c_q = DQuat::from_xyzw(
+        child_world.quat[1],
+        child_world.quat[2],
+        child_world.quat[3],
+        child_world.quat[0],
+    )
+    .normalize();
+    let p_inv = p_q.inverse();
+    let local_pos = p_inv * (c_pos - p_pos);
+    let local_q = (p_inv * c_q).normalize();
+    Pose {
+        pos: local_pos.to_array(),
+        quat: [local_q.w, local_q.x, local_q.y, local_q.z],
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_body_recursive<'a>(
     xml: &mut String,
-    entity: &EntitySpec,
+    entity: &'a EntitySpec,
+    parent_world_pose: Option<Pose>,
     incoming_joint: Option<&JointSpec>,
     child_joints: &HashMap<&str, Vec<&JointSpec>>,
-    entity_map: &HashMap<&str, &EntitySpec>,
+    entity_map: &HashMap<&str, &'a EntitySpec>,
+    visited: &mut HashSet<&'a str>,
     dt_s: f64,
     indent_lvl: usize,
 ) {
+    if !visited.insert(entity.name.as_str()) {
+        return;
+    }
+
     let ind = "  ".repeat(indent_lvl);
     let inner = "  ".repeat(indent_lvl + 1);
     let name = xml_escape(&entity.name);
+    let local_pose = world_to_local_pose(entity.pose, parent_world_pose);
 
     let _ = writeln!(
         xml,
         "{ind}<body name=\"{name}\" pos=\"{:.9} {:.9} {:.9}\" quat=\"{:.9} {:.9} {:.9} {:.9}\">",
-        entity.pose.pos[0],
-        entity.pose.pos[1],
-        entity.pose.pos[2],
-        entity.pose.quat[0],
-        entity.pose.quat[1],
-        entity.pose.quat[2],
-        entity.pose.quat[3],
+        local_pose.pos[0],
+        local_pose.pos[1],
+        local_pose.pos[2],
+        local_pose.quat[0],
+        local_pose.quat[1],
+        local_pose.quat[2],
+        local_pose.quat[3],
     );
 
     // Joint declaration
@@ -475,9 +545,11 @@ fn write_body_recursive(
                 write_body_recursive(
                     xml,
                     child_entity,
+                    Some(entity.pose),
                     Some(j),
                     child_joints,
                     entity_map,
+                    visited,
                     dt_s,
                     indent_lvl + 1,
                 );

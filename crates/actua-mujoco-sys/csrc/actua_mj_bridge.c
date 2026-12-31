@@ -13,6 +13,36 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* ---- Compile-time ABI guards against <mujoco/mjtype.h> (MuJoCo 4.2.0+) ---- */
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(mjWARN_INERTIA == 0, "mjWARN_INERTIA ABI mismatch");
+_Static_assert(mjWARN_CONTACTFULL == 1, "mjWARN_CONTACTFULL ABI mismatch");
+_Static_assert(mjWARN_CNSTRFULL == 2, "mjWARN_CNSTRFULL ABI mismatch");
+_Static_assert(mjWARN_BADQPOS == 3, "mjWARN_BADQPOS ABI mismatch");
+_Static_assert(mjWARN_BADQVEL == 4, "mjWARN_BADQVEL ABI mismatch");
+_Static_assert(mjWARN_BADQACC == 5, "mjWARN_BADQACC ABI mismatch");
+_Static_assert(mjWARN_BADCTRL == 6, "mjWARN_BADCTRL ABI mismatch");
+_Static_assert(mjNWARNING == 7, "mjNWARNING ABI mismatch");
+#else
+typedef char actua_assert_warn_inertia[(mjWARN_INERTIA == 0) ? 1 : -1];
+typedef char actua_assert_warn_contactfull[(mjWARN_CONTACTFULL == 1) ? 1 : -1];
+typedef char actua_assert_warn_cnstrfull[(mjWARN_CNSTRFULL == 2) ? 1 : -1];
+typedef char actua_assert_warn_badqpos[(mjWARN_BADQPOS == 3) ? 1 : -1];
+typedef char actua_assert_warn_badqvel[(mjWARN_BADQVEL == 4) ? 1 : -1];
+typedef char actua_assert_warn_badqacc[(mjWARN_BADQACC == 5) ? 1 : -1];
+typedef char actua_assert_warn_badctrl[(mjWARN_BADCTRL == 6) ? 1 : -1];
+typedef char actua_assert_nwarning[(mjNWARNING == 7) ? 1 : -1];
+#endif
+
+int actua_mj_warn_inertia_idx(void) { return (int)mjWARN_INERTIA; }
+int actua_mj_warn_contactfull_idx(void) { return (int)mjWARN_CONTACTFULL; }
+int actua_mj_warn_cnstrfull_idx(void) { return (int)mjWARN_CNSTRFULL; }
+int actua_mj_warn_badqpos_idx(void) { return (int)mjWARN_BADQPOS; }
+int actua_mj_warn_badqvel_idx(void) { return (int)mjWARN_BADQVEL; }
+int actua_mj_warn_badqacc_idx(void) { return (int)mjWARN_BADQACC; }
+int actua_mj_warn_badctrl_idx(void) { return (int)mjWARN_BADCTRL; }
+int actua_mj_nwarning_count(void) { return (int)mjNWARNING; }
+
 /* ---- VFS heap lifecycle (avoids exposing mjVFS size to Rust) ---- */
 
 mjVFS* actua_mj_vfs_create(void) {
@@ -116,10 +146,22 @@ int actua_mj_data_solver_niter_max(const mjData* d) {
 }
 
 int actua_mj_data_warning_count(const mjData* d, int warning_idx) {
-    if (warning_idx < 0 || warning_idx >= mjNWARNING) {
+    if (d == NULL || warning_idx < 0 || warning_idx >= mjNWARNING) {
         return 0;
     }
     return d->warning[warning_idx].number;
+}
+
+int actua_mj_data_has_bad_state_warning(const mjData* d) {
+    if (d == NULL) {
+        return 0;
+    }
+    return (d->warning[mjWARN_BADQPOS].number > 0 ||
+            d->warning[mjWARN_BADQVEL].number > 0 ||
+            d->warning[mjWARN_BADQACC].number > 0 ||
+            d->warning[mjWARN_BADCTRL].number > 0)
+               ? 1
+               : 0;
 }
 
 /* ---- Contact flat POD extraction ---- */
@@ -130,12 +172,14 @@ typedef struct ActuaMjContact {
     double normal[3];
     int geom1;
     int geom2;
+    int body1;
+    int body2;
     int dim;
     int exclude;
 } ActuaMjContact;
 
-int actua_mj_data_get_contact(const mjData* d, int idx, ActuaMjContact* out) {
-    if (d == NULL || out == NULL || idx < 0 || idx >= d->ncon) {
+int actua_mj_data_get_contact(const mjModel* m, const mjData* d, int idx, ActuaMjContact* out) {
+    if (m == NULL || d == NULL || out == NULL || idx < 0 || idx >= d->ncon) {
         return 0;
     }
     const mjContact* c = &d->contact[idx];
@@ -148,6 +192,8 @@ int actua_mj_data_get_contact(const mjData* d, int idx, ActuaMjContact* out) {
     out->normal[2] = (double)c->frame[2];
     out->geom1 = c->geom[0];
     out->geom2 = c->geom[1];
+    out->body1 = (c->geom[0] >= 0 && c->geom[0] < m->ngeom) ? m->geom_bodyid[c->geom[0]] : -1;
+    out->body2 = (c->geom[1] >= 0 && c->geom[1] < m->ngeom) ? m->geom_bodyid[c->geom[1]] : -1;
     out->dim = c->dim;
     out->exclude = c->exclude;
     return 1;

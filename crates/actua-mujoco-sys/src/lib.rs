@@ -130,6 +130,8 @@ pub struct ActuaMjContact {
     pub normal: [f64; 3],
     pub geom1: c_int,
     pub geom2: c_int,
+    pub body1: c_int,
+    pub body2: c_int,
     pub dim: c_int,
     pub exclude: c_int,
 }
@@ -212,15 +214,15 @@ pub const mjINT_IMPLICIT: c_int = 2;
 pub const mjINT_IMPLICITFAST: c_int = 3;
 pub const mjINT_DISCRETE: c_int = 4;
 
-// mjtWarning indices (subset of interest for divergence detection)
+// mjtWarning indices (verified against MuJoCo 4.2.0 <mujoco/mjtype.h> with C _Static_assert)
 pub const mjWARN_INERTIA: c_int = 0;
 pub const mjWARN_CONTACTFULL: c_int = 1;
 pub const mjWARN_CNSTRFULL: c_int = 2;
-pub const mjWARN_VGEOMFULL: c_int = 3;
-pub const mjWARN_BADQPOS: c_int = 4;
-pub const mjWARN_BADQVEL: c_int = 5;
-pub const mjWARN_BADQACC: c_int = 6;
-pub const mjWARN_BADCTRL: c_int = 7;
+pub const mjWARN_BADQPOS: c_int = 3;
+pub const mjWARN_BADQVEL: c_int = 4;
+pub const mjWARN_BADQACC: c_int = 5;
+pub const mjWARN_BADCTRL: c_int = 6;
+pub const mjNWARNING: c_int = 7;
 
 // ---- Core MuJoCo 4.2.x C API (~80 symbols) ----
 
@@ -506,10 +508,21 @@ extern "C" {
     pub fn actua_mj_data_xipos(d: *const mjData) -> *const f64;
     pub fn actua_mj_data_cvel(d: *const mjData) -> *const f64;
     pub fn actua_mj_data_sensordata(d: *const mjData) -> *const f64;
+    pub fn actua_mj_warn_inertia_idx() -> c_int;
+    pub fn actua_mj_warn_contactfull_idx() -> c_int;
+    pub fn actua_mj_warn_cnstrfull_idx() -> c_int;
+    pub fn actua_mj_warn_badqpos_idx() -> c_int;
+    pub fn actua_mj_warn_badqvel_idx() -> c_int;
+    pub fn actua_mj_warn_badqacc_idx() -> c_int;
+    pub fn actua_mj_warn_badctrl_idx() -> c_int;
+    pub fn actua_mj_nwarning_count() -> c_int;
+
     pub fn actua_mj_data_solver_niter_max(d: *const mjData) -> c_int;
     pub fn actua_mj_data_warning_count(d: *const mjData, warning_idx: c_int) -> c_int;
+    pub fn actua_mj_data_has_bad_state_warning(d: *const mjData) -> c_int;
 
     pub fn actua_mj_data_get_contact(
+        m: *const mjModel,
         d: *const mjData,
         idx: c_int,
         out: *mut ActuaMjContact,

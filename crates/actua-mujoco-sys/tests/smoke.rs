@@ -2,8 +2,27 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use actua_mujoco_sys as mj;
-use std::ffi::{CStr, CString};
+use std::ffi::{c_char, CStr, CString};
 use std::ptr;
+
+#[test]
+fn mujoco_4_2_warning_enum_abi_parity() {
+    unsafe {
+        assert_eq!(mj::mjWARN_INERTIA, mj::actua_mj_warn_inertia_idx());
+        assert_eq!(mj::mjWARN_CONTACTFULL, mj::actua_mj_warn_contactfull_idx());
+        assert_eq!(mj::mjWARN_CNSTRFULL, mj::actua_mj_warn_cnstrfull_idx());
+        assert_eq!(mj::mjWARN_BADQPOS, mj::actua_mj_warn_badqpos_idx());
+        assert_eq!(mj::mjWARN_BADQVEL, mj::actua_mj_warn_badqvel_idx());
+        assert_eq!(mj::mjWARN_BADQACC, mj::actua_mj_warn_badqacc_idx());
+        assert_eq!(mj::mjWARN_BADCTRL, mj::actua_mj_warn_badctrl_idx());
+        assert_eq!(mj::mjNWARNING, mj::actua_mj_nwarning_count());
+        assert_eq!(mj::mjWARN_BADQPOS, 3);
+        assert_eq!(mj::mjWARN_BADQVEL, 4);
+        assert_eq!(mj::mjWARN_BADQACC, 5);
+        assert_eq!(mj::mjWARN_BADCTRL, 6);
+        assert_eq!(mj::mjNWARNING, 7);
+    }
+}
 
 #[test]
 fn mujoco_4_2_version_and_step_smoke() {
@@ -35,7 +54,7 @@ fn mujoco_4_2_version_and_step_smoke() {
     .unwrap();
 
     unsafe {
-        let mut err_buf = [0i8; 1024];
+        let mut err_buf = [0 as c_char; 1024];
         let spec = mj::mj_parseXMLString(
             xml.as_ptr(),
             ptr::null(),

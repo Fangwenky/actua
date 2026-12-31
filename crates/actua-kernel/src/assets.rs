@@ -15,7 +15,15 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
+
+/// Upper bound on vertices accepted by mesh parsers to prevent crafted OOM allocations.
+pub const MAX_MESH_VERTICES: usize = 2_000_000;
+/// Upper bound on triangles accepted by mesh parsers to prevent crafted OOM allocations.
+pub const MAX_MESH_TRIANGLES: usize = 4_000_000;
+
+static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Error)]
 pub enum AssetError {
@@ -91,22 +99,43 @@ fn parse_stl(bytes: &[u8]) -> Result<TriangleMesh, AssetError> {
     let mut cursor = Cursor::new(bytes);
     let indexed = stl_io::read_stl(&mut cursor)
         .map_err(|e| AssetError::Parse(format!("STL decode failed: {e}")))?;
+    if indexed.vertices.len() > MAX_MESH_VERTICES {
+        return Err(AssetError::Parse(format!(
+            "STL vertex count {} exceeds limit {}",
+            indexed.vertices.len(),
+            MAX_MESH_VERTICES
+        )));
+    }
+    if indexed.faces.len() > MAX_MESH_TRIANGLES {
+        return Err(AssetError::Parse(format!(
+            "STL triangle count {} exceeds limit {}",
+            indexed.faces.len(),
+            MAX_MESH_TRIANGLES
+        )));
+    }
+    let vert_count = indexed.vertices.len();
     let vertices: Vec<[f64; 3]> = indexed
         .vertices
         .iter()
         .map(|v| [v[0] as f64, v[1] as f64, v[2] as f64])
         .collect();
-    let triangles: Vec<[u32; 3]> = indexed
-        .faces
-        .iter()
-        .map(|f| {
-            [
-                f.vertices[0] as u32,
-                f.vertices[1] as u32,
-                f.vertices[2] as u32,
-            ]
-        })
-        .collect();
+    let mut triangles = Vec::with_capacity(indexed.faces.len());
+    for f in &indexed.faces {
+        if f.vertices[0] >= vert_count || f.vertices[1] >= vert_count || f.vertices[2] >= vert_count
+        {
+            return Err(AssetError::Parse(format!(
+                "STL face index {:?} out of bounds for {} vertices",
+                f.vertices, vert_count
+            )));
+        }
+        let i0 = u32::try_from(f.vertices[0])
+            .map_err(|_| AssetError::Parse("STL vertex index exceeds u32".into()))?;
+        let i1 = u32::try_from(f.vertices[1])
+            .map_err(|_| AssetError::Parse("STL vertex index exceeds u32".into()))?;
+        let i2 = u32::try_from(f.vertices[2])
+            .map_err(|_| AssetError::Parse("STL vertex index exceeds u32".into()))?;
+        triangles.push([i0, i1, i2]);
+    }
     Ok(TriangleMesh {
         vertices,
         triangles,
@@ -128,13 +157,59 @@ fn parse_obj(bytes: &[u8]) -> Result<TriangleMesh, AssetError> {
     let mut vertices = Vec::new();
     let mut triangles = Vec::new();
     for model in models {
-        let base = vertices.len() as u32;
         let pos = &model.mesh.positions;
+        if pos.len() % 3 != 0 {
+            return Err(AssetError::Parse(
+                "OBJ positions array length is not a multiple of 3".to_string(),
+            ));
+        }
+        let local_verts = pos.len() / 3;
+        let new_total_verts = vertices
+            .len()
+            .checked_add(local_verts)
+            .ok_or_else(|| AssetError::Parse("OBJ vertex count overflow".to_string()))?;
+        if new_total_verts > MAX_MESH_VERTICES {
+            return Err(AssetError::Parse(format!(
+                "OBJ vertex count {} exceeds limit {}",
+                new_total_verts, MAX_MESH_VERTICES
+            )));
+        }
+        let local_tris = model.mesh.indices.len() / 3;
+        let new_total_tris = triangles
+            .len()
+            .checked_add(local_tris)
+            .ok_or_else(|| AssetError::Parse("OBJ triangle count overflow".to_string()))?;
+        if new_total_tris > MAX_MESH_TRIANGLES {
+            return Err(AssetError::Parse(format!(
+                "OBJ triangle count {} exceeds limit {}",
+                new_total_tris, MAX_MESH_TRIANGLES
+            )));
+        }
+        let base = u32::try_from(vertices.len())
+            .map_err(|_| AssetError::Parse("OBJ base vertex index overflow".to_string()))?;
+        let local_verts_u32 = u32::try_from(local_verts)
+            .map_err(|_| AssetError::Parse("OBJ local vertex count overflow".to_string()))?;
+
         for chunk in pos.chunks_exact(3) {
             vertices.push([chunk[0] as f64, chunk[1] as f64, chunk[2] as f64]);
         }
         for tri in model.mesh.indices.chunks_exact(3) {
-            triangles.push([base + tri[0], base + tri[1], base + tri[2]]);
+            if tri[0] >= local_verts_u32 || tri[1] >= local_verts_u32 || tri[2] >= local_verts_u32 {
+                return Err(AssetError::Parse(format!(
+                    "OBJ face index {:?} out of bounds for {} local vertices",
+                    tri, local_verts_u32
+                )));
+            }
+            let i0 = base
+                .checked_add(tri[0])
+                .ok_or_else(|| AssetError::Parse("OBJ triangle index overflow".to_string()))?;
+            let i1 = base
+                .checked_add(tri[1])
+                .ok_or_else(|| AssetError::Parse("OBJ triangle index overflow".to_string()))?;
+            let i2 = base
+                .checked_add(tri[2])
+                .ok_or_else(|| AssetError::Parse("OBJ triangle index overflow".to_string()))?;
+            triangles.push([i0, i1, i2]);
         }
     }
     Ok(TriangleMesh {
@@ -161,6 +236,52 @@ fn parse_glb(bytes: &[u8]) -> Result<TriangleMesh, AssetError> {
 
     for mesh in doc.meshes() {
         for prim in mesh.primitives() {
+            if prim.mode() != gltf::mesh::Mode::Triangles {
+                return Err(AssetError::Parse(format!(
+                    "unsupported GLB primitive mode {:?}; expected Triangles",
+                    prim.mode()
+                )));
+            }
+            let Some(pos_acc) = prim.get(&gltf::Semantic::Positions) else {
+                continue;
+            };
+            let acc_vert_count = pos_acc.count();
+            let new_total_verts = vertices
+                .len()
+                .checked_add(acc_vert_count)
+                .ok_or_else(|| AssetError::Parse("GLB vertex count overflow".to_string()))?;
+            if new_total_verts > MAX_MESH_VERTICES {
+                return Err(AssetError::Parse(format!(
+                    "GLB vertex count {} exceeds limit {}",
+                    new_total_verts, MAX_MESH_VERTICES
+                )));
+            }
+            if let Some(idx_acc) = prim.indices() {
+                let acc_tri_count = idx_acc.count() / 3;
+                let new_total_tris = triangles
+                    .len()
+                    .checked_add(acc_tri_count)
+                    .ok_or_else(|| AssetError::Parse("GLB triangle count overflow".to_string()))?;
+                if new_total_tris > MAX_MESH_TRIANGLES {
+                    return Err(AssetError::Parse(format!(
+                        "GLB triangle count {} exceeds limit {}",
+                        new_total_tris, MAX_MESH_TRIANGLES
+                    )));
+                }
+            } else {
+                let acc_tri_count = acc_vert_count / 3;
+                let new_total_tris = triangles
+                    .len()
+                    .checked_add(acc_tri_count)
+                    .ok_or_else(|| AssetError::Parse("GLB triangle count overflow".to_string()))?;
+                if new_total_tris > MAX_MESH_TRIANGLES {
+                    return Err(AssetError::Parse(format!(
+                        "GLB triangle count {} exceeds limit {}",
+                        new_total_tris, MAX_MESH_TRIANGLES
+                    )));
+                }
+            }
+
             let reader = prim.reader(|buf| match buf.source() {
                 gltf::buffer::Source::Bin => Some(bin),
                 _ => None,
@@ -168,22 +289,72 @@ fn parse_glb(bytes: &[u8]) -> Result<TriangleMesh, AssetError> {
             let Some(positions) = reader.read_positions() else {
                 continue;
             };
-            let base = vertices.len() as u32;
+            let base = u32::try_from(vertices.len())
+                .map_err(|_| AssetError::Parse("GLB base vertex index overflow".to_string()))?;
             let mut local_count = 0u32;
             for p in positions {
+                if vertices.len() >= MAX_MESH_VERTICES {
+                    return Err(AssetError::Parse(format!(
+                        "GLB vertex count exceeds limit {}",
+                        MAX_MESH_VERTICES
+                    )));
+                }
                 vertices.push([p[0] as f64, p[1] as f64, p[2] as f64]);
-                local_count += 1;
+                local_count = local_count
+                    .checked_add(1)
+                    .ok_or_else(|| AssetError::Parse("GLB local vertex overflow".to_string()))?;
             }
             if let Some(indices) = reader.read_indices() {
-                let idx: Vec<u32> = indices.into_u32().collect();
-                for tri in idx.chunks_exact(3) {
-                    triangles.push([base + tri[0], base + tri[1], base + tri[2]]);
+                let mut iter = indices.into_u32();
+                while let (Some(a), Some(b), Some(c)) = (iter.next(), iter.next(), iter.next()) {
+                    if a >= local_count || b >= local_count || c >= local_count {
+                        return Err(AssetError::Parse(format!(
+                            "GLB triangle index [{a}, {b}, {c}] out of bounds for {local_count} local vertices"
+                        )));
+                    }
+                    if triangles.len() >= MAX_MESH_TRIANGLES {
+                        return Err(AssetError::Parse(format!(
+                            "GLB triangle count exceeds limit {}",
+                            MAX_MESH_TRIANGLES
+                        )));
+                    }
+                    let i0 = base.checked_add(a).ok_or_else(|| {
+                        AssetError::Parse("GLB triangle index overflow".to_string())
+                    })?;
+                    let i1 = base.checked_add(b).ok_or_else(|| {
+                        AssetError::Parse("GLB triangle index overflow".to_string())
+                    })?;
+                    let i2 = base.checked_add(c).ok_or_else(|| {
+                        AssetError::Parse("GLB triangle index overflow".to_string())
+                    })?;
+                    triangles.push([i0, i1, i2]);
                 }
             } else {
-                for i in (0..local_count).step_by(3) {
-                    if i + 2 < local_count {
-                        triangles.push([base + i, base + i + 1, base + i + 2]);
+                let mut i = 0u32;
+                while let Some(i2_local) = i.checked_add(2) {
+                    if i2_local >= local_count {
+                        break;
                     }
+                    if triangles.len() >= MAX_MESH_TRIANGLES {
+                        return Err(AssetError::Parse(format!(
+                            "GLB triangle count exceeds limit {}",
+                            MAX_MESH_TRIANGLES
+                        )));
+                    }
+                    let i0 = base.checked_add(i).ok_or_else(|| {
+                        AssetError::Parse("GLB triangle index overflow".to_string())
+                    })?;
+                    let i1 = base.checked_add(i + 1).ok_or_else(|| {
+                        AssetError::Parse("GLB triangle index overflow".to_string())
+                    })?;
+                    let i2 = base.checked_add(i2_local).ok_or_else(|| {
+                        AssetError::Parse("GLB triangle index overflow".to_string())
+                    })?;
+                    triangles.push([i0, i1, i2]);
+                    i = match i.checked_add(3) {
+                        Some(next) => next,
+                        None => break,
+                    };
                 }
             }
         }
@@ -667,23 +838,34 @@ pub fn decompose_convex(mesh: &TriangleMesh, spec: &ColliderSpec) -> Vec<ConvexH
         return vec![root_hull];
     }
 
-    let centroids: Vec<[f64; 3]> = mesh
-        .triangles
-        .iter()
-        .map(|&[a, b, c]| {
-            let va = mesh.vertices[a as usize];
-            let vb = mesh.vertices[b as usize];
-            let vc = mesh.vertices[c as usize];
-            [
+    let mut centroids: Vec<[f64; 3]> = Vec::with_capacity(mesh.triangles.len());
+    let mut valid_tri_indices: Vec<usize> = Vec::with_capacity(mesh.triangles.len());
+    for (ti, &[a, b, c]) in mesh.triangles.iter().enumerate() {
+        if let (Some(&va), Some(&vb), Some(&vc)) = (
+            mesh.vertices.get(a as usize),
+            mesh.vertices.get(b as usize),
+            mesh.vertices.get(c as usize),
+        ) {
+            let centroid = [
                 (va[0] + vb[0] + vc[0]) / 3.0,
                 (va[1] + vb[1] + vc[1]) / 3.0,
                 (va[2] + vb[2] + vc[2]) / 3.0,
-            ]
-        })
-        .collect();
+            ];
+            if centroid.iter().all(|v| v.is_finite()) {
+                centroids.push(centroid);
+                valid_tri_indices.push(ti);
+                continue;
+            }
+        }
+        centroids.push([0.0; 3]);
+    }
+
+    if valid_tri_indices.len() < 8 {
+        return vec![root_hull];
+    }
 
     let mut parts = vec![Part {
-        tri_indices: (0..mesh.triangles.len()).collect(),
+        tri_indices: valid_tri_indices,
         hull: root_hull,
     }];
 
@@ -706,7 +888,8 @@ pub fn decompose_convex(mesh: &TriangleMesh, spec: &ColliderSpec) -> Vec<ConvexH
                 coords.sort_by(|a, b| a.total_cmp(b));
                 let n = coords.len();
                 for frac in [0.25, 0.5, 0.75] {
-                    let pivot = coords[((n as f64) * frac) as usize];
+                    let pivot_idx = (((n as f64) * frac) as usize).min(n.saturating_sub(1));
+                    let pivot = coords[pivot_idx];
                     let mut left = Vec::new();
                     let mut right = Vec::new();
                     for &ti in &part.tri_indices {
@@ -759,10 +942,18 @@ pub fn decompose_convex(mesh: &TriangleMesh, spec: &ColliderSpec) -> Vec<ConvexH
 fn gather_tri_points(mesh: &TriangleMesh, tri_indices: &[usize]) -> Vec<[f64; 3]> {
     let mut pts = Vec::with_capacity(tri_indices.len() * 3);
     for &ti in tri_indices {
-        let [a, b, c] = mesh.triangles[ti];
-        pts.push(mesh.vertices[a as usize]);
-        pts.push(mesh.vertices[b as usize]);
-        pts.push(mesh.vertices[c as usize]);
+        let Some(&[a, b, c]) = mesh.triangles.get(ti) else {
+            continue;
+        };
+        if let (Some(&va), Some(&vb), Some(&vc)) = (
+            mesh.vertices.get(a as usize),
+            mesh.vertices.get(b as usize),
+            mesh.vertices.get(c as usize),
+        ) {
+            pts.push(va);
+            pts.push(vb);
+            pts.push(vc);
+        }
     }
     pts
 }
@@ -939,9 +1130,10 @@ fn compute_and_store(
                 hulls: hulls.iter().map(CachedHullBits::from).collect(),
             };
             if let Ok(json_bytes) = serde_json::to_vec(&payload) {
-                let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-                if fs::write(&tmp, json_bytes).is_ok() {
-                    let _ = fs::rename(&tmp, path);
+                let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let tmp = path.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
+                if fs::write(&tmp, json_bytes).is_ok() && fs::rename(&tmp, path).is_err() {
+                    let _ = fs::remove_file(&tmp);
                 }
             }
         }
@@ -1318,6 +1510,165 @@ mod tests {
         assert!(second.cache_hit, "second run must hit SHA-256 cache");
         assert_eq!(first.content_sha256, second.content_sha256);
         assert_eq!(first.hulls, second.hulls);
+
+        let _ = fs::remove_dir_all(&tmp_cache);
+    }
+
+    #[test]
+    fn malformed_obj_and_glb_rejected_and_decompose_handles_oob_indices() {
+        // 1. OBJ with out-of-bounds vertex index
+        let bad_obj = b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 9999\n";
+        let err = load_mesh_bytes(bad_obj, MeshFormat::Obj, 1.0);
+        assert!(
+            err.is_err(),
+            "OBJ with out-of-bounds face index must fail parsing"
+        );
+
+        // 2. GLB with non-triangle primitive mode (mode=1: Lines)
+        let build_custom_glb = |mode: u32, claimed_vert_count: usize, indices: &[u32]| -> Vec<u8> {
+            let mut bin = Vec::new();
+            let verts = [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+            for v in &verts {
+                for c in v {
+                    bin.extend_from_slice(&c.to_le_bytes());
+                }
+            }
+            let pos_len = bin.len();
+            let idx_offset = bin.len();
+            for &i in indices {
+                bin.extend_from_slice(&i.to_le_bytes());
+            }
+            let idx_len = bin.len() - idx_offset;
+            while bin.len() % 4 != 0 {
+                bin.push(0);
+            }
+            let json_obj = serde_json::json!({
+                "asset": { "version": "2.0" },
+                "buffers": [{ "byteLength": bin.len() }],
+                "bufferViews": [
+                    { "buffer": 0, "byteOffset": 0, "byteLength": pos_len },
+                    { "buffer": 0, "byteOffset": idx_offset, "byteLength": idx_len }
+                ],
+                "accessors": [
+                    {
+                        "bufferView": 0,
+                        "componentType": 5126,
+                        "count": claimed_vert_count,
+                        "type": "VEC3",
+                        "min": [0.0, 0.0, 0.0],
+                        "max": [1.0, 1.0, 0.0]
+                    },
+                    {
+                        "bufferView": 1,
+                        "componentType": 5125,
+                        "count": indices.len(),
+                        "type": "SCALAR"
+                    }
+                ],
+                "meshes": [{
+                    "primitives": [{
+                        "mode": mode,
+                        "attributes": { "POSITION": 0 },
+                        "indices": 1
+                    }]
+                }]
+            });
+            let mut json_bytes = serde_json::to_vec(&json_obj).unwrap();
+            while json_bytes.len() % 4 != 0 {
+                json_bytes.push(b' ');
+            }
+            let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+            let mut glb = Vec::with_capacity(total_len);
+            glb.extend_from_slice(b"glTF");
+            glb.extend_from_slice(&2u32.to_le_bytes());
+            glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+            glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+            glb.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
+            glb.extend_from_slice(&json_bytes);
+            glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+            glb.extend_from_slice(&0x004E4942u32.to_le_bytes());
+            glb.extend_from_slice(&bin);
+            glb
+        };
+
+        let lines_glb = build_custom_glb(1, 3, &[0, 1, 2]);
+        assert!(
+            load_mesh_bytes(&lines_glb, MeshFormat::Glb, 1.0).is_err(),
+            "GLB non-triangle mode must be rejected"
+        );
+
+        let oob_glb = build_custom_glb(4, 3, &[0, 1, 999]);
+        assert!(
+            load_mesh_bytes(&oob_glb, MeshFormat::Glb, 1.0).is_err(),
+            "GLB with out-of-bounds triangle index must be rejected"
+        );
+
+        let oom_glb = build_custom_glb(4, MAX_MESH_VERTICES + 10, &[0, 1, 2]);
+        assert!(
+            load_mesh_bytes(&oom_glb, MeshFormat::Glb, 1.0).is_err(),
+            "GLB exceeding MAX_MESH_VERTICES must be rejected before allocation"
+        );
+
+        // 3. decompose_convex with corrupted OOB triangle indices must never panic
+        let mut corrupt = make_l_bracket_mesh();
+        corrupt.triangles.push([0, 1, 999_999]);
+        corrupt.triangles.push([u32::MAX, 2, 3]);
+        let hulls = decompose_convex(
+            &corrupt,
+            &ColliderSpec {
+                mode: ColliderMode::Coacd,
+                max_hulls: 4,
+                threshold: 0.04,
+            },
+        );
+        assert!(!hulls.is_empty());
+    }
+
+    #[test]
+    fn concurrent_actua_cache_writes_are_race_free() {
+        use std::sync::Arc;
+        use std::thread;
+
+        let mesh = Arc::new(make_l_bracket_mesh());
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "actua-concurrent-cache-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_cache);
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let m = Arc::clone(&mesh);
+            let dir = tmp_cache.clone();
+            handles.push(thread::spawn(move || {
+                let cache = AssetCache::new(dir);
+                let spec = ColliderSpec {
+                    mode: ColliderMode::Coacd,
+                    max_hulls: 8,
+                    threshold: 0.04,
+                };
+                cache.analyze_and_decompose(&m, 1240.0, None, &spec, true)
+            }));
+        }
+
+        let results: Vec<MeshAnalysis> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let expected_sha = &results[0].content_sha256;
+        for r in &results {
+            assert_eq!(&r.content_sha256, expected_sha);
+            assert_eq!(r.hulls, results[0].hulls);
+        }
+
+        // Verify no leftover .tmp files remain after concurrent writes
+        let convex_dir = tmp_cache.join("convex");
+        let tmp_leftovers: Vec<_> = fs::read_dir(&convex_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            tmp_leftovers.is_empty(),
+            "leftover temp files after concurrent writes: {tmp_leftovers:?}"
+        );
 
         let _ = fs::remove_dir_all(&tmp_cache);
     }
