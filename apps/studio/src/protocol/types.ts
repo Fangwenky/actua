@@ -1,13 +1,13 @@
 /**
- * Actua Web Studio <-> actua-server WebSocket Protocol Definitions (Phase 1 & Phase 2 / M1–M2)
+ * Actua Web Studio <-> actua-server WebSocket Protocol Definitions (Phase 1–3 / M1–M3)
  *
  * Strictly aligned with:
- * - docs/prd/actua-v1-prd-and-protocols.md (Sections 3, 4, 5)
+ * - docs/prd/actua-v1-prd-and-protocols.md (Sections 1.3, 3, 4, 5)
  * - docs/alignment.md (Dual WASM preview / Native authority & 200ms HANDOFF_BLENDING)
- * - docs/design/actua-ui-ux-spec.md (Semantic actors, TimelineDAG, Diff cards, Mode C PiP & Telemetry)
+ * - docs/design/actua-ui-ux-spec.md (Semantic actors, TimelineDAG, Diff cards, Mode C PiP, Drag-IK & Export)
  */
 
-export const STUDIO_PROTOCOL_VERSION = '0.2.0';
+export const STUDIO_PROTOCOL_VERSION = '0.3.0';
 export const DEFAULT_HANDOFF_BLEND_MS = 200;
 export const MIN_HANDOFF_BLEND_MS = 100;
 export const MAX_HANDOFF_BLEND_MS = 500;
@@ -15,6 +15,10 @@ export const MAX_HANDOFF_BLEND_MS = 500;
 export const MAX_CAMERA_PIP_DIMENSION = 4096;
 export const MAX_CAMERA_PIP_B64_LENGTH = 4 * 1024 * 1024; // ~3 MiB decoded ceiling
 export const MAX_JOINT_TELEMETRY_COUNT = 128;
+export const MAX_HUMAN_DIFF_METRIC_KEYS = 32;
+export const MAX_HUMAN_DIFF_SUMMARY_LEN = 2048;
+export const MAX_EXPORT_PATH_LEN = 1024;
+export const MAX_DRAG_IK_LINEAR_VEL_M_S = 5.0;
 
 export type Vec3 = [number, number, number];
 /** Unit quaternion [x, y, z, w] */
@@ -354,6 +358,36 @@ export interface PolicyStatusMsg {
   reset_action_chunk_count: number;
 }
 
+/* =========================================================
+ * PHASE 3 (M3) DRAG-IK, HUMAN DIFF & DATASET EXPORT MESSAGES
+ * ========================================================= */
+
+export type DragIkSource = 'mouse_gizmo' | 'keyboard' | 'gamepad';
+export type DatasetExportFormat = 'lerobot' | 'rlds' | 'actuabundle';
+
+export interface HumanDiffReadyMsg {
+  type: 'human_diff_ready';
+  diff_id: string;
+  intervention_kind: string;
+  entity: string;
+  step_range: [number, number];
+  delta_summary: string;
+  metric_deltas: Record<string, number>;
+  token_estimate: number;
+  cause_summary: string;
+}
+
+export interface ExportResultMsg {
+  type: 'export_result';
+  format: DatasetExportFormat;
+  ok: boolean;
+  output_path: string;
+  episode_steps: number;
+  human_intervention_steps: number;
+  sha256: string;
+  error?: string;
+}
+
 export type ServerToClientMessage =
   | SessionHelloMsg
   | PoseFrameMsg
@@ -365,7 +399,9 @@ export type ServerToClientMessage =
   | PongMsg
   | CameraPipFrameMsg
   | JointTelemetryFrameMsg
-  | PolicyStatusMsg;
+  | PolicyStatusMsg
+  | HumanDiffReadyMsg
+  | ExportResultMsg;
 
 /* =========================================================
  * STUDIO -> SERVER MESSAGES
@@ -379,6 +415,8 @@ export interface ClientHelloMsg {
     supports_handoff_blending: boolean;
     default_handoff_blend_ms: number;
     supports_human_perturb: boolean;
+    supports_drag_ik?: boolean;
+    supports_dataset_export?: boolean;
   };
 }
 
@@ -421,6 +459,22 @@ export interface InterveneCmdMsg {
   payload?: Record<string, unknown>;
 }
 
+export interface DragIkTargetCmd {
+  type: 'drag_ik_target';
+  target_pos: Vec3;
+  target_quat: Quat;
+  gripper_open: number;
+  max_linear_vel_m_s: number;
+  source: DragIkSource;
+}
+
+export interface ExportDatasetCmd {
+  type: 'export_dataset';
+  format: DatasetExportFormat;
+  branch_id: string;
+  include_cameras: boolean;
+}
+
 export interface PingMsg {
   type: 'ping';
   client_ts_ms: number;
@@ -430,6 +484,8 @@ export type ClientToServerMessage =
   | ClientHelloMsg
   | PlaybackCmdMsg
   | InterveneCmdMsg
+  | DragIkTargetCmd
+  | ExportDatasetCmd
   | PingMsg;
 
 /* =========================================================
@@ -462,8 +518,14 @@ const VALID_CAMERA_ENCODINGS = new Set<CameraPipEncoding>([
   'jpeg_b64',
 ]);
 const VALID_POLICY_CLOCK_MODES = new Set<PolicyClockMode>(['lockstep', 'paced']);
+const VALID_DRAG_IK_SOURCES = new Set<DragIkSource>(['mouse_gizmo', 'keyboard', 'gamepad']);
+const VALID_DATASET_EXPORT_FORMATS = new Set<DatasetExportFormat>(['lerobot', 'rlds', 'actuabundle']);
 const SAFE_CAMERA_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/;
+const SAFE_BRANCH_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_./@-]{0,127}$/;
+const SAFE_DIFF_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/;
+const SAFE_SHA256_RE = /^(?:sha256:)?[a-fA-F0-9]{8,128}$/;
 const STRICT_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+const QUAT_NORM_EPS = 1e-8;
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -487,6 +549,109 @@ function isNonNegativeFinite(v: unknown): v is number {
 
 function isSafeCameraId(v: unknown): v is string {
   return typeof v === 'string' && SAFE_CAMERA_ID_RE.test(v);
+}
+
+export function isSafeBranchId(v: unknown): v is string {
+  return typeof v === 'string' && SAFE_BRANCH_ID_RE.test(v) && !v.includes('..');
+}
+
+function isSafeDiffId(v: unknown): v is string {
+  return typeof v === 'string' && SAFE_DIFF_ID_RE.test(v);
+}
+
+export function isValidDragIkSource(v: unknown): v is DragIkSource {
+  return typeof v === 'string' && VALID_DRAG_IK_SOURCES.has(v as DragIkSource);
+}
+
+export function isValidDatasetExportFormat(v: unknown): v is DatasetExportFormat {
+  return typeof v === 'string' && VALID_DATASET_EXPORT_FORMATS.has(v as DatasetExportFormat);
+}
+
+/**
+ * Normalizes a 4-tuple quaternion [x, y, z, w] to unit length with zero-norm
+ * and non-finite guards (returning identity [0, 0, 0, 1] when degenerate).
+ */
+export function normalizeUnitQuat(q: Quat): Quat {
+  if (
+    !Array.isArray(q) ||
+    q.length !== 4 ||
+    !isFiniteNum(q[0]) ||
+    !isFiniteNum(q[1]) ||
+    !isFiniteNum(q[2]) ||
+    !isFiniteNum(q[3])
+  ) {
+    return [0, 0, 0, 1];
+  }
+  const norm = Math.hypot(q[0], q[1], q[2], q[3]);
+  if (!Number.isFinite(norm) || norm < QUAT_NORM_EPS) {
+    return [0, 0, 0, 1];
+  }
+  const inv = 1 / norm;
+  return [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv];
+}
+
+/**
+ * Strictly validates and constructs a WS 0.3.0 `drag_ik_target` command.
+ * Normalizes `target_quat` (with zero-norm guard), clamps `gripper_open` to [0, 1],
+ * requires finite `target_pos`, positive finite `max_linear_vel_m_s`, and a whitelisted `source`.
+ */
+export function buildDragIkTargetCmd(input: {
+  target_pos: Vec3;
+  target_quat: Quat;
+  gripper_open: number;
+  max_linear_vel_m_s: number;
+  source: DragIkSource;
+}): DragIkTargetCmd | null {
+  if (!isVec3(input.target_pos)) return null;
+  if (!isQuat(input.target_quat)) return null;
+  if (!isFiniteNum(input.gripper_open)) return null;
+  if (!isFiniteNum(input.max_linear_vel_m_s) || input.max_linear_vel_m_s <= 0) return null;
+  if (!isValidDragIkSource(input.source)) return null;
+
+  const quatNorm = Math.hypot(
+    input.target_quat[0],
+    input.target_quat[1],
+    input.target_quat[2],
+    input.target_quat[3]
+  );
+  const unitQuat: Quat =
+    Number.isFinite(quatNorm) && quatNorm >= QUAT_NORM_EPS
+      ? [
+          input.target_quat[0] / quatNorm,
+          input.target_quat[1] / quatNorm,
+          input.target_quat[2] / quatNorm,
+          input.target_quat[3] / quatNorm,
+        ]
+      : [0, 0, 0, 1];
+
+  return {
+    type: 'drag_ik_target',
+    target_pos: [input.target_pos[0], input.target_pos[1], input.target_pos[2]],
+    target_quat: unitQuat,
+    gripper_open: Math.max(0, Math.min(1, input.gripper_open)),
+    max_linear_vel_m_s: Math.min(MAX_DRAG_IK_LINEAR_VEL_M_S, input.max_linear_vel_m_s),
+    source: input.source,
+  };
+}
+
+/**
+ * Strictly validates and constructs a WS 0.3.0 `export_dataset` command.
+ */
+export function buildExportDatasetCmd(input: {
+  format: DatasetExportFormat;
+  branch_id: string;
+  include_cameras: boolean;
+}): ExportDatasetCmd | null {
+  if (!isValidDatasetExportFormat(input.format)) return null;
+  if (!isSafeBranchId(input.branch_id)) return null;
+  if (typeof input.include_cameras !== 'boolean') return null;
+
+  return {
+    type: 'export_dataset',
+    format: input.format,
+    branch_id: input.branch_id,
+    include_cameras: input.include_cameras,
+  };
 }
 
 function isValidBase64Payload(v: unknown): v is string {
@@ -822,6 +987,61 @@ export function decodeServerMessage(raw: string): ServerToClientMessage | null {
           return null;
         }
         return parsed as unknown as PolicyStatusMsg;
+      }
+      case 'human_diff_ready': {
+        if (
+          !isSafeDiffId(parsed.diff_id) ||
+          typeof parsed.intervention_kind !== 'string' ||
+          parsed.intervention_kind.trim().length === 0 ||
+          parsed.intervention_kind.length > 64 ||
+          typeof parsed.entity !== 'string' ||
+          parsed.entity.trim().length === 0 ||
+          parsed.entity.length > 128 ||
+          !Array.isArray(parsed.step_range) ||
+          parsed.step_range.length !== 2 ||
+          !isNonNegativeInt(parsed.step_range[0]) ||
+          !isNonNegativeInt(parsed.step_range[1]) ||
+          parsed.step_range[1] < parsed.step_range[0] ||
+          typeof parsed.delta_summary !== 'string' ||
+          parsed.delta_summary.length > MAX_HUMAN_DIFF_SUMMARY_LEN ||
+          !isRecord(parsed.metric_deltas) ||
+          !isNonNegativeInt(parsed.token_estimate) ||
+          typeof parsed.cause_summary !== 'string' ||
+          parsed.cause_summary.length > MAX_HUMAN_DIFF_SUMMARY_LEN
+        ) {
+          return null;
+        }
+        const entries = Object.entries(parsed.metric_deltas);
+        if (entries.length > MAX_HUMAN_DIFF_METRIC_KEYS) {
+          return null;
+        }
+        for (const [k, v] of entries) {
+          if (k.trim().length === 0 || k.length > 64 || !isFiniteNum(v)) {
+            return null;
+          }
+        }
+        return parsed as unknown as HumanDiffReadyMsg;
+      }
+      case 'export_result': {
+        if (
+          !isValidDatasetExportFormat(parsed.format) ||
+          typeof parsed.ok !== 'boolean' ||
+          typeof parsed.output_path !== 'string' ||
+          parsed.output_path.length > MAX_EXPORT_PATH_LEN ||
+          !isNonNegativeInt(parsed.episode_steps) ||
+          !isNonNegativeInt(parsed.human_intervention_steps) ||
+          typeof parsed.sha256 !== 'string' ||
+          parsed.sha256.length > 140 ||
+          !isOptionalString(parsed.error) ||
+          (typeof parsed.error === 'string' && parsed.error.length > MAX_EXPORT_PATH_LEN)
+        ) {
+          return null;
+        }
+        if (parsed.ok) {
+          if (parsed.output_path.trim().length === 0) return null;
+          if (!SAFE_SHA256_RE.test(parsed.sha256)) return null;
+        }
+        return parsed as unknown as ExportResultMsg;
       }
       default:
         return null;

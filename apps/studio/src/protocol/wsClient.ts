@@ -8,13 +8,21 @@ import {
   ClientToServerMessage,
   ControlState,
   DEFAULT_HANDOFF_BLEND_MS,
+  DatasetExportFormat,
+  DragIkSource,
+  ExportResultMsg,
+  HumanDiffReadyMsg,
   JointTelemetryFrameMsg,
   PlaybackAction,
   PolicyStatusMsg,
   PoseFrameMsg,
+  Quat,
   RigidBodyPose,
   STUDIO_PROTOCOL_VERSION,
   ServerToClientMessage,
+  Vec3,
+  buildDragIkTargetCmd,
+  buildExportDatasetCmd,
   decodeServerMessage,
   encodeClientMessage,
   makeCameraPipChannelKey,
@@ -57,6 +65,8 @@ export interface WsClientListeners {
   onCameraPipFrame?: (frame: CameraPipFrameMsg) => void;
   onJointTelemetryFrame?: (frame: JointTelemetryFrameMsg) => void;
   onPolicyStatus?: (status: PolicyStatusMsg) => void;
+  onHumanDiffReady?: (diff: HumanDiffReadyMsg) => void;
+  onExportResult?: (result: ExportResultMsg) => void;
 }
 
 export interface ActuaWsClientOptions {
@@ -118,6 +128,8 @@ export class ActuaWsClient {
   private latestCameraPipFrames = new Map<string, CameraPipFrameMsg>();
   private latestJointTelemetry: JointTelemetryFrameMsg | null = null;
   private latestPolicyStatus: PolicyStatusMsg | null = null;
+  private latestHumanDiff: HumanDiffReadyMsg | null = null;
+  private latestExportResult: ExportResultMsg | null = null;
   private listeners: WsClientListeners = {};
   private wsFactory: WebSocketFactory;
   private now: () => number;
@@ -178,10 +190,20 @@ export class ActuaWsClient {
     return this.latestPolicyStatus;
   }
 
+  getLatestHumanDiff(): HumanDiffReadyMsg | null {
+    return this.latestHumanDiff;
+  }
+
+  getLatestExportResult(): ExportResultMsg | null {
+    return this.latestExportResult;
+  }
+
   private clearLiveEmbodiedState(): void {
     this.latestCameraPipFrames.clear();
     this.latestJointTelemetry = null;
     this.latestPolicyStatus = null;
+    this.latestHumanDiff = null;
+    this.latestExportResult = null;
   }
 
   getSnapshot(): WsClientSnapshot {
@@ -346,6 +368,35 @@ export class ActuaWsClient {
     });
   }
 
+  /**
+   * Sends a validated & quaternion-normalized WS 0.3.0 `drag_ik_target` command.
+   * Rejects invalid payloads before transmission and returns false when offline.
+   */
+  sendDragIkTarget(params: {
+    target_pos: Vec3;
+    target_quat: Quat;
+    gripper_open: number;
+    max_linear_vel_m_s: number;
+    source: DragIkSource;
+  }): boolean {
+    const cmd = buildDragIkTargetCmd(params);
+    if (!cmd) return false;
+    return this.send(cmd);
+  }
+
+  /**
+   * Sends a validated WS 0.3.0 `export_dataset` command (LeRobot / RLDS / ActuaBundle).
+   */
+  sendExportDataset(params: {
+    format: DatasetExportFormat;
+    branch_id: string;
+    include_cameras: boolean;
+  }): boolean {
+    const cmd = buildExportDatasetCmd(params);
+    if (!cmd) return false;
+    return this.send(cmd);
+  }
+
   private checkHandoffCompletion(): HandoffState {
     const state = this.handoff.getState(this.now());
     if (this.wasHandoffActive && !state.active) {
@@ -409,6 +460,8 @@ export class ActuaWsClient {
           supports_handoff_blending: true,
           default_handoff_blend_ms: DEFAULT_HANDOFF_BLEND_MS,
           supports_human_perturb: true,
+          supports_drag_ik: true,
+          supports_dataset_export: true,
         },
       });
     };
@@ -571,6 +624,16 @@ export class ActuaWsClient {
       case 'policy_status': {
         this.latestPolicyStatus = msg;
         this.listeners.onPolicyStatus?.(msg);
+        break;
+      }
+      case 'human_diff_ready': {
+        this.latestHumanDiff = msg;
+        this.listeners.onHumanDiffReady?.(msg);
+        break;
+      }
+      case 'export_result': {
+        this.latestExportResult = msg;
+        this.listeners.onExportResult?.(msg);
         break;
       }
       default:

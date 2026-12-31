@@ -62,12 +62,29 @@ export function formatProvenanceLabel(
   return 'Preview';
 }
 
-const WRITE_SHORTCUT_KEYS = new Set(['v', 'g', 'f', 'o', 'm', 't', '[', ']']);
+const WRITE_SHORTCUT_KEYS = new Set([
+  'v',
+  'g',
+  'f',
+  'o',
+  'm',
+  't',
+  'w',
+  'a',
+  's',
+  'd',
+  'q',
+  'e',
+  '[',
+  ']',
+]);
+const DRAG_IK_KEYS = new Set(['w', 'a', 's', 'd', 'q', 'e']);
 const READONLY_SHORTCUT_KEYS = new Set(['c', 'r', 'arrowleft', 'arrowright']);
 
 /**
  * Enforces read-only guard in Standalone Viewer Mode (viewMode === 'export').
- * Blocks all editing/perturbation/takeover shortcuts (v/g/f/o/m/t/Shift+T/[/]).
+ * Blocks all editing/perturbation/takeover/Drag-IK shortcuts (v/g/f/o/m/t/Shift+T/wasdqe/[/]).
+ * Permits read-only playback (Space), frame step (ArrowLeft/ArrowRight), Ghost (C), and camera reset (R).
  */
 export function canExecuteShortcut(
   viewMode: 'workspace' | 'export',
@@ -80,4 +97,26 @@ export function canExecuteShortcut(
   if (READONLY_SHORTCUT_KEYS.has(lower)) return true;
   if (WRITE_SHORTCUT_KEYS.has(lower)) return false;
   return false;
+}
+
+/**
+ * Enforces strict read-only guard for 6-DoF Drag-IK keyboard shortcuts (WASDQE + Space gripper toggle).
+ * Always returns false in Standalone Viewer Mode (`viewMode === 'export'`) or outside HUMAN_TAKEOVER.
+ */
+export function canExecuteDragIkShortcut(
+  viewMode: 'workspace' | 'export',
+  takeoverActive: boolean,
+  key: string,
+  code: string
+): boolean {
+  if (viewMode !== 'workspace' || !takeoverActive) return false;
+  if (code === 'Space') return true;
+  return DRAG_IK_KEYS.has(key.toLowerCase());
+}
+
+/**
+ * General read-only write-action guard for buttons, Gizmos, Gamepad IK, Diff send, and dataset exports.
+ */
+export function canExecuteWriteAction(viewMode: 'workspace' | 'export'): boolean {
+  return viewMode === 'workspace';
 }
