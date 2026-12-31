@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
@@ -161,18 +162,60 @@ class VlaClient:
 
         path = endpoint_override or self.act_path
         raw = self._request_json("POST", path, payload)
+
+        raw_actions = raw.get("actions")
+        if not isinstance(raw_actions, list) or len(raw_actions) == 0:
+            raise ValueError("VLA server returned empty or non-list 'actions'")
+        actions: list[list[float]] = []
+        expected_dof: int | None = None
+        for idx, row in enumerate(raw_actions):
+            if not isinstance(row, list) or len(row) == 0:
+                raise ValueError(f"VLA server returned empty or non-list action row at index {idx}")
+            parsed_row: list[float] = []
+            for j, v in enumerate(row):
+                if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+                    raise ValueError(f"VLA server returned non-finite action value at [{idx}][{j}]: {v!r}")
+                parsed_row.append(float(v))
+            if expected_dof is None:
+                expected_dof = len(parsed_row)
+            elif len(parsed_row) != expected_dof:
+                raise ValueError(
+                    f"VLA server returned inconsistent action DOF at row {idx}: "
+                    f"got {len(parsed_row)}, expected {expected_dof}"
+                )
+            actions.append(parsed_row)
+
+        raw_gripper = raw.get("gripper")
+        if not isinstance(raw_gripper, list) or len(raw_gripper) == 0:
+            raise ValueError("VLA server returned empty or non-list 'gripper'")
+        if len(raw_gripper) != len(actions):
+            raise ValueError(
+                f"VLA server returned mismatched lengths: len(actions)={len(actions)} != len(gripper)={len(raw_gripper)}"
+            )
+        gripper_vals: list[float] = []
+        for idx, g in enumerate(raw_gripper):
+            if isinstance(g, bool) or not isinstance(g, (int, float)) or not math.isfinite(float(g)):
+                raise ValueError(f"VLA server returned non-finite gripper value at [{idx}]: {g!r}")
+            gripper_vals.append(float(g))
+
+        dof_val = int(raw.get("dof", expected_dof or 0))
+        if expected_dof is not None and dof_val != expected_dof:
+            raise ValueError(
+                f"VLA server 'dof' ({dof_val}) does not match action width ({expected_dof})"
+            )
+
         chunk = VlaActionChunk(
             chunk_id=str(raw["chunk_id"]),
             step=int(raw["step"]),
-            chunk_size=int(raw["chunk_size"]),
-            dof=int(raw["dof"]),
+            chunk_size=int(raw.get("chunk_size", len(actions))),
+            dof=dof_val,
             control_mode=str(raw.get("control_mode", self.control_mode)),
             control_state=str(raw.get("control_state", control_state)),
             reset_acknowledged=bool(raw.get("reset_acknowledged", False)),
             phase=str(raw.get("phase", "")),
             phases=[str(p) for p in raw.get("phases", [])],
-            actions=[[float(v) for v in row] for row in raw["actions"]],
-            gripper=[float(g) for g in raw["gripper"]],
+            actions=actions,
+            gripper=gripper_vals,
             simulated_latency_ms=float(raw.get("simulated_latency_ms", 0.0)),
         )
         self.calls += 1

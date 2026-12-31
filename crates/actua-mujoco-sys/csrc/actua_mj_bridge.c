@@ -428,3 +428,19 @@ void actua_mjs_joint_set_type(mjsJoint* j, int joint_type) {
     if (!j) return;
     j->type = (mjtJoint)joint_type;
 }
+
+/* ---- Bounds-checked Jacobian helpers (Phase 3 6-DoF DLS Drag-IK) ---- */
+
+int actua_mj_jac_site(
+    const mjModel* m,
+    const mjData* d,
+    double* jacp,
+    double* jacr,
+    int site
+) {
+    if (m == NULL || d == NULL || site < 0 || site >= m->nsite) {
+        return 0;
+    }
+    mj_jacSite(m, d, jacp, jacr, site);
+    return 1;
+}

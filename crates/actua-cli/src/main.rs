@@ -11,14 +11,18 @@ use actua_bridge::{
 };
 use actua_dsl::{compile_dsl, CompileOptions};
 use actua_kernel::{
-    lint_scene_static, lint_zero_step_kernel, LintConfig, LintSeverity, RenderGeomPrimitive,
-    SceneSpec, SimKernel,
+    blend_handoff_action, lint_scene_static, lint_zero_step_kernel, HandoffBlendCurve, LintConfig,
+    LintSeverity, Perturbation, RenderGeomPrimitive, SceneSpec, SimKernel, DEFAULT_SPRING_KD,
+    DEFAULT_SPRING_KP, DEFAULT_SPRING_MAX_FORCE_N,
 };
 use actua_mcp::{run_stdio_server, Sandbox};
-use actua_mj::MuJoCoKernel;
+use actua_mj::{DragIkConfig, DragIkTarget, MuJoCoKernel};
 use actua_render::{render_four_view_sheet, render_four_views, RgbdCamera, RgbdRenderer};
 use actua_server::{encode_base64, spawn_server, StudioSession};
-use actua_timeline::{InterventionEvent, TimelineStore};
+use actua_timeline::{
+    collect_dsl_vfs_assets, record_actuabundle, replay_and_verify_bundle, ActorKind, ActuaBundle,
+    InterventionEvent, InterventionKind, InterventionPayload, TimelineStore,
+};
 use serde_json::{json, Value};
 use std::env;
 use std::fs;
@@ -43,6 +47,7 @@ fn main() -> ExitCode {
         "lint" => cmd_lint(&args[1..]),
         "run" => cmd_run_or_replay("run", &args[1..]),
         "replay" => cmd_run_or_replay("replay", &args[1..]),
+        "export" => cmd_export(&args[1..]),
         "serve" => cmd_serve(&args[1..]),
         "mcp" => cmd_mcp(&args[1..]),
         "bridge" => cmd_bridge(&args[1..]),
@@ -68,10 +73,11 @@ fn print_usage() {
            actua lint [--strict|--no-strict] [--json] [--format <json|text>] <file.actua>\n  \
            actua run [<file.actua> | --scene <file.actua> | --bundle <file.actuabundle>] [--log <events.json>] [--seed <n>] [--steps <n>] [--duration <sec> | --duration-s <sec>] [--summary] [--json] [--format <json|text>] [--render <dir>] [--export <path>] [--determinism-runs <n>]\n  \
            actua replay [<file.actua> | --scene <file.actua> | --bundle <file.actuabundle>] [--log <events.json>] [--seed <n>] [--steps <n>] [--duration-s <sec>] [--format <json|text>]\n  \
-           actua serve <file.actua> [--host 127.0.0.1] [--port 7310]\n  \
+           actua export [<file.actua> | --scene <file.actua>] [--log <events.json>] [--seed <n>] [--steps <n>] [--duration-s <sec>] [--adversarial-demo] --format actuabundle --out <path.actuabundle>\n  \
+           actua serve <file.actua> [--host 127.0.0.1] [--port 7310] [--root <dir>]\n  \
            actua mcp [--root <dir>]...\n  \
            actua bridge <file.actua> [--uds <sock>] [--tcp <host:port>] [--clock lockstep|paced] [--hz <rate>] [--depth-format Depth16|Depth32Float] [--record-log <path>] [--max-connections <n>]\n  \
-           actua rollout <file.actua> [--vla-url <http://...>] [--steps <n>] [--seed <n>] [--chunk-size <n>] [--simulate-handoff] [--record-log <path>] [--replay-log <path>] [--render-cam <name>] [--render-out <path>] [--format <json|text>]\n  \
+           actua rollout <file.actua> [--vla-url <http://...>] [--steps <n>] [--seed <n>] [--chunk-size <n>] [--simulate-handoff] [--takeover-trace <path>] [--blend-ms <ms>] [--record-log <path>] [--replay-log <path>] [--render-cam <name>] [--render-out <path>] [--format <json|text>]\n  \
            actua depth-fixture <file.actua> --out <fixture.json> [--depth-format Depth16|Depth32Float] [--depth-scale-m <0.001>]",
         env!("CARGO_PKG_VERSION")
     );
@@ -566,56 +572,19 @@ fn cmd_run_or_replay(mode: &str, args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let mut interventions: Vec<InterventionEvent> = Vec::new();
-    let mut bundle_steps: Option<u64> = None;
+    if let Some(ref bpath) = bundle_file {
+        return run_offline_bundle_replay(
+            mode,
+            Path::new(bpath),
+            seed_override,
+            det_runs,
+            format,
+            render_dir,
+        );
+    }
 
-    let (src, scene) = if let Some(ref bpath) = bundle_file {
-        let raw = match fs::read_to_string(bpath) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("{mode} bundle read error: {e}");
-                return ExitCode::from(1);
-            }
-        };
-        let bjson: Value = match serde_json::from_str(&raw) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("{mode} bundle parse error: {e}");
-                return ExitCode::from(1);
-            }
-        };
-        let dsl = match bjson.get("dsl_source").and_then(Value::as_str) {
-            Some(s) => s.to_string(),
-            None => {
-                eprintln!("{mode} bundle missing 'dsl_source'");
-                return ExitCode::from(1);
-            }
-        };
-        let bseed = seed_override.or_else(|| bjson.get("seed").and_then(Value::as_u64));
-        bundle_steps = bjson.get("step").and_then(Value::as_u64);
-        if let Some(ev_val) = bjson.get("interventions") {
-            if let Ok(parsed_ev) = serde_json::from_value::<Vec<InterventionEvent>>(ev_val.clone())
-            {
-                interventions = parsed_ev;
-            }
-        }
-        let bdir = Path::new(bpath).parent().map(Path::to_path_buf);
-        let opts = CompileOptions {
-            seed_override: bseed,
-            base_dir: bdir.clone(),
-            cache_dir: bdir.map(|d| d.join(".actua-cache")),
-            load_meshes: true,
-            ..Default::default()
-        };
-        let compiled = match compile_dsl(&dsl, &opts) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("{mode} bundle compile error: {e}");
-                return ExitCode::from(1);
-            }
-        };
-        (dsl, compiled)
-    } else {
+    let mut interventions: Vec<InterventionEvent> = Vec::new();
+    let (src, scene) = {
         let path = scene_file.as_deref().unwrap_or("");
         match compile_from_file(Path::new(path), seed_override) {
             Ok(x) => x,
@@ -656,8 +625,6 @@ fn cmd_run_or_replay(mode: &str, args: &[String]) -> ExitCode {
         s
     } else if let Some(dur) = duration_s {
         (dur / kernel.dt()).round().max(1.0) as u64
-    } else if let Some(bs) = bundle_steps {
-        bs.max(1)
     } else {
         (1.0 / kernel.dt()).round().max(1.0) as u64
     };
@@ -778,20 +745,47 @@ fn cmd_run_or_replay(mode: &str, args: &[String]) -> ExitCode {
             }
             "actuabundle" => {
                 let events = store.branch_events("main").unwrap_or_default();
-                let bundle = json!({
-                    "format": "actuabundle/v1",
-                    "branch": "main",
-                    "provenance": prov,
-                    "seed": scene.world.seed,
-                    "step": steps,
-                    "state_sha256": state_hash,
-                    "dsl_source": src,
-                    "interventions": events,
-                    "observe_summary": summary,
-                });
-                serde_json::to_vec_pretty(&bundle)
+                let search_roots: Vec<PathBuf> = scene_file
+                    .as_deref()
+                    .and_then(|p| Path::new(p).parent())
+                    .map(|p| {
+                        if p.as_os_str().is_empty() {
+                            PathBuf::from(".")
+                        } else {
+                            p.to_path_buf()
+                        }
+                    })
+                    .into_iter()
+                    .collect();
+                let scene_name = scene_file
+                    .as_deref()
+                    .and_then(|p| Path::new(p).file_stem())
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("actua_scene")
+                    .to_string();
+                collect_dsl_vfs_assets(&src, &search_roots)
                     .map_err(|e| e.to_string())
-                    .and_then(|b| fs::write(&exp, b).map_err(|e| e.to_string()))
+                    .and_then(|vfs_assets| {
+                        let mut rec_kernel =
+                            MuJoCoKernel::from_scene(&scene).map_err(|e| e.to_string())?;
+                        let bundle = record_actuabundle(
+                            scene_name,
+                            "main".to_string(),
+                            src.clone(),
+                            &scene,
+                            vfs_assets,
+                            scene.world.seed,
+                            steps,
+                            &events,
+                            &mut rec_kernel,
+                            Some(summary.clone()),
+                        )
+                        .map_err(|e| e.to_string())?;
+                        bundle
+                            .save_to_path(&exp)
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    })
             }
             _ => {
                 let bundle = json!({
@@ -855,12 +849,15 @@ fn cmd_serve(args: &[String]) -> ExitCode {
     let mut file: Option<String> = None;
     let mut host = "127.0.0.1".to_string();
     let mut port: u16 = 7310;
+    let mut export_root: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
-                println!("usage: actua serve <file.actua> [--host 127.0.0.1] [--port 7310]");
+                println!(
+                    "usage: actua serve <file.actua> [--host 127.0.0.1] [--port 7310] [--root <dir>]"
+                );
                 return ExitCode::SUCCESS;
             }
             "--host" => {
@@ -885,6 +882,14 @@ fn cmd_serve(args: &[String]) -> ExitCode {
                 }
                 i += 2;
             }
+            "--root" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --root requires a directory path");
+                    return ExitCode::from(2);
+                }
+                export_root = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
             a if !a.starts_with('-') && file.is_none() => {
                 file = Some(a.to_string());
                 i += 1;
@@ -897,7 +902,9 @@ fn cmd_serve(args: &[String]) -> ExitCode {
     }
 
     let Some(file) = file else {
-        eprintln!("usage: actua serve <file.actua> [--host 127.0.0.1] [--port 7310]");
+        eprintln!(
+            "usage: actua serve <file.actua> [--host 127.0.0.1] [--port 7310] [--root <dir>]"
+        );
         return ExitCode::from(2);
     };
 
@@ -914,13 +921,28 @@ fn cmd_serve(args: &[String]) -> ExitCode {
         .and_then(|s| s.to_str())
         .unwrap_or("actua_scene")
         .to_string();
-    let session = match StudioSession::from_scene(scene_name.clone(), scene_name, src, scene) {
+    let mut session = match StudioSession::from_scene(scene_name.clone(), scene_name, src, scene) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("serve init error: {e}");
             return ExitCode::from(1);
         }
     };
+    let asset_roots: Vec<PathBuf> = Path::new(&file)
+        .parent()
+        .map(|p| {
+            if p.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                p.to_path_buf()
+            }
+        })
+        .into_iter()
+        .collect();
+    session = session.with_asset_search_roots(asset_roots);
+    if let Some(root) = export_root {
+        session = session.with_export_root(root);
+    }
 
     let bind = format!("{host}:{port}");
     let rt = match tokio::runtime::Runtime::new() {
@@ -1221,6 +1243,8 @@ fn cmd_rollout(args: &[String]) -> ExitCode {
     let mut seed: Option<u64> = None;
     let mut chunk_size: usize = 16;
     let mut simulate_handoff = false;
+    let mut takeover_trace_path: Option<PathBuf> = None;
+    let mut blend_ms: f64 = 200.0;
     let mut record_log_path: Option<PathBuf> = None;
     let mut replay_log_path: Option<PathBuf> = None;
     let mut render_cam: Option<String> = None;
@@ -1231,7 +1255,7 @@ fn cmd_rollout(args: &[String]) -> ExitCode {
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
-                println!("usage: actua rollout <file.actua> [--vla-url <http://...>] [--steps <n>] [--seed <n>] [--chunk-size <n>] [--simulate-handoff] [--record-log <path>] [--replay-log <path>] [--render-cam <name>] [--render-out <path>] [--format <json|text>]");
+                println!("usage: actua rollout <file.actua> [--vla-url <http://...>] [--steps <n>] [--seed <n>] [--chunk-size <n>] [--simulate-handoff] [--takeover-trace <path>] [--blend-ms <ms>] [--record-log <path>] [--replay-log <path>] [--render-cam <name>] [--render-out <path>] [--format <json|text>]");
                 return ExitCode::SUCCESS;
             }
             "--vla-url" => {
@@ -1287,6 +1311,32 @@ fn cmd_rollout(args: &[String]) -> ExitCode {
             "--simulate-handoff" => {
                 simulate_handoff = true;
                 i += 1;
+            }
+            "--takeover-trace" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --takeover-trace requires a JSON output path");
+                    return ExitCode::from(2);
+                }
+                takeover_trace_path = Some(PathBuf::from(&args[i + 1]));
+                simulate_handoff = true;
+                i += 2;
+            }
+            "--blend-ms" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --blend-ms requires a number in [100, 500]");
+                    return ExitCode::from(2);
+                }
+                match args[i + 1].parse::<f64>() {
+                    Ok(v) if v.is_finite() && (100.0..=500.0).contains(&v) => blend_ms = v,
+                    _ => {
+                        eprintln!(
+                            "error: invalid --blend-ms '{}' (must be in [100, 500])",
+                            args[i + 1]
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
             }
             "--record-log" => {
                 if i + 1 >= args.len() {
@@ -1408,6 +1458,10 @@ fn cmd_rollout(args: &[String]) -> ExitCode {
             );
         }
         return ExitCode::SUCCESS;
+    }
+
+    if let Some(ref trace_out) = takeover_trace_path {
+        return run_takeover_trace_rollout(&scene, trace_out, blend_ms, format);
     }
 
     let eff_seed = seed.unwrap_or(scene.world.seed);
@@ -1703,5 +1757,774 @@ fn cmd_depth_fixture(args: &[String]) -> ExitCode {
             "cameras": cameras_json.len(),
         })
     );
+    ExitCode::SUCCESS
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn run_offline_bundle_replay(
+    mode: &str,
+    bundle_path: &Path,
+    seed_override: Option<u64>,
+    det_runs: usize,
+    format: OutputFormat,
+    render_dir: Option<PathBuf>,
+) -> ExitCode {
+    let mut bundle = match ActuaBundle::load_from_path(bundle_path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("{mode} bundle load error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Some(s) = seed_override {
+        bundle.seed = s;
+    }
+
+    // Materialize inlined vfs_assets into an isolated RAII temp directory so replay is 100% offline.
+    let tmp_dir = env::temp_dir().join(format!(
+        "actua_bundle_replay_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    if let Err(e) = fs::create_dir_all(&tmp_dir) {
+        eprintln!("{mode} temp dir error: {e}");
+        return ExitCode::from(1);
+    }
+    let _guard = TempDirGuard(tmp_dir.clone());
+    if let Err(e) = bundle.materialize_vfs_assets(&tmp_dir) {
+        eprintln!("{mode} bundle vfs materialize error: {e}");
+        return ExitCode::from(1);
+    }
+
+    let canon_tmp = fs::canonicalize(&tmp_dir).unwrap_or_else(|_| tmp_dir.clone());
+    let opts = CompileOptions {
+        seed_override: Some(bundle.seed),
+        base_dir: Some(tmp_dir.clone()),
+        cache_dir: Some(tmp_dir.join(".actua-cache")),
+        sandbox_roots: vec![canon_tmp],
+        load_meshes: true,
+        ..Default::default()
+    };
+    let scene = match compile_dsl(&bundle.dsl_source, &opts) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{mode} bundle compile error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let mut kernel = match MuJoCoKernel::from_scene(&scene) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("{mode} bundle kernel error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let report = match replay_and_verify_bundle(&bundle, &scene, &mut kernel) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("{mode} bundle replay error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if !report.bit_exact || !report.state_exact || !report.trajectory_exact {
+        eprintln!(
+            "{mode} bundle verification FAILED: bit_exact={} state_exact={} trajectory_exact={} max_linf_err={:.3e} max_body_pos_err={:.3e}",
+            report.bit_exact,
+            report.state_exact,
+            report.trajectory_exact,
+            report.max_linf_error,
+            report.max_body_pos_error_m,
+        );
+        return ExitCode::from(1);
+    }
+
+    for run in 1..det_runs {
+        let mut k_run = match MuJoCoKernel::from_scene(&scene) {
+            Ok(k) => k,
+            Err(e) => {
+                eprintln!("{mode} bundle kernel run {run} error: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        let r2 = match replay_and_verify_bundle(&bundle, &scene, &mut k_run) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("{mode} bundle replay run {run} error: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        if r2.replayed_state_sha256 != report.replayed_state_sha256
+            || r2.replayed_trajectory_sha256 != report.replayed_trajectory_sha256
+        {
+            eprintln!("{mode} bundle determinism failure at run {run}");
+            return ExitCode::from(1);
+        }
+    }
+
+    if let Some(dir) = render_dir {
+        let _ = fs::create_dir_all(&dir);
+        let bodies = kernel.body_states();
+        let contacts = kernel.contacts();
+        let sheet = render_four_view_sheet(&scene, &bodies, &contacts, 240, 180);
+        let _ = fs::write(dir.join("4view.png"), sheet.to_png());
+    }
+
+    let sim_time_s = report.sim_time_s;
+    if format == OutputFormat::Json {
+        let payload = json!({
+            "mode": mode,
+            "bundle_format_version": bundle.format_version,
+            "scene_name": bundle.scene_name,
+            "branch": bundle.branch,
+            "provenance": report.provenance,
+            "seed": bundle.seed,
+            "steps": report.steps,
+            "sim_time_s": sim_time_s,
+            "state_sha256": report.replayed_state_sha256,
+            "expected_state_sha256": report.recorded_state_sha256,
+            "trajectory_sha256": report.replayed_trajectory_sha256,
+            "expected_trajectory_sha256": report.recorded_trajectory_sha256,
+            "step_digests": report.step_digests,
+            "bit_exact": report.bit_exact,
+            "max_linf_error": report.max_linf_error,
+            "max_body_pos_error_m": report.max_body_pos_error_m,
+            "max_qpos_error": report.max_qpos_error,
+            "max_ee_pos_error_m": report.max_ee_pos_error_m,
+            "human_intervention_steps": report.human_intervention_steps,
+            "interventions_replayed": bundle.intervention_log.len(),
+        });
+        println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+    } else {
+        println!(
+            "actua {mode} BUNDLE OK: scene={}, steps={}, bit_exact={}, max_linf_error={:.1e}, state_sha256={}, trajectory_sha256={}",
+            bundle.scene_name,
+            report.steps,
+            report.bit_exact,
+            report.max_linf_error,
+            &report.replayed_state_sha256[..16.min(report.replayed_state_sha256.len())],
+            &report.replayed_trajectory_sha256[..16.min(report.replayed_trajectory_sha256.len())],
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_export(args: &[String]) -> ExitCode {
+    let mut scene_file: Option<String> = None;
+    let mut log_file: Option<String> = None;
+    let mut seed_override: Option<u64> = None;
+    let mut steps_override: Option<u64> = None;
+    let mut duration_s: Option<f64> = None;
+    let mut format_str = "actuabundle".to_string();
+    let mut out_path: Option<PathBuf> = None;
+    let mut adversarial_demo = false;
+    let mut out_fmt = OutputFormat::Json;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "usage: actua export [<file.actua> | --scene <file.actua>] [--log <events.json>] [--seed <n>] [--steps <n>] [--duration-s <sec>] [--adversarial-demo] --format actuabundle --out <path.actuabundle>"
+                );
+                return ExitCode::SUCCESS;
+            }
+            "--scene" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --scene requires a path");
+                    return ExitCode::from(2);
+                }
+                scene_file = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--log" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --log requires a path");
+                    return ExitCode::from(2);
+                }
+                log_file = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--seed" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --seed requires an integer");
+                    return ExitCode::from(2);
+                }
+                match args[i + 1].parse::<u64>() {
+                    Ok(v) => seed_override = Some(v),
+                    Err(_) => {
+                        eprintln!("error: invalid --seed '{}'", args[i + 1]);
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            "--steps" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --steps requires a positive integer");
+                    return ExitCode::from(2);
+                }
+                match args[i + 1].parse::<u64>() {
+                    Ok(v) if v >= 1 => steps_override = Some(v),
+                    _ => {
+                        eprintln!("error: invalid --steps '{}'", args[i + 1]);
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            "--duration" | "--duration-s" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: {} requires a positive number", args[i]);
+                    return ExitCode::from(2);
+                }
+                match args[i + 1].parse::<f64>() {
+                    Ok(v) if v.is_finite() && v > 0.0 => duration_s = Some(v),
+                    _ => {
+                        eprintln!("error: invalid {} '{}'", args[i], args[i + 1]);
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            "--format" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --format requires 'actuabundle'");
+                    return ExitCode::from(2);
+                }
+                format_str = args[i + 1].to_ascii_lowercase();
+                i += 2;
+            }
+            "--out" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --out requires a file path");
+                    return ExitCode::from(2);
+                }
+                out_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--adversarial-demo" => {
+                adversarial_demo = true;
+                i += 1;
+            }
+            "--text" => {
+                out_fmt = OutputFormat::Text;
+                i += 1;
+            }
+            a if !a.starts_with('-') && scene_file.is_none() => {
+                scene_file = Some(a.to_string());
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unknown or unexpected argument '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let (Some(scene_path), Some(out_path)) = (scene_file, out_path) else {
+        eprintln!(
+            "usage: actua export [<file.actua> | --scene <file.actua>] [--log <events.json>] [--seed <n>] [--steps <n>] [--adversarial-demo] --format actuabundle --out <path.actuabundle>"
+        );
+        return ExitCode::from(2);
+    };
+    if format_str != "actuabundle" {
+        eprintln!(
+            "error: unsupported export format '{format_str}' in M3 PR 1 (supported: 'actuabundle'; LeRobot/RLDS coming in M3 PR 2)"
+        );
+        return ExitCode::from(2);
+    }
+
+    let (src, scene) = match compile_from_file(Path::new(&scene_path), seed_override) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("export compile error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let mut kernel = match MuJoCoKernel::from_scene(&scene) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("export kernel error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let steps = if let Some(s) = steps_override {
+        s
+    } else if let Some(dur) = duration_s {
+        (dur / kernel.dt()).round().max(1.0) as u64
+    } else {
+        200
+    };
+
+    let mut interventions: Vec<InterventionEvent> = Vec::new();
+    if let Some(ref lpath) = log_file {
+        let raw = match fs::read_to_string(lpath) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("export log read error: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        match serde_json::from_str::<Vec<InterventionEvent>>(&raw) {
+            Ok(evs) => interventions.extend(evs),
+            Err(e) => {
+                eprintln!("export log parse error: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+    if adversarial_demo {
+        let target_entity = scene
+            .entities
+            .iter()
+            .find(|e| e.name == "cup")
+            .or_else(|| {
+                scene
+                    .entities
+                    .iter()
+                    .find(|e| !e.is_static && e.robot.is_none())
+            })
+            .map(|e| e.name.clone());
+        if let Some(ent) = target_entity {
+            let base_pos = kernel
+                .body_state(&ent)
+                .map(|b| b.pos)
+                .unwrap_or([0.14, -0.04, 0.80]);
+            let drag_step = (steps / 4).max(1);
+            interventions.push(InterventionEvent {
+                event_id: 1,
+                step: drag_step,
+                actor: ActorKind::HumanViewport,
+                kind: InterventionKind::DragForce,
+                entity: Some(ent),
+                payload: InterventionPayload::DragForce {
+                    target_pos: [base_pos[0] + 0.06, base_pos[1] + 0.04, base_pos[2] + 0.02],
+                    kp: DEFAULT_SPRING_KP,
+                    kd: DEFAULT_SPRING_KD,
+                    max_force_n: DEFAULT_SPRING_MAX_FORCE_N.min(18.0),
+                    duration_steps: 40,
+                },
+            });
+        }
+    }
+
+    let search_roots: Vec<PathBuf> = Path::new(&scene_path)
+        .parent()
+        .map(|p| {
+            if p.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                p.to_path_buf()
+            }
+        })
+        .into_iter()
+        .collect();
+    let vfs_assets = match collect_dsl_vfs_assets(&src, &search_roots) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("export vfs asset error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let scene_name = Path::new(&scene_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("actua_scene")
+        .to_string();
+
+    let bundle = match record_actuabundle(
+        scene_name,
+        "main".to_string(),
+        src,
+        &scene,
+        vfs_assets,
+        scene.world.seed,
+        steps,
+        &interventions,
+        &mut kernel,
+        None,
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("export record error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let bytes = match bundle.save_to_path(&out_path) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("export write error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    if out_fmt == OutputFormat::Json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "format": "actuabundle",
+                "format_version": bundle.format_version,
+                "out": out_path.display().to_string(),
+                "bytes": bytes,
+                "steps": bundle.steps,
+                "seed": bundle.seed,
+                "interventions": bundle.intervention_log.len(),
+                "vfs_assets": bundle.vfs_assets.len(),
+                "state_sha256": bundle.state_sha256,
+                "trajectory_sha256": bundle.trajectory_sha256,
+            }))
+            .unwrap()
+        );
+    } else {
+        println!(
+            "actua export OK: {} ({} bytes, steps={}, trajectory_sha256={})",
+            out_path.display(),
+            bytes,
+            bundle.steps,
+            &bundle.trajectory_sha256[..16.min(bundle.trajectory_sha256.len())]
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_takeover_trace_rollout(
+    scene: &SceneSpec,
+    trace_out: &Path,
+    blend_duration_ms: f64,
+    format: OutputFormat,
+) -> ExitCode {
+    let mut kernel = match MuJoCoKernel::from_scene(scene) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("takeover trace kernel error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let dt_s = kernel.dt();
+    let control_period_steps: u64 = scene
+        .world
+        .control_rate_hz
+        .map(|hz| ((1.0 / hz.max(1.0)) / dt_s).round().max(1.0) as u64)
+        .unwrap_or(10)
+        .max(1);
+    let blend_steps = ((blend_duration_ms / 1000.0) / dt_s).round().max(1.0) as u64;
+
+    // Identify robot arm joints & EE site from scene.
+    let (robot_name, arm_joints, ee_site) =
+        if let Some(r_ent) = scene.entities.iter().find(|e| e.robot.is_some()) {
+            let rspec = r_ent.robot.as_ref().unwrap();
+            let joints: Vec<String> = rspec
+                .joint_groups
+                .get("arm")
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|j| format!("{}.{j}", r_ent.name))
+                .collect();
+            let site = format!(
+                "{}.{}",
+                r_ent.name,
+                rspec.ee_site.as_deref().unwrap_or("ee")
+            );
+            (r_ent.name.clone(), joints, site)
+        } else {
+            eprintln!("takeover trace requires a scene with a robot entity");
+            return ExitCode::from(1);
+        };
+    let arm_actuators: Vec<String> = arm_joints.iter().map(|j| format!("{j}_act")).collect();
+    let dof = arm_joints.len();
+    if dof == 0 {
+        eprintln!("robot '{robot_name}' has no arm joints");
+        return ExitCode::from(1);
+    }
+
+    let read_arm_qpos_qvel = |k: &MuJoCoKernel| -> (Vec<f64>, Vec<f64>) {
+        let jstates = k.joint_states();
+        let mut qpos = Vec::with_capacity(dof);
+        let mut qvel = Vec::with_capacity(dof);
+        for jname in &arm_joints {
+            if let Some(js) = jstates.iter().find(|j| &j.name == jname) {
+                qpos.push(js.qpos);
+                qvel.push(js.qvel);
+            } else {
+                qpos.push(0.0);
+                qvel.push(0.0);
+            }
+        }
+        (qpos, qvel)
+    };
+
+    // Settle the arm cleanly at its home equilibrium before recording sim_step=0
+    // so initial gravity droop does not inject an artificial startup transient.
+    let (q_init, _) = read_arm_qpos_qvel(&kernel);
+    for (act, &val) in arm_actuators.iter().zip(q_init.iter()) {
+        if let Some(ah) = kernel.resolve_actuator(act) {
+            let _ = kernel.apply_perturbation(&Perturbation::SetControl {
+                actuator: ah,
+                value: val,
+            });
+        }
+    }
+    let _ = kernel.step_n(150);
+
+    let (q_home, mut prev_qvel) = read_arm_qpos_qvel(&kernel);
+    let mut q_cmd_cur = q_home.clone();
+
+    let takeover_start: u64 = 200;
+    let handoff_start: u64 = 400;
+    let resume_start: u64 = handoff_start + blend_steps;
+    let total_steps: u64 = resume_start + 200;
+
+    let pre_chunk_id = "chunk_pre_001";
+    let post_chunk_id = "chunk_post_002";
+
+    let mut ee_takeover_start_pos = [0.0; 3];
+    let mut ee_takeover_start_quat = [1.0, 0.0, 0.0, 0.0];
+    let mut q_handoff_anchor = q_home.clone();
+    let mut ctrl_events: Vec<Value> = Vec::new();
+    let mut step_records: Vec<Value> = Vec::with_capacity(total_steps as usize);
+
+    for s in 0..total_steps {
+        let t_s = (s as f64) * dt_s;
+        let is_control_tick = (s % control_period_steps) == 0;
+
+        let (
+            state_str,
+            actor_str,
+            applied_chunk_id,
+            policy_obs_delivered,
+            policy_cmd_discarded,
+            q_des,
+        ) = if s < takeover_start {
+            let target: Vec<f64> = (0..dof)
+                .map(|j| {
+                    let amp = 0.06;
+                    q_home[j] + amp * (1.0 * t_s + 0.25 * (j as f64)).sin()
+                        - amp * (0.25 * (j as f64)).sin()
+                })
+                .collect();
+            (
+                "POLICY_AUTONOMOUS",
+                "policy:vla",
+                Some(pre_chunk_id),
+                is_control_tick,
+                false,
+                target,
+            )
+        } else if s < handoff_start {
+            if s == takeover_start {
+                let (cur_q, _) = read_arm_qpos_qvel(&kernel);
+                if let Some(ee) = kernel.site_state(&ee_site) {
+                    ee_takeover_start_pos = ee.pos;
+                    ee_takeover_start_quat = ee.quat;
+                }
+                ctrl_events.push(json!({
+                    "sim_step": s,
+                    "event_kind": "CONTROL_STATE_CHANGE",
+                    "prev_state": "POLICY_AUTONOMOUS",
+                    "new_state": "HUMAN_TAKEOVER",
+                    "reset_action_chunk": true,
+                    "current_qpos": cur_q,
+                }));
+            }
+            let u = ((s - takeover_start) as f64)
+                / ((handoff_start - takeover_start - 1).max(1) as f64);
+            let ease = 3.0 * u * u - 2.0 * u * u * u;
+            let ee_target = [
+                ee_takeover_start_pos[0] + 0.045 * ease,
+                ee_takeover_start_pos[1] + 0.030 * ease,
+                ee_takeover_start_pos[2] - 0.020 * ease,
+            ];
+            let ik_target = DragIkTarget {
+                site_name: ee_site.clone(),
+                target_pos: ee_target,
+                target_quat_wxyz: Some(ee_takeover_start_quat),
+                arm_joints: arm_joints.clone(),
+            };
+            let ik_cfg = DragIkConfig {
+                max_joint_vel_rad_s: 0.75,
+                step_dt_s: Some(dt_s),
+                max_iterations: 4,
+                ..DragIkConfig::default()
+            };
+            let target = match kernel.solve_drag_ik(&ik_target, &ik_cfg) {
+                Ok(sol) if sol.q_target.len() == dof => sol.q_target,
+                _ => q_cmd_cur.clone(),
+            };
+            (
+                "HUMAN_TAKEOVER",
+                "human:teleop_ik",
+                None,
+                is_control_tick, // Shadow Observe active!
+                is_control_tick, // Stale policy commands discarded!
+                target,
+            )
+        } else if s < resume_start {
+            if s == handoff_start {
+                let (cur_q, _) = read_arm_qpos_qvel(&kernel);
+                q_handoff_anchor = q_cmd_cur.clone();
+                ctrl_events.push(json!({
+                    "sim_step": s,
+                    "event_kind": "HANDOFF_READY",
+                    "prev_state": "HUMAN_TAKEOVER",
+                    "new_state": "HANDOFF_BLENDING",
+                    "reset_action_chunk": true,
+                    "blend_duration_ms": blend_duration_ms,
+                    "current_qpos": cur_q,
+                    "fresh_chunk_id": post_chunk_id,
+                }));
+            }
+            let u = ((s - handoff_start + 1) as f64) / (blend_steps as f64);
+            let dt_rel = ((s - handoff_start) as f64) * dt_s;
+            let q_policy_fresh: Vec<f64> = (0..dof)
+                .map(|j| {
+                    q_handoff_anchor[j] + 0.06 * (1.1 * dt_rel + 0.25 * (j as f64)).sin()
+                        - 0.06 * (0.25 * (j as f64)).sin()
+                })
+                .collect();
+            let (blended, _) = blend_handoff_action(
+                &q_handoff_anchor,
+                1.0,
+                &q_policy_fresh,
+                1.0,
+                u,
+                HandoffBlendCurve::Cosine,
+            );
+            (
+                "HANDOFF_BLENDING",
+                "arbiter:handoff_blend",
+                Some(post_chunk_id),
+                is_control_tick,
+                false,
+                blended,
+            )
+        } else {
+            if s == resume_start {
+                let (cur_q, _) = read_arm_qpos_qvel(&kernel);
+                ctrl_events.push(json!({
+                    "sim_step": s,
+                    "event_kind": "HANDOFF_COMPLETE",
+                    "prev_state": "HANDOFF_BLENDING",
+                    "new_state": "POLICY_AUTONOMOUS",
+                    "reset_action_chunk": false,
+                    "current_qpos": cur_q,
+                }));
+            }
+            let dt_rel = ((s - handoff_start) as f64) * dt_s;
+            let target: Vec<f64> = (0..dof)
+                .map(|j| {
+                    q_handoff_anchor[j] + 0.06 * (1.1 * dt_rel + 0.25 * (j as f64)).sin()
+                        - 0.06 * (0.25 * (j as f64)).sin()
+                })
+                .collect();
+            (
+                "POLICY_AUTONOMOUS",
+                "policy:vla",
+                Some(post_chunk_id),
+                is_control_tick,
+                false,
+                target,
+            )
+        };
+
+        // Smooth rate-limited actuation command (eliminates high-frequency step impulses).
+        let max_dq = 0.0025;
+        for j in 0..dof {
+            let delta = (q_des[j] - q_cmd_cur[j]).clamp(-max_dq, max_dq);
+            q_cmd_cur[j] += delta;
+            if let Some(ah) = kernel.resolve_actuator(&arm_actuators[j]) {
+                let _ = kernel.apply_perturbation(&Perturbation::SetControl {
+                    actuator: ah,
+                    value: q_cmd_cur[j],
+                });
+            }
+        }
+
+        if let Err(e) = kernel.step() {
+            eprintln!("takeover trace step error at {s}: {e}");
+            return ExitCode::from(1);
+        }
+
+        let (qpos, qvel) = read_arm_qpos_qvel(&kernel);
+        let qacc: Vec<f64> = (0..dof).map(|j| (qvel[j] - prev_qvel[j]) / dt_s).collect();
+        prev_qvel = qvel.clone();
+
+        step_records.push(json!({
+            "sim_step": s,
+            "time_s": (t_s * 1_000_000.0).round() / 1_000_000.0,
+            "control_state": state_str,
+            "active_actor": actor_str,
+            "qpos": qpos,
+            "qvel": qvel,
+            "qacc": qacc,
+            "q_cmd": q_cmd_cur,
+            "applied_chunk_id": applied_chunk_id,
+            "policy_obs_delivered": policy_obs_delivered,
+            "policy_cmd_discarded": policy_cmd_discarded,
+        }));
+    }
+
+    let trace = json!({
+        "schema_version": 1,
+        "dt_s": dt_s,
+        "control_period_steps": control_period_steps,
+        "dof": dof,
+        "handoff_config": {
+            "blend_duration_ms": blend_duration_ms,
+            "default_blend_duration_ms": 200.0,
+            "valid_range_ms": [100.0, 500.0],
+        },
+        "ctrl_events": ctrl_events,
+        "steps": step_records,
+    });
+
+    if let Some(parent) = trace_out.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+    if let Err(e) = fs::write(trace_out, serde_json::to_string_pretty(&trace).unwrap()) {
+        eprintln!(
+            "failed to write takeover trace '{}': {e}",
+            trace_out.display()
+        );
+        return ExitCode::from(1);
+    }
+
+    if format == OutputFormat::Json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "mode": "takeover_trace",
+                "trace_path": trace_out.display().to_string(),
+                "steps": total_steps,
+                "dof": dof,
+                "blend_duration_ms": blend_duration_ms,
+                "ctrl_events": ctrl_events.len(),
+            }))
+            .unwrap()
+        );
+    } else {
+        println!(
+            "TAKEOVER TRACE OK: {} (steps={}, dof={}, blend_ms={:.0})",
+            trace_out.display(),
+            total_steps,
+            dof,
+            blend_duration_ms
+        );
+    }
     ExitCode::SUCCESS
 }

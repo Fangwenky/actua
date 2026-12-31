@@ -8,7 +8,9 @@
 //! artifact compatible verbatim with `tests/embodied_bench/verify_rollout_replay.py`.
 
 use crate::vla::{ActionChunkQueue, VlaHttpClient};
-use actua_kernel::{EntityHandle, Perturbation, SceneSpec, SimKernel};
+use actua_kernel::{
+    blend_handoff_action, EntityHandle, HandoffBlendCurve, Perturbation, SceneSpec, SimKernel,
+};
 use actua_mj::MuJoCoKernel;
 use actua_render::{RgbdCamera, RgbdFrame, RgbdRenderer};
 use actua_timeline::{
@@ -40,12 +42,22 @@ pub struct RolloutEvent {
     pub sim_step_before: u64,
     pub actor: String,
     pub control_state: String,
+    #[serde(default)]
+    pub is_human_intervention: bool,
     pub q_target: Vec<f64>,
     pub gripper_target: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub human_drag_entity: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub human_drag_force: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_spring_target_pos: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_spring_kp: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_spring_kd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_spring_max_force_n: Option<f64>,
 }
 
 /// Per-control-step deterministic physics state digest (matches `verify_rollout_replay.py`).
@@ -560,18 +572,20 @@ pub fn record_rollout(
 
             if state_str == "HANDOFF_BLENDING" {
                 if let Some(ref start_q) = handoff_start_qpos {
-                    let alpha =
-                        ((c_step - 65 + 1) as f64 / handoff_steps_total as f64).clamp(0.0, 1.0);
-                    let blended: Vec<f64> = start_q
-                        .iter()
-                        .zip(q_trimmed.iter())
-                        .map(|(&a, &b)| a + (b - a) * alpha)
-                        .collect();
+                    let t = ((c_step - 65 + 1) as f64 / handoff_steps_total as f64).clamp(0.0, 1.0);
+                    let (blended, blended_grip) = blend_handoff_action(
+                        start_q,
+                        0.25,
+                        &q_trimmed,
+                        grip_policy,
+                        t,
+                        HandoffBlendCurve::Smoothstep,
+                    );
                     (
                         "arbiter:handoff_blend",
                         ActorKind::Policy,
                         blended,
-                        grip_policy,
+                        blended_grip,
                     )
                 } else {
                     ("policy:vla", ActorKind::Policy, q_trimmed, grip_policy)
@@ -611,10 +625,16 @@ pub fn record_rollout(
             sim_step_before,
             actor: actor_label.to_string(),
             control_state: state_str.to_string(),
+            is_human_intervention: state_str == "HUMAN_TAKEOVER"
+                || state_str == "POLICY_UNDER_PERTURBATION",
             q_target: q_cmd,
             gripper_target: grip_cmd,
             human_drag_entity: human_drag_ent,
             human_drag_force,
+            human_spring_target_pos: None,
+            human_spring_kp: None,
+            human_spring_kd: None,
+            human_spring_max_force_n: None,
         });
         step_digests.push(StepDigest {
             sim_step,
@@ -670,15 +690,47 @@ pub fn replay_rollout_detached(
         } else {
             ActorKind::Policy
         };
-        let tl_events = act_map.build_timeline_events(
+        let mut tl_events = act_map.build_timeline_events(
             ev.sim_step_before,
             actor,
             &ev.q_target,
             ev.gripper_target,
-            ev.human_drag_entity.as_deref(),
-            ev.human_drag_force,
+            if ev.human_spring_target_pos.is_some() {
+                None
+            } else {
+                ev.human_drag_entity.as_deref()
+            },
+            if ev.human_spring_target_pos.is_some() {
+                None
+            } else {
+                ev.human_drag_force
+            },
             log.control_period_steps,
         );
+        if let (Some(ent), Some(target_pos)) =
+            (ev.human_drag_entity.as_deref(), ev.human_spring_target_pos)
+        {
+            tl_events.push(InterventionEvent {
+                event_id: 0,
+                step: ev.sim_step_before,
+                actor: ActorKind::HumanViewport,
+                kind: InterventionKind::DragForce,
+                entity: Some(ent.to_string()),
+                payload: InterventionPayload::DragForce {
+                    target_pos,
+                    kp: ev
+                        .human_spring_kp
+                        .unwrap_or(actua_kernel::DEFAULT_SPRING_KP),
+                    kd: ev
+                        .human_spring_kd
+                        .unwrap_or(actua_kernel::DEFAULT_SPRING_KD),
+                    max_force_n: ev
+                        .human_spring_max_force_n
+                        .unwrap_or(actua_kernel::DEFAULT_SPRING_MAX_FORCE_N),
+                    duration_steps: log.control_period_steps.max(1),
+                },
+            });
+        }
         store
             .advance_branch("main", log.control_period_steps, tl_events, &mut kernel)
             .map_err(|e| RolloutError::Timeline(e.to_string()))?;

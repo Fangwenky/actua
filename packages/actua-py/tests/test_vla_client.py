@@ -23,6 +23,7 @@ class _MockVlaServer(ThreadingHTTPServer):
         self.reset_count = 0
         self.last_path = ""
         self.last_reset_flag = False
+        self.override_response: dict[str, Any] | None = None
         super().__init__(("127.0.0.1", 0), _MockVlaHandler)
 
     @property
@@ -77,6 +78,9 @@ class _MockVlaHandler(BaseHTTPRequestHandler):
             self.server.last_reset_flag = reset_req
             step = int(body.get("step", 0))
             cs = int(body.get("chunk_size", 4))
+            if self.server.override_response is not None:
+                self._send(HTTPStatus.OK, self.server.override_response)
+                return
             actions = [[round(0.01 * (step + h), 4)] * 7 for h in range(cs)]
             grippers = [1.0 if (step + h) < 20 else 0.0 for h in range(cs)]
             self._send(
@@ -155,3 +159,44 @@ def test_p2_3_vla_client_rejects_non_http_schemes() -> None:
     # Valid http and https URLs are accepted
     assert VlaClient("http://127.0.0.1:8000/").base_url == "http://127.0.0.1:8000"
     assert VlaClient("https://vla.local:8443").base_url == "https://vla.local:8443"
+
+
+@pytest.mark.parametrize(
+    ("bad_actions", "bad_gripper", "err_match"),
+    [
+        ([], [1.0], "empty or non-list 'actions'"),
+        ([[0.0] * 7], [], "empty or non-list 'gripper'"),
+        ([[]], [1.0], "empty or non-list action row"),
+        ([[0.0] * 7, [0.0] * 7], [1.0], "mismatched lengths"),
+        ([[0.0] * 7, [0.0] * 6], [1.0, 1.0], "inconsistent action DOF"),
+        ([[0.0] * 6 + [True]], [1.0], "non-finite action value"),
+        ([[0.0] * 7], [False], "non-finite gripper value"),
+    ],
+)
+def test_m3_vla_client_guards_empty_or_malformed_actions_and_gripper(
+    bad_actions: Any,
+    bad_gripper: Any,
+    err_match: str,
+) -> None:
+    srv = _MockVlaServer()
+    srv.override_response = {
+        "chunk_id": "chk_bad",
+        "step": 0,
+        "chunk_size": len(bad_actions) if isinstance(bad_actions, list) else 0,
+        "dof": 7,
+        "control_mode": "joint_pos",
+        "control_state": "POLICY_AUTONOMOUS",
+        "reset_acknowledged": False,
+        "actions": bad_actions,
+        "gripper": bad_gripper,
+    }
+    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    t.start()
+    try:
+        client = VlaClient(srv.url, chunk_size=2)
+        with pytest.raises(ValueError, match=err_match):
+            client.act(step=0, qpos=[0.0] * 7)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=2.0)

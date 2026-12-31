@@ -60,6 +60,8 @@ async fn ws_studio_handshake_stream_perturb_fork_and_200ms_handoff() {
             supports_handoff_blending: true,
             default_handoff_blend_ms: DEFAULT_HANDOFF_BLEND_MS,
             supports_human_perturb: true,
+            supports_drag_ik: Some(true),
+            supports_dataset_export: Some(true),
         },
     };
     ws.send(Message::Text(serde_json::to_string(&hello).unwrap()))
@@ -907,6 +909,8 @@ async fn ws_0_2_0_embodied_camera_pip_joint_telemetry_and_policy_status() {
                 supports_handoff_blending: true,
                 default_handoff_blend_ms: 200,
                 supports_human_perturb: true,
+                supports_drag_ik: None,
+                supports_dataset_export: None,
             },
         })
         .unwrap(),
@@ -914,11 +918,11 @@ async fn ws_0_2_0_embodied_camera_pip_joint_telemetry_and_policy_status() {
     .await
     .unwrap();
 
-    // Expect M1 4-frame handshake first (protocol_ver == "0.2.0")
+    // Expect M1 4-frame handshake first (backward-compatible M2 client receiving WS 0.3.0)
     match recv_msg(&mut ws).await {
         ServerToClientMessage::SessionHello { protocol_ver, .. } => {
             assert_eq!(protocol_ver, STUDIO_PROTOCOL_VERSION);
-            assert_eq!(protocol_ver, "0.2.0");
+            assert_eq!(protocol_ver, "0.3.0");
         }
         other => panic!("expected SessionHello, got {other:?}"),
     }
@@ -1013,4 +1017,279 @@ async fn ws_0_2_0_embodied_camera_pip_joint_telemetry_and_policy_status() {
     )));
 
     server.shutdown();
+}
+
+#[tokio::test]
+async fn ws_0_3_0_spring_drag_ik_takeover_human_diff_and_sandboxed_export() {
+    let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let examples_dir = repo_root.join("examples");
+    let sc_path = examples_dir.join("scenario_c_grasp.actua");
+    let src = std::fs::read_to_string(&sc_path).unwrap();
+    let opts = CompileOptions {
+        base_dir: Some(examples_dir.clone()),
+        cache_dir: Some(std::env::temp_dir().join("actua-server-m3-test-cache")),
+        sandbox_roots: vec![std::fs::canonicalize(&examples_dir).unwrap()],
+        load_meshes: true,
+        ..Default::default()
+    };
+    let scene = compile_dsl(&src, &opts).unwrap();
+
+    let export_dir =
+        std::env::temp_dir().join(format!("actua-server-m3-export-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&export_dir);
+    std::fs::create_dir_all(&export_dir).unwrap();
+
+    let session = StudioSession::from_scene("scene_c_tabletop_grasp", "Scenario C", src, scene)
+        .unwrap()
+        .with_export_root(export_dir.clone())
+        .with_asset_search_roots(vec![examples_dir]);
+    let server = spawn_server("127.0.0.1:0", session).await.unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(server.ws_url())
+        .await
+        .unwrap();
+
+    // 1. WS 0.3.0 client_hello with M3 capabilities
+    ws.send(Message::Text(
+        serde_json::to_string(&ClientToServerMessage::ClientHello {
+            client_id: "studio-m3-test".into(),
+            protocol_ver: "0.3.0".into(),
+            capabilities: ClientCapabilities {
+                supports_handoff_blending: true,
+                default_handoff_blend_ms: 200,
+                supports_human_perturb: true,
+                supports_drag_ik: Some(true),
+                supports_dataset_export: Some(true),
+            },
+        })
+        .unwrap(),
+    ))
+    .await
+    .unwrap();
+    // Drain 10 handshake frames (4 M1 + 6 M2)
+    let mut cup_init_pos = [0.14, -0.04, 0.80];
+    for _ in 0..10 {
+        if let ServerToClientMessage::PoseFrame { bodies, .. } = recv_msg(&mut ws).await {
+            if let Some(cup) = bodies.iter().find(|b| b.entity == "cup") {
+                cup_init_pos = cup.pos;
+            }
+        }
+    }
+
+    // 2. Deterministic virtual spring-damper drag_perturb on `cup`
+    ws.send(Message::Text(
+        serde_json::to_string(&ClientToServerMessage::InterveneCmd {
+            action: ClientInterveneAction::DragPerturb,
+            branch: "main".into(),
+            target_branch: None,
+            at_step: 0,
+            entity: Some("cup".into()),
+            actor: "human:web_viewport".into(),
+            payload: Some(json!({
+                "target_pos": [cup_init_pos[0] + 0.06, cup_init_pos[1] + 0.04, cup_init_pos[2] + 0.02],
+                "kp": 180.0,
+                "kd": 18.0,
+                "max_force": 15.0,
+                "duration_steps": 15
+            })),
+        })
+        .unwrap(),
+    ))
+    .await
+    .unwrap();
+    match recv_msg(&mut ws).await {
+        ServerToClientMessage::ControlStateChange { new_state, .. } => {
+            assert_eq!(new_state, ControlState::PolicyUnderPerturbation);
+        }
+        other => panic!("expected PolicyUnderPerturbation, got {other:?}"),
+    }
+    let _ = recv_msg(&mut ws).await; // event_appended
+    let _ = recv_msg(&mut ws).await; // timeline_sync
+    let _ = recv_msg(&mut ws).await; // pose_frame
+
+    // 3. WS 0.3.0 `drag_ik_target` (SimWeb PR #10 exact JSON shape!)
+    let drag_ik_json = json!({
+        "type": "drag_ik_target",
+        "target_pos": [0.12, 0.02, 0.92],
+        "target_quat": [0.0, 0.0, 0.0, 1.0],
+        "gripper_open": 0.65,
+        "max_linear_vel_m_s": 0.8,
+        "source": "mouse_gizmo"
+    });
+    ws.send(Message::Text(drag_ik_json.to_string()))
+        .await
+        .unwrap();
+    match recv_msg(&mut ws).await {
+        ServerToClientMessage::ControlStateChange {
+            new_state,
+            reset_action_chunk,
+            ..
+        } => {
+            assert_eq!(new_state, ControlState::HumanTakeover);
+            assert!(reset_action_chunk);
+        }
+        other => panic!("expected HUMAN_TAKEOVER from drag_ik_target, got {other:?}"),
+    }
+    let _ = recv_msg(&mut ws).await; // event_appended
+    let _ = recv_msg(&mut ws).await; // pose_frame
+    let _ = recv_msg(&mut ws).await; // joint_telemetry_frame
+
+    // 4. Takeover handoff (200ms smoothstep -> POLICY_AUTONOMOUS)
+    ws.send(Message::Text(
+        serde_json::to_string(&ClientToServerMessage::InterveneCmd {
+            action: ClientInterveneAction::TakeoverHandoff,
+            branch: "main".into(),
+            target_branch: None,
+            at_step: 16,
+            entity: Some("arm".into()),
+            actor: "human:teleop_ik".into(),
+            payload: Some(json!({ "blend_duration_ms": 200 })),
+        })
+        .unwrap(),
+    ))
+    .await
+    .unwrap();
+    match recv_msg(&mut ws).await {
+        ServerToClientMessage::ControlStateChange {
+            prev_state,
+            new_state,
+            reset_action_chunk,
+            blend_duration_ms,
+            ..
+        } => {
+            assert_eq!(prev_state, ControlState::HumanTakeover);
+            assert_eq!(new_state, ControlState::HandoffBlending);
+            assert!(reset_action_chunk);
+            assert_eq!(blend_duration_ms, 200);
+        }
+        other => panic!("expected HANDOFF_BLENDING, got {other:?}"),
+    }
+    let _ = recv_msg(&mut ws).await; // event_appended
+    let _ = recv_msg(&mut ws).await; // timeline_sync
+    match recv_msg(&mut ws).await {
+        ServerToClientMessage::ControlStateChange {
+            new_state: ControlState::PolicyAutonomous,
+            ..
+        } => {}
+        other => panic!("expected POLICY_AUTONOMOUS completion, got {other:?}"),
+    }
+
+    // 5. `send_diff` -> emits SimWeb PR #10 exact `human_diff_ready` frame
+    ws.send(Message::Text(
+        serde_json::to_string(&ClientToServerMessage::InterveneCmd {
+            action: ClientInterveneAction::SendDiff,
+            branch: "main".into(),
+            target_branch: None,
+            at_step: 16,
+            entity: Some("cup".into()),
+            actor: "human:web_viewport".into(),
+            payload: None,
+        })
+        .unwrap(),
+    ))
+    .await
+    .unwrap();
+    let _ = recv_msg(&mut ws).await; // event_appended
+    match recv_msg(&mut ws).await {
+        ServerToClientMessage::HumanDiffReady {
+            diff_id,
+            intervention_kind,
+            entity,
+            step_range,
+            delta_summary,
+            metric_deltas,
+            token_estimate,
+            cause_summary,
+        } => {
+            assert!(actua_server::is_safe_diff_id(&diff_id));
+            assert!(!intervention_kind.is_empty() && intervention_kind.len() <= 64);
+            assert!(!entity.is_empty() && entity.len() <= 128);
+            assert!(step_range[1] >= step_range[0]);
+            assert!(!delta_summary.is_empty());
+            assert!(metric_deltas.len() <= actua_server::MAX_HUMAN_DIFF_METRIC_KEYS);
+            assert!(token_estimate > 0 && token_estimate < 300);
+            assert!(!cause_summary.is_empty());
+        }
+        other => panic!("expected HumanDiffReady, got {other:?}"),
+    }
+
+    // 6. WS 0.3.0 `export_dataset` (SimWeb PR #10 exact JSON shape!)
+    // 6a. actuabundle -> ok=true with valid SHA-256 and readable ZIP file inside export_root
+    let exp_bundle = json!({
+        "type": "export_dataset",
+        "format": "actuabundle",
+        "branch_id": "main",
+        "include_cameras": false
+    });
+    ws.send(Message::Text(exp_bundle.to_string()))
+        .await
+        .unwrap();
+    match recv_msg(&mut ws).await {
+        ServerToClientMessage::ExportResult {
+            format,
+            ok,
+            output_path,
+            episode_steps,
+            human_intervention_steps,
+            sha256,
+            error,
+        } => {
+            assert_eq!(format, actua_server::DatasetExportFormat::Actuabundle);
+            assert!(ok, "export_dataset actuabundle failed: {error:?}");
+            assert!(!output_path.is_empty());
+            assert!(episode_steps > 0);
+            assert!(human_intervention_steps > 0);
+            assert_eq!(sha256.len(), 64);
+            assert!(error.is_none());
+            let loaded =
+                actua_timeline::ActuaBundle::load_from_path(std::path::Path::new(&output_path))
+                    .expect("exported bundle must be valid ZIP ActuaBundle");
+            assert_eq!(loaded.trajectory_sha256, sha256);
+        }
+        other => panic!("expected ExportResult(actuabundle), got {other:?}"),
+    }
+
+    // 6b. lerobot -> clean ok=false until M3 PR 2
+    let exp_lerobot = json!({
+        "type": "export_dataset",
+        "format": "lerobot",
+        "branch_id": "main",
+        "include_cameras": true
+    });
+    ws.send(Message::Text(exp_lerobot.to_string()))
+        .await
+        .unwrap();
+    match recv_msg(&mut ws).await {
+        ServerToClientMessage::ExportResult {
+            format, ok, error, ..
+        } => {
+            assert_eq!(format, actua_server::DatasetExportFormat::Lerobot);
+            assert!(!ok);
+            assert!(error.unwrap_or_default().contains("M3 PR 2"));
+        }
+        other => panic!("expected ExportResult(lerobot), got {other:?}"),
+    }
+
+    // 6c. unsafe branch_id ("../escape") -> rejected cleanly with ok=false
+    let exp_bad = json!({
+        "type": "export_dataset",
+        "format": "actuabundle",
+        "branch_id": "../escape",
+        "include_cameras": false
+    });
+    ws.send(Message::Text(exp_bad.to_string())).await.unwrap();
+    match recv_msg(&mut ws).await {
+        ServerToClientMessage::ExportResult { ok, error, .. } => {
+            assert!(!ok);
+            assert!(error.is_some());
+        }
+        other => panic!("expected ExportResult(error) for unsafe branch_id, got {other:?}"),
+    }
+
+    server.shutdown();
+    let _ = std::fs::remove_dir_all(&export_dir);
 }

@@ -89,7 +89,7 @@ pub fn tools_list_payload() -> Value {
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["fork", "checkout", "apply_impulse", "set_pose", "set_param", "poll_human", "cherry_pick"]
+                            "enum": ["fork", "checkout", "apply_impulse", "drag_perturb", "set_pose", "set_param", "poll_human", "cherry_pick"]
                         },
                         "branch": { "type": "string" },
                         "target_branch": { "type": "string" },

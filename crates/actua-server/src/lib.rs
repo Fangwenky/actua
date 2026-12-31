@@ -9,13 +9,15 @@ pub mod server;
 pub mod session;
 
 pub use protocol::{
-    clamp_handoff_blend_ms, encode_base64, is_safe_camera_id, mujoco_quat_to_studio,
-    studio_quat_to_mujoco, AuthoritySource, CameraPipEncoding, ClientCapabilities,
-    ClientInterveneAction, ClientToServerMessage, ContactForceSample, ControlState,
-    DiagnosticEnvelope, GoalStatus, JointTelemetrySample, PerturbationOp, PlaybackAction,
-    PolicyClockMode, RigidBodyPose, ServerToClientMessage, SimEventRecord, StudioQuat,
-    TakeoverSpan, TelemetrySnapshot, TimelineBranch, TimelineMarker, DEFAULT_HANDOFF_BLEND_MS,
-    MAX_CAMERA_PIP_B64_LENGTH, MAX_CAMERA_PIP_DIMENSION, MAX_HANDOFF_BLEND_MS,
+    clamp_handoff_blend_ms, encode_base64, is_safe_branch_id, is_safe_camera_id, is_safe_diff_id,
+    mujoco_quat_to_studio, studio_quat_to_mujoco, AuthoritySource, CameraPipEncoding,
+    ClientCapabilities, ClientInterveneAction, ClientToServerMessage, ContactForceSample,
+    ControlState, DatasetExportFormat, DiagnosticEnvelope, DragIkSource, GoalStatus,
+    JointTelemetrySample, PerturbationOp, PlaybackAction, PolicyClockMode, RigidBodyPose,
+    ServerToClientMessage, SimEventRecord, StudioQuat, TakeoverSpan, TelemetrySnapshot,
+    TimelineBranch, TimelineMarker, DEFAULT_HANDOFF_BLEND_MS, MAX_CAMERA_PIP_B64_LENGTH,
+    MAX_CAMERA_PIP_DIMENSION, MAX_DRAG_IK_LINEAR_VEL_M_S, MAX_EXPORT_PATH_LEN,
+    MAX_HANDOFF_BLEND_MS, MAX_HUMAN_DIFF_METRIC_KEYS, MAX_HUMAN_DIFF_SUMMARY_LEN,
     MAX_JOINT_TELEMETRY_COUNT, MIN_HANDOFF_BLEND_MS, STUDIO_PROTOCOL_VERSION,
 };
 pub use server::{spawn_server, RunningServer};

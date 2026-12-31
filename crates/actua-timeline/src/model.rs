@@ -70,6 +70,9 @@ pub enum InterventionPayload {
         kp: f64,
         kd: f64,
         max_force_n: f64,
+        /// Number of simulation steps to apply the virtual spring-damper before releasing.
+        #[serde(default = "default_drag_duration_steps")]
+        duration_steps: u64,
     },
     SetPose {
         pos: [f64; 3],
@@ -93,6 +96,21 @@ pub enum InterventionPayload {
         new_state: ArbiterState,
         reset_action_chunk: bool,
     },
+}
+
+fn default_drag_duration_steps() -> u64 {
+    1
+}
+
+/// Active multi-step virtual spring-damper drag tracked across integer `sim_step` boundaries.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ActiveSpringDrag {
+    pub target_pos: [f64; 3],
+    pub kp: f64,
+    pub kd: f64,
+    pub max_force_n: f64,
+    /// Exclusive step index at which the virtual spring-damper releases and clears the wrench.
+    pub clear_step: u64,
 }
 
 /// Step-aligned deterministic intervention event (PRD Section 5.1).
@@ -344,6 +362,8 @@ pub struct KeyframeSnapshot {
     pub event_aggregator_state: AggregatorState,
     /// Active finite-duration wrenches keyed by entity name -> step at which to clear.
     pub active_wrenches: BTreeMap<String, u64>,
+    /// Active multi-step virtual spring-damper drags keyed by entity name.
+    pub active_spring_drags: BTreeMap<String, ActiveSpringDrag>,
     /// Persistent model-level geom friction overrides applied on this branch up to `step`.
     pub friction_overrides: BTreeMap<String, [f64; 3]>,
     /// Persistent model-level body mass overrides applied on this branch up to `step`.

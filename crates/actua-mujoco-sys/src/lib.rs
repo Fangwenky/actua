@@ -433,6 +433,13 @@ extern "C" {
         jacr: *mut mjtNum,
         body: c_int,
     );
+    pub fn mj_jacSite(
+        m: *const mjModel,
+        d: *const mjData,
+        jacp: *mut mjtNum,
+        jacr: *mut mjtNum,
+        site: c_int,
+    );
     pub fn mj_objectVelocity(
         m: *const mjModel,
         d: *const mjData,
@@ -623,6 +630,14 @@ extern "C" {
     );
     pub fn actua_mjs_geom_set_size(g: *mut mjsGeom, size: *const f64);
     pub fn actua_mjs_joint_set_type(j: *mut mjsJoint, joint_type: c_int);
+
+    pub fn actua_mj_jac_site(
+        m: *const mjModel,
+        d: *const mjData,
+        jacp: *mut f64,
+        jacr: *mut f64,
+        site: c_int,
+    ) -> c_int;
 }
 
 /// Safe helper returning the linked MuJoCo integer version (e.g. `420` for 4.2.0).

@@ -77,11 +77,31 @@ struct CameraUniform {
     view_proj: [[f32; 4]; 4],
 }
 
+struct CachedTargets {
+    width: u32,
+    height: u32,
+    row_bytes: u32,
+    extent: wgpu::Extent3d,
+    color_tex: wgpu::Texture,
+    color_view: wgpu::TextureView,
+    seg_tex: wgpu::Texture,
+    seg_view: wgpu::TextureView,
+    depth_tex: wgpu::Texture,
+    depth_view: wgpu::TextureView,
+    color_read: wgpu::Buffer,
+    depth_read: wgpu::Buffer,
+    seg_read: wgpu::Buffer,
+}
+
 pub struct WgpuHeadlessBackend {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: wgpu::RenderPipeline,
-    bind_group_layout: wgpu::BindGroupLayout,
+    uniform_buf: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    cached_targets: Option<CachedTargets>,
+    target_allocations: u64,
+    cache_hits: u64,
     backend_kind: RenderBackendKind,
     adapter_name: String,
 }
@@ -227,11 +247,30 @@ impl WgpuHeadlessBackend {
             cache: None,
         });
 
+        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("actua_rgbd_uniform"),
+            size: std::mem::size_of::<CameraUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("actua_rgbd_bg"),
+            layout: &bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buf.as_entire_binding(),
+            }],
+        });
+
         Some(Self {
             device,
             queue,
             pipeline,
-            bind_group_layout,
+            uniform_buf,
+            bind_group,
+            cached_targets: None,
+            target_allocations: 0,
+            cache_hits: 0,
             backend_kind,
             adapter_name,
         })
@@ -243,6 +282,107 @@ impl WgpuHeadlessBackend {
 
     pub fn adapter_name(&self) -> &str {
         &self.adapter_name
+    }
+
+    pub fn target_allocations(&self) -> u64 {
+        self.target_allocations
+    }
+
+    pub fn cache_hits(&self) -> u64 {
+        self.cache_hits
+    }
+
+    fn ensure_targets(&mut self, w: u32, h: u32) -> &CachedTargets {
+        let needs_alloc = self
+            .cached_targets
+            .as_ref()
+            .is_none_or(|c| c.width != w || c.height != h);
+        if needs_alloc {
+            let extent = wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            };
+            let color_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("actua_rgbd_color"),
+                size: extent,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let seg_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("actua_rgbd_seg"),
+                size: extent,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R32Uint,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let depth_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("actua_rgbd_depth"),
+                size: extent,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Depth32Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+
+            let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let seg_view = seg_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+            let row_bytes = align_to(w.saturating_mul(4), wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+            let readback_size = (row_bytes as u64) * (h as u64);
+
+            let color_read = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("actua_rgbd_color_read"),
+                size: readback_size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let depth_read = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("actua_rgbd_depth_read"),
+                size: readback_size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let seg_read = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("actua_rgbd_seg_read"),
+                size: readback_size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+
+            self.cached_targets = Some(CachedTargets {
+                width: w,
+                height: h,
+                row_bytes,
+                extent,
+                color_tex,
+                color_view,
+                seg_tex,
+                seg_view,
+                depth_tex,
+                depth_view,
+                color_read,
+                depth_read,
+                seg_read,
+            });
+            self.target_allocations += 1;
+        } else {
+            self.cache_hits += 1;
+        }
+        self.cached_targets.as_ref().expect("targets initialized")
     }
 
     pub fn render(
@@ -273,66 +413,8 @@ impl WgpuHeadlessBackend {
         let uniform = CameraUniform {
             view_proj: vp.to_cols_array_2d(),
         };
-        let uniform_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("actua_rgbd_uniform"),
-            size: std::mem::size_of::<CameraUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         self.queue
-            .write_buffer(&uniform_buf, 0, bytemuck::bytes_of(&uniform));
-
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("actua_rgbd_bg"),
-            layout: &self.bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buf.as_entire_binding(),
-            }],
-        });
-
-        let extent = wgpu::Extent3d {
-            width: w,
-            height: h,
-            depth_or_array_layers: 1,
-        };
-        let color_tex = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("actua_rgbd_color"),
-            size: extent,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        let seg_tex = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("actua_rgbd_seg"),
-            size: extent,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R32Uint,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        let depth_tex = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("actua_rgbd_depth"),
-            size: extent,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-
-        let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let seg_view = seg_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniform));
 
         let vbuf = if !geom.vertices.is_empty() {
             let bytes = bytemuck::cast_slice(&geom.vertices);
@@ -361,31 +443,10 @@ impl WgpuHeadlessBackend {
             None
         };
 
-        let row_bytes = align_to(w.saturating_mul(4), wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let readback_size = (row_bytes as u64) * (h as u64);
-
-        let color_read = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("actua_rgbd_color_read"),
-            size: readback_size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let depth_read = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("actua_rgbd_depth_read"),
-            size: readback_size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let seg_read = if camera.render_seg {
-            Some(self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("actua_rgbd_seg_read"),
-                size: readback_size,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            }))
-        } else {
-            None
-        };
+        let _ = self.ensure_targets(w, h);
+        let targets = self.cached_targets.as_ref().expect("targets cached");
+        let row_bytes = targets.row_bytes;
+        let extent = targets.extent;
 
         let mut encoder = self
             .device
@@ -397,7 +458,7 @@ impl WgpuHeadlessBackend {
                 label: Some("actua_rgbd_pass"),
                 color_attachments: &[
                     Some(wgpu::RenderPassColorAttachment {
-                        view: &color_view,
+                        view: &targets.color_view,
                         depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations {
@@ -411,7 +472,7 @@ impl WgpuHeadlessBackend {
                         },
                     }),
                     Some(wgpu::RenderPassColorAttachment {
-                        view: &seg_view,
+                        view: &targets.seg_view,
                         depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations {
@@ -421,7 +482,7 @@ impl WgpuHeadlessBackend {
                     }),
                 ],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &depth_view,
+                    view: &targets.depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: wgpu::StoreOp::Store,
@@ -434,7 +495,7 @@ impl WgpuHeadlessBackend {
             });
             if let (Some(vb), Some(ib)) = (&vbuf, &ibuf) {
                 pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, &bind_group, &[]);
+                pass.set_bind_group(0, &self.bind_group, &[]);
                 pass.set_vertex_buffer(0, vb.slice(..));
                 pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..geom.indices.len() as u32, 0, 0..1);
@@ -448,40 +509,40 @@ impl WgpuHeadlessBackend {
         };
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
-                texture: &color_tex,
+                texture: &targets.color_tex,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::TexelCopyBufferInfo {
-                buffer: &color_read,
+                buffer: &targets.color_read,
                 layout: copy_layout,
             },
             extent,
         );
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
-                texture: &depth_tex,
+                texture: &targets.depth_tex,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::DepthOnly,
             },
             wgpu::TexelCopyBufferInfo {
-                buffer: &depth_read,
+                buffer: &targets.depth_read,
                 layout: copy_layout,
             },
             extent,
         );
-        if let Some(ref sr) = seg_read {
+        if camera.render_seg {
             encoder.copy_texture_to_buffer(
                 wgpu::TexelCopyTextureInfo {
-                    texture: &seg_tex,
+                    texture: &targets.seg_tex,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
                 wgpu::TexelCopyBufferInfo {
-                    buffer: sr,
+                    buffer: &targets.seg_read,
                     layout: copy_layout,
                 },
                 extent,
@@ -490,12 +551,23 @@ impl WgpuHeadlessBackend {
 
         self.queue.submit(Some(encoder.finish()));
 
-        let color_bytes = map_read_buffer(&self.device, &color_read)?;
-        let depth_bytes = map_read_buffer(&self.device, &depth_read)?;
-        let seg_bytes = match seg_read {
-            Some(ref sr) => Some(map_read_buffer(&self.device, sr)?),
-            None => None,
+        // Coalesce all 2–3 readbacks into a single `device.poll(Wait)` call.
+        let mut read_bufs: Vec<&wgpu::Buffer> = vec![&targets.color_read, &targets.depth_read];
+        if camera.render_seg {
+            read_bufs.push(&targets.seg_read);
+        }
+        let mut mapped = map_read_buffers_coalesced(&self.device, &read_bufs)?;
+        let seg_bytes = if camera.render_seg {
+            mapped.pop()
+        } else {
+            None
         };
+        let depth_bytes = mapped
+            .pop()
+            .ok_or_else(|| "missing depth readback buffer".to_string())?;
+        let color_bytes = mapped
+            .pop()
+            .ok_or_else(|| "missing color readback buffer".to_string())?;
 
         let w_u = w as usize;
         let h_u = h as usize;
@@ -557,22 +629,66 @@ fn align_to(val: u32, align: u32) -> u32 {
     val.div_ceil(align) * align
 }
 
-fn map_read_buffer(device: &wgpu::Device, buf: &wgpu::Buffer) -> Result<Vec<u8>, String> {
-    let slice = buf.slice(..);
-    let (tx, rx) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |res| {
-        let _ = tx.send(res);
-    });
+fn map_read_buffers_coalesced(
+    device: &wgpu::Device,
+    bufs: &[&wgpu::Buffer],
+) -> Result<Vec<Vec<u8>>, String> {
+    let mut receivers = Vec::with_capacity(bufs.len());
+    for buf in bufs {
+        let slice = buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        receivers.push(rx);
+    }
     let _ = device.poll(wgpu::PollType::wait_indefinitely());
-    rx.recv()
-        .map_err(|e| format!("map_async recv failed: {e}"))?
-        .map_err(|e| format!("map_async failed: {e:?}"))?;
-    let data = slice
-        .get_mapped_range()
-        .map_err(|e| format!("get_mapped_range failed: {e:?}"))?
-        .to_vec();
-    buf.unmap();
-    Ok(data)
+
+    let mut mapped = vec![false; bufs.len()];
+    let mut first_err: Option<String> = None;
+    for (i, rx) in receivers.into_iter().enumerate() {
+        match rx.recv() {
+            Ok(Ok(())) => mapped[i] = true,
+            Ok(Err(e)) => {
+                if first_err.is_none() {
+                    first_err = Some(format!("map_async[{i}] failed: {e:?}"));
+                }
+            }
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(format!("map_async[{i}] recv failed: {e}"));
+                }
+            }
+        }
+    }
+    if let Some(err) = first_err {
+        for (i, buf) in bufs.iter().enumerate() {
+            if mapped[i] {
+                buf.unmap();
+            }
+        }
+        return Err(err);
+    }
+
+    let mut out = Vec::with_capacity(bufs.len());
+    for (i, buf) in bufs.iter().enumerate() {
+        let slice = buf.slice(..);
+        let res = slice
+            .get_mapped_range()
+            .map(|view| view.to_vec())
+            .map_err(|e| format!("get_mapped_range[{i}] failed: {e:?}"));
+        buf.unmap();
+        match res {
+            Ok(bytes) => out.push(bytes),
+            Err(err) => {
+                for rem_buf in bufs.iter().skip(i + 1) {
+                    rem_buf.unmap();
+                }
+                return Err(err);
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn compute_camera_view_proj(camera: &RgbdCamera) -> Mat4 {
@@ -620,4 +736,84 @@ fn compute_camera_view_proj(camera: &RgbdCamera) -> Mat4 {
         }
     };
     proj * Mat4::look_at_rh(eye, target, up)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geometry::GpuVertex;
+
+    #[test]
+    fn wgpu_target_cache_reuses_same_dimensions_and_reallocates_on_resize() {
+        let Some(mut backend) = WgpuHeadlessBackend::try_init() else {
+            // Gracefully skip on headless hosts without Vulkan/Metal/DX12 adapters.
+            return;
+        };
+        let geom = SceneGeometry {
+            vertices: vec![
+                GpuVertex {
+                    pos: [-0.2, -0.2, 0.0],
+                    normal: [0.0, 0.0, 1.0],
+                    color: [0.9, 0.2, 0.1, 1.0],
+                    seg_id: 7,
+                    _pad: [0; 3],
+                },
+                GpuVertex {
+                    pos: [0.2, -0.2, 0.0],
+                    normal: [0.0, 0.0, 1.0],
+                    color: [0.9, 0.2, 0.1, 1.0],
+                    seg_id: 7,
+                    _pad: [0; 3],
+                },
+                GpuVertex {
+                    pos: [0.0, 0.2, 0.0],
+                    normal: [0.0, 0.0, 1.0],
+                    color: [0.9, 0.2, 0.1, 1.0],
+                    seg_id: 7,
+                    _pad: [0; 3],
+                },
+            ],
+            indices: vec![0, 1, 2],
+        };
+        let mut cam = RgbdCamera {
+            name: "test_cam".into(),
+            width: 64,
+            height: 48,
+            fovy_deg: 60.0,
+            near: 0.05,
+            far: 5.0,
+            pos: [0.0, 0.0, 1.0],
+            quat: [1.0, 0.0, 0.0, 0.0],
+            convention: CameraConvention::OpenGlMuJoCo,
+            render_seg: true,
+        };
+
+        let f1 = backend.render(&geom, &cam).expect("render 1");
+        assert_eq!(backend.target_allocations(), 1);
+        assert_eq!(backend.cache_hits(), 0);
+        assert!(f1.seg_id.is_some());
+
+        // Same dimensions -> target & staging buffers reused without reallocation!
+        let f2 = backend.render(&geom, &cam).expect("render 2");
+        assert_eq!(backend.target_allocations(), 1);
+        assert_eq!(backend.cache_hits(), 1);
+        assert_eq!(f1.rgb8, f2.rgb8);
+        assert_eq!(f1.depth_u16_mm, f2.depth_u16_mm);
+        assert_eq!(f1.seg_id, f2.seg_id);
+
+        // Resized dimensions -> reallocates cleanly once, then caches again.
+        cam.width = 96;
+        cam.height = 64;
+        cam.render_seg = false;
+        let f3 = backend.render(&geom, &cam).expect("render 3");
+        assert_eq!(f3.width, 96);
+        assert_eq!(f3.height, 64);
+        assert!(f3.seg_id.is_none());
+        assert_eq!(backend.target_allocations(), 2);
+        assert_eq!(backend.cache_hits(), 1);
+
+        let _f4 = backend.render(&geom, &cam).expect("render 4");
+        assert_eq!(backend.target_allocations(), 2);
+        assert_eq!(backend.cache_hits(), 2);
+    }
 }

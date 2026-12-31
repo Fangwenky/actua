@@ -10,6 +10,7 @@ pub mod goals;
 pub mod kernel;
 pub mod lint;
 pub mod robot_xml;
+pub mod spring;
 pub mod types;
 
 pub use assets::{
@@ -33,6 +34,10 @@ pub use lint::{
 pub use robot_xml::{
     load_and_sanitize_robot_xml, verify_sanitized_xml, RobotXmlError, SanitizedRobotXml,
     MAX_ROBOT_XML_FILE_BYTES, MAX_ROBOT_XML_INCLUDE_DEPTH, MAX_ROBOT_XML_TOTAL_BYTES,
+};
+pub use spring::{
+    blend_handoff_action, compute_spring_damper_force, HandoffBlendCurve, SpringDamperParams,
+    DEFAULT_SPRING_KD, DEFAULT_SPRING_KP, DEFAULT_SPRING_MAX_FORCE_N,
 };
 pub use types::{
     ActuatorSpec, AnchorFrame, CameraSpec, ColliderMode, ColliderSpec, ConvexHullMesh, Diagnostic,
