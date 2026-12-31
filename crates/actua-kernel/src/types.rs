@@ -347,6 +347,12 @@ pub struct RobotSpec {
     /// Self-contained URDF/MJCF XML payload captured after sandbox validation for deterministic replay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xml_content: Option<String>,
+    /// Preloaded sandbox-validated nested XML/mesh/texture/hfield/skin buffers keyed by flat VFS names.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vfs_assets: BTreeMap<String, Vec<u8>>,
+    /// Explicit load/sanitization/sandbox error captured while reading the robot XML or nested assets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_error: Option<String>,
     /// Named joint groups (e.g. `arm -> [...]`, `gripper -> [...]`).
     #[serde(default)]
     pub joint_groups: BTreeMap<String, Vec<String>>,

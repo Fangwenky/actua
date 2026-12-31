@@ -216,21 +216,36 @@ impl McpSession {
                     if uri.is_empty() || uri.starts_with("builtin://") {
                         continue;
                     }
-                    let already_loaded = entity
+                    let already_loaded_or_errored = entity
                         .robot
                         .as_ref()
-                        .and_then(|r| r.xml_content.as_ref())
-                        .is_some();
-                    if already_loaded {
+                        .is_some_and(|r| r.xml_content.is_some() || r.load_error.is_some());
+                    if already_loaded_or_errored {
                         continue;
                     }
                     match self.sandbox.resolve_read(uri) {
                         Ok(safe_path) => {
-                            if let Ok(xml) = fs::read_to_string(&safe_path) {
-                                if let Some(ref mut r) = entity.robot {
-                                    r.resolved_path =
-                                        Some(safe_path.to_string_lossy().into_owned());
-                                    r.xml_content = Some(xml);
+                            match actua_kernel::load_and_sanitize_robot_xml(
+                                &safe_path,
+                                self.sandbox.roots(),
+                            ) {
+                                Ok(sanitized) => {
+                                    if let Some(ref mut r) = entity.robot {
+                                        r.resolved_path =
+                                            Some(safe_path.to_string_lossy().into_owned());
+                                        r.xml_content = Some(sanitized.xml_content);
+                                        r.vfs_assets = sanitized.vfs_assets;
+                                        r.load_error = None;
+                                    }
+                                }
+                                Err(err) => {
+                                    if let Some(ref mut r) = entity.robot {
+                                        r.resolved_path =
+                                            Some(safe_path.to_string_lossy().into_owned());
+                                        r.xml_content = None;
+                                        r.vfs_assets.clear();
+                                        r.load_error = Some(err.to_string());
+                                    }
                                 }
                             }
                         }

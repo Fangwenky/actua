@@ -425,4 +425,86 @@ endsolid tetra
             "deeply nested unary ops must return ParseError::Syntax"
         );
     }
+
+    #[test]
+    fn robot_xml_nested_escape_and_invalid_files_emit_explicit_phy_e006() {
+        let pid = std::process::id();
+        let root_dir = std::env::temp_dir().join(format!("actua-dsl-robot-p0-p2-{pid}"));
+        let _ = std::fs::remove_dir_all(&root_dir);
+        std::fs::create_dir_all(&root_dir).unwrap();
+
+        let opts = CompileOptions {
+            sandbox_roots: vec![root_dir.clone()],
+            base_dir: Some(root_dir.clone()),
+            load_meshes: true,
+            ..Default::default()
+        };
+        let lint_cfg = actua_kernel::LintConfig {
+            sandbox_roots: vec![root_dir.clone()],
+            ..Default::default()
+        };
+
+        // P0-1: Nested <include file="/etc/passwd"/> inside sandboxed robot XML -> PHY-E006
+        std::fs::write(
+            root_dir.join("evil_inc.xml"),
+            "<mujoco><include file=\"/etc/passwd\"/><worldbody/></mujoco>",
+        )
+        .unwrap();
+        let s_evil =
+            compile_dsl("arm = robot(\"evil_inc.xml\", format=\"mjcf\")\n", &opts).unwrap();
+        assert!(
+            s_evil
+                .find_entity("arm")
+                .unwrap()
+                .robot
+                .as_ref()
+                .unwrap()
+                .load_error
+                .is_some(),
+            "nested /etc/passwd include must record explicit load_error"
+        );
+        let r_evil = actua_kernel::lint_scene_static(&s_evil, &lint_cfg);
+        assert!(
+            r_evil.error_codes().contains(&"PHY-E006"),
+            "expected PHY-E006 for nested include escape, got {:?}",
+            r_evil.diagnostics
+        );
+
+        // P2-1a: Directory path passed to robot() -> PHY-E006 (never silent fallback)
+        std::fs::create_dir_all(root_dir.join("robot_dir")).unwrap();
+        let s_dir = compile_dsl("arm = robot(\"robot_dir\", format=\"urdf\")\n", &opts).unwrap();
+        let r_dir = actua_kernel::lint_scene_static(&s_dir, &lint_cfg);
+        assert!(
+            r_dir.error_codes().contains(&"PHY-E006"),
+            "expected PHY-E006 for directory robot path, got {:?}",
+            r_dir.diagnostics
+        );
+
+        // P2-1b: Non-UTF-8 robot XML -> PHY-E006
+        std::fs::write(root_dir.join("non_utf8.xml"), [0xFFu8, 0xFE, 0xC0, 0xAF]).unwrap();
+        let s_utf8 =
+            compile_dsl("arm = robot(\"non_utf8.xml\", format=\"mjcf\")\n", &opts).unwrap();
+        let r_utf8 = actua_kernel::lint_scene_static(&s_utf8, &lint_cfg);
+        assert!(
+            r_utf8.error_codes().contains(&"PHY-E006"),
+            "expected PHY-E006 for non-UTF-8 robot XML, got {:?}",
+            r_utf8.diagnostics
+        );
+
+        // P2-1c: >16 MiB robot XML -> PHY-E006
+        {
+            let f = std::fs::File::create(root_dir.join("oversize.xml")).unwrap();
+            f.set_len((actua_kernel::MAX_ROBOT_XML_FILE_BYTES as u64) + 1)
+                .unwrap();
+        }
+        let s_big = compile_dsl("arm = robot(\"oversize.xml\", format=\"mjcf\")\n", &opts).unwrap();
+        let r_big = actua_kernel::lint_scene_static(&s_big, &lint_cfg);
+        assert!(
+            r_big.error_codes().contains(&"PHY-E006"),
+            "expected PHY-E006 for >16 MiB robot XML, got {:?}",
+            r_big.diagnostics
+        );
+
+        let _ = std::fs::remove_dir_all(&root_dir);
+    }
 }

@@ -261,9 +261,10 @@ impl StudioSession {
         let step_done = self
             .perturbation_clear_step
             .is_some_and(|clear_s| self.current_step() >= clear_s);
-        let wall_done = self
-            .perturbation_settle_deadline
-            .is_some_and(|dl| Instant::now() >= dl);
+        let wall_done = !self.playing
+            && self
+                .perturbation_settle_deadline
+                .is_some_and(|dl| Instant::now() >= dl);
         if step_done || wall_done {
             self.perturbation_clear_step = None;
             self.perturbation_settle_deadline = None;
@@ -740,9 +741,11 @@ impl StudioSession {
                     .and_then(Value::as_u64)
                     .unwrap_or(5)
                     .max(1);
-                self.perturbation_clear_step = Some(head_step + duration_steps);
-                self.perturbation_settle_deadline =
-                    Some(Instant::now() + std::time::Duration::from_millis(120));
+                let new_clear_step = head_step.saturating_add(duration_steps);
+                self.perturbation_clear_step = Some(
+                    self.perturbation_clear_step
+                        .map_or(new_clear_step, |prev| prev.max(new_clear_step)),
+                );
                 let ev_payload = InterventionPayload::ApplyWrench {
                     force,
                     torque: [0.0; 3],
@@ -772,6 +775,18 @@ impl StudioSession {
                     self.kernels.insert(active.clone(), k);
                     self.record_active_contacts(&active);
                 }
+                let remaining_steps = self
+                    .perturbation_clear_step
+                    .unwrap_or(new_clear_step)
+                    .saturating_sub(self.current_step());
+                let settle_dur =
+                    std::time::Duration::from_nanos(remaining_steps.saturating_mul(self.dt_ns))
+                        .max(std::time::Duration::from_millis(200));
+                let new_deadline = Instant::now() + settle_dur;
+                self.perturbation_settle_deadline = Some(
+                    self.perturbation_settle_deadline
+                        .map_or(new_deadline, |prev| prev.max(new_deadline)),
+                );
                 let t_s = self.current_time_s();
                 let op_id = format!("op_{:04}", self.next_evt_seq);
                 if let Some(bm) = self.branch_meta.get_mut(&active) {

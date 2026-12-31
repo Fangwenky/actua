@@ -105,6 +105,10 @@ impl MuJoCoKernel {
     }
 
     fn from_mjcf_with_scene(xml: &str, scene: SceneSpec) -> Result<Self, KernelError> {
+        let empty_vfs = std::collections::BTreeMap::new();
+        actua_kernel::verify_sanitized_xml(xml, &empty_vfs).map_err(|e| {
+            KernelError::Compile(format!("PHY-E006: MJCF rejected by XML sandbox: {e}"))
+        })?;
         let c_xml = CString::new(xml)
             .map_err(|e| KernelError::Compile(format!("MJCF contains interior NUL: {e}")))?;
 
@@ -977,8 +981,7 @@ impl SimKernel for MuJoCoKernel {
                     size,
                     friction,
                 } => {
-                    let world_c = CString::new("world").unwrap();
-                    let world = sys::mjs_findBody(candidate_spec, world_c.as_ptr());
+                    let world = sys::mjs_findBody(candidate_spec, c"world".as_ptr());
                     if world.is_null() {
                         return Err(KernelError::Recompile(
                             "world body not found in mjSpec".into(),
@@ -1466,6 +1469,7 @@ impl SimKernel for MuJoCoKernel {
             }
             let ctrl = sys::actua_mj_data_ctrl(self.data);
             let aforce = sys::actua_mj_data_actuator_force(self.data);
+            let trntype = sys::actua_mj_model_actuator_trntype(self.model);
             let trnid = sys::actua_mj_model_actuator_trnid(self.model);
             let frange = sys::actua_mj_model_actuator_forcerange(self.model);
             let crange = sys::actua_mj_model_actuator_ctrlrange(self.model);
@@ -1478,8 +1482,10 @@ impl SimKernel for MuJoCoKernel {
                 } else {
                     CStr::from_ptr(nptr).to_string_lossy().into_owned()
                 };
+                let ttype = *trntype.add(id);
                 let jid = *trnid.add(id * 2);
-                let jptr = if jid >= 0 {
+                let is_joint_trn = ttype == sys::mjTRN_JOINT || ttype == sys::mjTRN_JOINTINPARENT;
+                let jptr = if is_joint_trn && jid >= 0 {
                     sys::mj_id2name(self.model, sys::mjOBJ_JOINT, jid)
                 } else {
                     ptr::null()
@@ -2382,5 +2388,322 @@ mod tests {
         let st = kernel.body_state("block").unwrap();
         assert!((st.pos[0] - 0.25).abs() < 1e-9);
         assert!((st.quat[0] - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn p0_1_nested_include_mesh_vfs_preload_and_sandbox_blocks() {
+        let base = std::env::temp_dir().join(format!("actua-mj-vfs-p0-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(root.join("meshes")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let tiny_obj = "\
+v 0 0 0
+v 0.1 0 0
+v 0 0.1 0
+v 0 0 0.1
+f 1 3 2
+f 1 2 4
+f 2 3 4
+f 3 1 4
+";
+        std::fs::write(root.join("meshes/tetra.obj"), tiny_obj).unwrap();
+        std::fs::write(outside.join("secret.obj"), tiny_obj).unwrap();
+        std::fs::write(
+            root.join("sub_body.xml"),
+            r#"<mujocoinclude>
+  <asset>
+    <mesh name="tetra_mesh" file="meshes/tetra.obj"/>
+  </asset>
+  <worldbody>
+    <body name="base_link" pos="0 0 0.1">
+      <joint name="j0" type="hinge" axis="0 0 1" range="-1.5 1.5"/>
+      <geom name="tetra_geom" type="mesh" mesh="tetra_mesh" mass="0.5"/>
+    </body>
+  </worldbody>
+</mujocoinclude>"#,
+        )
+        .unwrap();
+        let valid_root = root.join("robot_with_include.xml");
+        std::fs::write(
+            &valid_root,
+            r#"<mujoco model="vfs_test">
+  <compiler angle="radian" coordinate="local" meshdir="meshes"/>
+  <include file="sub_body.xml"/>
+</mujoco>"#,
+        )
+        .unwrap();
+
+        // 1. Valid nested <include> + <mesh> inside --root compiles cleanly via mjVFS!
+        let sanitized =
+            actua_kernel::load_and_sanitize_robot_xml(&valid_root, std::slice::from_ref(&root))
+                .expect("valid nested include + mesh must sanitize cleanly");
+        assert_eq!(sanitized.vfs_assets.len(), 2);
+
+        let mut scene = SceneSpec::default();
+        scene.entities.push(EntitySpec {
+            name: "floor".into(),
+            primitive: GeometryPrimitive::Plane { size: [5.0, 5.0] },
+            is_static: true,
+            material: MaterialSpec::default(),
+            mass_override: None,
+            inertia_override: None,
+            collider: actua_kernel::ColliderSpec::default(),
+            pose: Pose::identity(),
+            initial_vel: [0.0; 3],
+            initial_ang_vel: [0.0; 3],
+            probes: vec![],
+            mount_parent: None,
+            actuator: None,
+            camera: None,
+            source_span: None,
+            mesh_analysis: None,
+            robot: None,
+        });
+        scene.entities.push(EntitySpec {
+            name: "vfs_bot".into(),
+            primitive: GeometryPrimitive::Robot {
+                uri: valid_root.display().to_string(),
+                format: "mjcf".into(),
+            },
+            is_static: false,
+            material: MaterialSpec::default(),
+            mass_override: None,
+            inertia_override: None,
+            collider: actua_kernel::ColliderSpec::default(),
+            pose: Pose::identity(),
+            initial_vel: [0.0; 3],
+            initial_ang_vel: [0.0; 3],
+            probes: vec![],
+            mount_parent: None,
+            actuator: None,
+            camera: None,
+            source_span: None,
+            mesh_analysis: None,
+            robot: Some(actua_kernel::RobotSpec {
+                uri: valid_root.display().to_string(),
+                format: "mjcf".into(),
+                resolved_path: Some(valid_root.display().to_string()),
+                xml_content: Some(sanitized.xml_content),
+                vfs_assets: sanitized.vfs_assets,
+                ..Default::default()
+            }),
+        });
+        let kernel = MuJoCoKernel::from_scene(&scene)
+            .expect("VFS-preloaded nested <include> + <mesh> robot must compile cleanly");
+        assert!(kernel.resolve_body("vfs_bot.base_link").is_some());
+        assert!(kernel.resolve_joint("vfs_bot.j0").is_some());
+
+        // 2. Direct MuJoCoKernel::from_mjcf / from_scene MUST block raw <include>, <mesh>, and <!DOCTYPE>
+        let err_inc =
+            MuJoCoKernel::from_mjcf("<mujoco><include file=\"/etc/passwd\"/><worldbody/></mujoco>");
+        assert!(err_inc.is_err(), "raw /etc/passwd include must be blocked");
+        assert!(err_inc.err().unwrap().to_string().contains("PHY-E006"));
+
+        let err_dt = MuJoCoKernel::from_mjcf(
+            "<!DOCTYPE foo [ <!ENTITY e SYSTEM \"file:///etc/passwd\"> ]><mujoco><worldbody/></mujoco>",
+        );
+        assert!(err_dt.is_err(), "raw DOCTYPE must be blocked");
+        assert!(err_dt.err().unwrap().to_string().contains("PHY-E006"));
+
+        let mut evil_scene = SceneSpec::default();
+        evil_scene.entities.push(EntitySpec {
+            name: "evil_bot".into(),
+            primitive: GeometryPrimitive::Robot {
+                uri: "evil.urdf".into(),
+                format: "urdf".into(),
+            },
+            is_static: false,
+            material: MaterialSpec::default(),
+            mass_override: None,
+            inertia_override: None,
+            collider: actua_kernel::ColliderSpec::default(),
+            pose: Pose::identity(),
+            initial_vel: [0.0; 3],
+            initial_ang_vel: [0.0; 3],
+            probes: vec![],
+            mount_parent: None,
+            actuator: None,
+            camera: None,
+            source_span: None,
+            mesh_analysis: None,
+            robot: Some(actua_kernel::RobotSpec {
+                uri: "evil.urdf".into(),
+                format: "urdf".into(),
+                xml_content: Some(format!(
+                    "<robot name=\"r\"><link name=\"l\"><visual><geometry><mesh filename=\"{}\"/></geometry></visual></link></robot>",
+                    outside.join("secret.obj").display()
+                )),
+                ..Default::default()
+            }),
+        });
+        let err_mesh = MuJoCoKernel::from_scene(&evil_scene);
+        assert!(
+            err_mesh.is_err(),
+            "unpreloaded outside mesh must be blocked"
+        );
+        assert!(err_mesh.err().unwrap().to_string().contains("PHY-E006"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn p1_1_nul_bytes_in_robot_and_camera_identifiers_return_err_without_panicking() {
+        let make_robot_scene = |robot_name: &str,
+                                ee_site: Option<&str>,
+                                ee_body: Option<&str>,
+                                cam: Option<(&str, &str)>| {
+            let mut scene = SceneSpec::default();
+            scene.entities.push(EntitySpec {
+                name: robot_name.to_string(),
+                primitive: GeometryPrimitive::Robot {
+                    uri: "builtin://actua_arm6".to_string(),
+                    format: "mjcf".to_string(),
+                },
+                is_static: false,
+                material: MaterialSpec::default(),
+                mass_override: None,
+                inertia_override: None,
+                collider: actua_kernel::ColliderSpec::default(),
+                pose: Pose::identity(),
+                initial_vel: [0.0; 3],
+                initial_ang_vel: [0.0; 3],
+                probes: vec![],
+                mount_parent: None,
+                actuator: None,
+                camera: None,
+                source_span: None,
+                mesh_analysis: None,
+                robot: Some(actua_kernel::RobotSpec {
+                    uri: "builtin://actua_arm6".to_string(),
+                    format: "mjcf".to_string(),
+                    ee_site: ee_site.map(ToString::to_string),
+                    ee_body: ee_body.map(ToString::to_string),
+                    ..Default::default()
+                }),
+            });
+            if let Some((cname, mount)) = cam {
+                scene.entities.push(EntitySpec {
+                    name: cname.to_string(),
+                    primitive: GeometryPrimitive::Camera,
+                    is_static: true,
+                    material: MaterialSpec::default(),
+                    mass_override: None,
+                    inertia_override: None,
+                    collider: actua_kernel::ColliderSpec::default(),
+                    pose: Pose::identity(),
+                    initial_vel: [0.0; 3],
+                    initial_ang_vel: [0.0; 3],
+                    probes: vec![],
+                    mount_parent: Some(mount.to_string()),
+                    actuator: None,
+                    camera: Some(actua_kernel::CameraSpec {
+                        res: [64, 64],
+                        fov_deg: 60.0,
+                        channels: vec!["rgb".into()],
+                        near: 0.05,
+                        far: 5.0,
+                        mount_offset: [0.0; 3],
+                        mount_quat: [1.0, 0.0, 0.0, 0.0],
+                    }),
+                    source_span: None,
+                    mesh_analysis: None,
+                    robot: None,
+                });
+            }
+            scene
+        };
+
+        // 1. NUL byte in ee_site
+        let r1 = MuJoCoKernel::from_scene(&make_robot_scene("arm", Some("ee\0evil"), None, None));
+        assert!(
+            r1.is_err(),
+            "NUL byte in ee_site must return Err, not panic"
+        );
+
+        // 2. NUL byte in ee_body
+        let r2 = MuJoCoKernel::from_scene(&make_robot_scene(
+            "arm",
+            Some("custom_ee"),
+            Some("wrist\0evil"),
+            None,
+        ));
+        assert!(
+            r2.is_err(),
+            "NUL byte in ee_body must return Err, not panic"
+        );
+
+        // 3. NUL byte in robot entity name
+        let r3 = MuJoCoKernel::from_scene(&make_robot_scene("arm\0evil", None, None, None));
+        assert!(
+            r3.is_err(),
+            "NUL byte in robot name must return Err, not panic"
+        );
+
+        // 4. NUL byte in camera name
+        let r4 = MuJoCoKernel::from_scene(&make_robot_scene(
+            "arm",
+            None,
+            None,
+            Some(("cam\0evil", "arm.ee")),
+        ));
+        assert!(
+            r4.is_err(),
+            "NUL byte in camera name must return Err, not panic"
+        );
+
+        // 5. NUL byte in camera mount target
+        let r5 = MuJoCoKernel::from_scene(&make_robot_scene(
+            "arm",
+            None,
+            None,
+            Some(("cam", "arm.ee\0evil")),
+        ));
+        assert!(
+            r5.is_err(),
+            "NUL byte in camera mount target must return Err, not panic"
+        );
+    }
+
+    #[test]
+    fn p2_4_actuator_states_checks_trntype_before_joint_lookup() {
+        let xml = r#"
+        <mujoco model="trn_type_test">
+          <worldbody>
+            <body name="link1" pos="0 0 0.5">
+              <joint name="hinge0" type="hinge" axis="0 1 0"/>
+              <geom name="g1" type="box" size="0.05 0.05 0.2" mass="1.0"/>
+              <site name="tip_site" pos="0 0 0.2" size="0.01"/>
+            </body>
+          </worldbody>
+          <actuator>
+            <motor name="joint_motor" joint="hinge0" gear="1"/>
+            <motor name="site_motor" site="tip_site" gear="1 0 0 0 0 0"/>
+          </actuator>
+        </mujoco>
+        "#;
+        let kernel = MuJoCoKernel::from_mjcf(xml).unwrap();
+        let states = kernel.actuator_states();
+        assert_eq!(states.len(), 2);
+
+        let j_act = states
+            .iter()
+            .find(|a| a.name == "joint_motor")
+            .expect("joint_motor");
+        assert_eq!(j_act.joint, "hinge0");
+
+        // site_motor has trntype == mjTRN_SITE and trnid[0] == 0 (site id 0, NOT joint id 0!).
+        // actuator_states() MUST NOT misreport joint 0 ("hinge0") as its joint!
+        let s_act = states
+            .iter()
+            .find(|a| a.name == "site_motor")
+            .expect("site_motor");
+        assert!(
+            s_act.joint.is_empty(),
+            "non-joint actuator must report empty joint name, got '{}'",
+            s_act.joint
+        );
     }
 }

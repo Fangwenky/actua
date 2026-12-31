@@ -196,15 +196,16 @@ impl RgbdFrame {
         encode_rgb8_png(self.width, self.height, &self.rgb8)
     }
 
-    /// Encode linear metric depth as a high-contrast grayscale PNG in `[min_m, max_m]`.
+    /// Encode linear metric depth as a standard grayscale PNG in `[min_m, max_m]`
+    /// (`near = 0`, `far = 255`, invalid/background = `255`), matching `cameraPip.ts`.
     pub fn to_depth_png(&self, min_m: f32, max_m: f32) -> Vec<u8> {
         let span = (max_m - min_m).max(1e-4);
         let mut rgb = Vec::with_capacity(self.depth_f32.len() * 3);
         for &d in &self.depth_f32 {
             if d <= 0.0 || !d.is_finite() {
-                rgb.extend_from_slice(&[0, 0, 0]);
+                rgb.extend_from_slice(&[255, 255, 255]);
             } else {
-                let norm = (1.0 - ((d - min_m) / span).clamp(0.0, 1.0)) * 255.0;
+                let norm = ((d - min_m) / span).clamp(0.0, 1.0) * 255.0;
                 let v = norm.round().clamp(0.0, 255.0) as u8;
                 rgb.extend_from_slice(&[v, v, v]);
             }

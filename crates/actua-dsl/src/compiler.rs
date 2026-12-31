@@ -11,10 +11,10 @@ use crate::ast::{BinOp, CallArg, EntityDecl, Expr, JointDecl, Program, Statement
 use crate::materials::lookup_material;
 use crate::parser::{parse_dsl, ParseError};
 use actua_kernel::{
-    is_path_within_sandbox, load_mesh_file, ActuatorSpec, AnchorFrame, AssetCache, CameraSpec,
-    ColliderMode, ColliderSpec, EntitySpec, GeometryPrimitive, GoalSpec, GripperSpec, Integrator,
-    JointKind, JointSpec, MaterialSpec, ParamSpec, Pose, RobotActuatorSpec, RobotSpec, SceneSpec,
-    SourceSpan, UnresolvedRef, WorldConfig,
+    is_path_within_sandbox, load_and_sanitize_robot_xml, load_mesh_file, ActuatorSpec, AnchorFrame,
+    AssetCache, CameraSpec, ColliderMode, ColliderSpec, EntitySpec, GeometryPrimitive, GoalSpec,
+    GripperSpec, Integrator, JointKind, JointSpec, MaterialSpec, ParamSpec, Pose,
+    RobotActuatorSpec, RobotSpec, SceneSpec, SourceSpan, UnresolvedRef, WorldConfig,
 };
 use glam::{DQuat, DVec3, EulerRot};
 use std::collections::BTreeMap;
@@ -883,15 +883,33 @@ fn compile_entity(
             if let Some(safe_path) = resolve_asset_path_multi(uri, opts) {
                 if let Some(ref mut r) = entity.robot {
                     r.resolved_path = Some(safe_path.to_string_lossy().into_owned());
-                    if let Ok(xml) = std::fs::read_to_string(&safe_path) {
-                        r.xml_content = Some(xml);
+                    match load_and_sanitize_robot_xml(&safe_path, &opts.sandbox_roots) {
+                        Ok(sanitized) => {
+                            r.xml_content = Some(sanitized.xml_content);
+                            r.vfs_assets = sanitized.vfs_assets;
+                            r.load_error = None;
+                        }
+                        Err(err) => {
+                            r.xml_content = None;
+                            r.vfs_assets.clear();
+                            r.load_error = Some(err.to_string());
+                        }
                     }
                 }
-            } else if let Some(ref base) = opts.base_dir {
-                let raw_p = PathBuf::from(uri);
-                if !raw_p.is_absolute() {
+            } else {
+                if let Some(ref base) = opts.base_dir {
+                    let raw_p = PathBuf::from(uri);
+                    if !raw_p.is_absolute() {
+                        if let Some(ref mut r) = entity.robot {
+                            r.resolved_path = Some(base.join(raw_p).to_string_lossy().into_owned());
+                        }
+                    }
+                }
+                if !opts.sandbox_roots.is_empty() {
                     if let Some(ref mut r) = entity.robot {
-                        r.resolved_path = Some(base.join(raw_p).to_string_lossy().into_owned());
+                        r.load_error = Some(format!(
+                            "robot asset '{uri}' is missing or outside allowed sandbox roots"
+                        ));
                     }
                 }
             }

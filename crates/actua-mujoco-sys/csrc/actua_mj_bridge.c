@@ -45,6 +45,7 @@ _Static_assert(mjJNT_HINGE == 3, "mjJNT_HINGE ABI mismatch");
 _Static_assert(mjLIMITED_FALSE == 0, "mjLIMITED_FALSE ABI mismatch");
 _Static_assert(mjLIMITED_TRUE == 1, "mjLIMITED_TRUE ABI mismatch");
 _Static_assert(mjTRN_JOINT == 0, "mjTRN_JOINT ABI mismatch");
+_Static_assert(mjTRN_JOINTINPARENT == 1, "mjTRN_JOINTINPARENT ABI mismatch");
 #else
 typedef char actua_assert_warn_inertia[(mjWARN_INERTIA == 0) ? 1 : -1];
 typedef char actua_assert_warn_contactfull[(mjWARN_CONTACTFULL == 1) ? 1 : -1];
@@ -151,6 +152,7 @@ const int* actua_mj_model_mesh_faceadr(const mjModel* m) { return m->mesh_facead
 const int* actua_mj_model_mesh_facenum(const mjModel* m) { return m->mesh_facenum; }
 const float* actua_mj_model_mesh_vert(const mjModel* m) { return m->mesh_vert; }
 const int* actua_mj_model_mesh_face(const mjModel* m) { return m->mesh_face; }
+const int* actua_mj_model_actuator_trntype(const mjModel* m) { return m->actuator_trntype; }
 const int* actua_mj_model_actuator_trnid(const mjModel* m) { return m->actuator_trnid; }
 int actua_mj_model_actuator_forcelimited_at(const mjModel* m, int idx) {
     if (m == NULL || idx < 0 || idx >= m->nu) return 0;

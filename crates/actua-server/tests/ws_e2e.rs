@@ -747,7 +747,7 @@ async fn ws_policy_under_perturbation_auto_recovers_to_policy_autonomous() {
     let _ = recv_msg(&mut ws).await; // timeline_sync
     let _ = recv_msg(&mut ws).await; // pose_frame
 
-    // Wait for automatic wall-clock settle broadcast back to POLICY_AUTONOMOUS (~120ms)
+    // Wait for automatic wall-clock settle broadcast back to POLICY_AUTONOMOUS
     match recv_msg(&mut ws).await {
         ServerToClientMessage::ControlStateChange {
             prev_state,
@@ -761,4 +761,104 @@ async fn ws_policy_under_perturbation_auto_recovers_to_policy_autonomous() {
     }
 
     server.shutdown();
+}
+
+#[tokio::test]
+async fn p2_3_overlapping_perturbations_max_clear_step_and_long_wrench_not_cut_off_at_120ms() {
+    let scene = compile_dsl(TEST_DSL, &CompileOptions::default()).unwrap();
+    let mut session = StudioSession::from_scene(
+        "scene_p2_3_perturb",
+        "P2-3 Perturbation Overlap & Duration Test",
+        TEST_DSL,
+        scene,
+    )
+    .unwrap();
+
+    // 1. Apply a long-duration wrench (200 steps @ dt=2ms = 400ms sim time) at step 0 -> clear_step = 200
+    let (_, bcast1) = session.handle_message(ClientToServerMessage::InterveneCmd {
+        action: ClientInterveneAction::DragPerturb,
+        branch: "main".into(),
+        target_branch: None,
+        at_step: 0,
+        entity: Some("slider".into()),
+        actor: "human:web_viewport".into(),
+        payload: Some(json!({ "force": [2.0, 0.0, 0.0], "duration_steps": 200 })),
+    });
+    assert!(bcast1.iter().any(|m| matches!(
+        m,
+        ServerToClientMessage::ControlStateChange {
+            new_state: ControlState::PolicyUnderPerturbation,
+            ..
+        }
+    )));
+    assert_eq!(session.control_state, ControlState::PolicyUnderPerturbation);
+
+    // 2. Apply a shorter overlapping wrench (5 steps) at step 1 -> clear_step MUST remain max(200, 6) = 200!
+    let _ = session.handle_message(ClientToServerMessage::InterveneCmd {
+        action: ClientInterveneAction::ApplyImpulse,
+        branch: "main".into(),
+        target_branch: None,
+        at_step: 1,
+        entity: Some("slider".into()),
+        actor: "human:web_viewport".into(),
+        payload: Some(json!({ "force": [1.0, 0.0, 0.0], "duration_steps": 5 })),
+    });
+
+    // Wait 140ms (> old 120ms wall-clock cutoff!): long 400ms wrench must NOT be prematurely cut off!
+    std::thread::sleep(std::time::Duration::from_millis(140));
+    assert!(
+        session.poll_perturbation_recovery().is_none(),
+        "long-duration wrench (400ms sim) must NOT be cut off by 120ms wall-clock timer"
+    );
+    assert_eq!(session.control_state, ControlState::PolicyUnderPerturbation);
+
+    // Also verify while playing=true, stepping to step 100 (< 200) does NOT recover early
+    // even if a shorter overlapping perturbation (duration_steps=5) was injected!
+    session.playing = true;
+    session.step_active(98).unwrap();
+    assert!(session.current_step() >= 100 && session.current_step() < 200);
+    assert!(
+        session.poll_perturbation_recovery().is_none(),
+        "shorter overlapping perturbation must NOT shorten perturbation_clear_step below 200"
+    );
+
+    // 3. Apply a longer overlapping wrench extending clear_step from 200 to current_step + 150 (250)
+    let cur = session.current_step();
+    let _ = session.handle_message(ClientToServerMessage::InterveneCmd {
+        action: ClientInterveneAction::DragPerturb,
+        branch: "main".into(),
+        target_branch: None,
+        at_step: cur,
+        entity: Some("slider".into()),
+        actor: "human:web_viewport".into(),
+        payload: Some(json!({ "force": [1.5, 0.0, 0.0], "duration_steps": 150 })),
+    });
+    let expected_clear = cur + 150;
+
+    // Advancing past original clear_step=200 but before expected_clear must still be perturbed
+    let advance_to_210 = 210u64.saturating_sub(session.current_step());
+    if advance_to_210 > 0 {
+        session.step_active(advance_to_210).unwrap();
+    }
+    assert!(session.current_step() < expected_clear);
+    assert!(
+        session.poll_perturbation_recovery().is_none(),
+        "longer overlapping perturbation must extend perturbation_clear_step via .max()"
+    );
+
+    // Advancing to expected_clear recovers cleanly to PolicyAutonomous
+    let remaining = expected_clear - session.current_step();
+    session.step_active(remaining).unwrap();
+    let rec = session
+        .poll_perturbation_recovery()
+        .expect("must recover once current_step reaches extended perturbation_clear_step");
+    assert!(matches!(
+        rec,
+        ServerToClientMessage::ControlStateChange {
+            prev_state: ControlState::PolicyUnderPerturbation,
+            new_state: ControlState::PolicyAutonomous,
+            ..
+        }
+    ));
+    assert_eq!(session.control_state, ControlState::PolicyAutonomous);
 }

@@ -56,7 +56,8 @@ fn vs_main(v: VertexIn) -> VertexOut {
 
 @fragment
 fn fs_main(in: VertexOut) -> FragmentOut {
-    let n = normalize(in.normal);
+    let n_len = length(in.normal);
+    let n = select(vec3<f32>(0.0, 0.0, 1.0), in.normal / n_len, n_len > 1e-6);
     let light_dir = normalize(vec3<f32>(0.45, -0.55, 0.85));
     let fill_dir = normalize(vec3<f32>(-0.5, 0.6, 0.4));
     let key = max(dot(n, light_dir), 0.0) * 0.62 + abs(dot(n, light_dir)) * 0.10;
@@ -360,8 +361,8 @@ impl WgpuHeadlessBackend {
             None
         };
 
-        let row_bytes = align_to(w * 4, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let readback_size = (row_bytes * h) as u64;
+        let row_bytes = align_to(w.saturating_mul(4), wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let readback_size = (row_bytes as u64) * (h as u64);
 
         let color_read = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("actua_rgbd_color_read"),
@@ -578,7 +579,12 @@ fn compute_camera_view_proj(camera: &RgbdCamera) -> Mat4 {
     let aspect = (camera.width as f32) / (camera.height.max(1) as f32);
     let near = camera.near.max(1e-4) as f32;
     let far = camera.far.max(camera.near + 0.05) as f32;
-    let proj = Mat4::perspective_rh((camera.fovy_deg as f32).to_radians(), aspect, near, far);
+    let fovy_deg = if camera.fovy_deg.is_finite() {
+        camera.fovy_deg.clamp(1.0, 179.0) as f32
+    } else {
+        60.0
+    };
+    let proj = Mat4::perspective_rh(fovy_deg.to_radians(), aspect, near, far);
 
     let pos = DVec3::from_array(camera.pos);
     let q = match actua_kernel::validate_and_normalize_quat(camera.quat) {

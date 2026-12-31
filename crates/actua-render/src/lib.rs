@@ -649,4 +649,116 @@ mod tests {
             renderer.adapter_name()
         );
     }
+
+    #[test]
+    fn p1_2_to_depth_png_uses_standard_metric_polarity_matching_camera_pip() {
+        // Construct a 4x1 synthetic depth frame: [near=0.1m, mid=1.05m, far=2.0m, background=0.0m]
+        let frame = RgbdFrame {
+            camera_name: "depth_test".to_string(),
+            width: 4,
+            height: 1,
+            backend: RenderBackendKind::CpuFallback,
+            convention: CameraConvention::OpenGlMuJoCo,
+            intrinsics: CameraIntrinsics::from_fovy(4, 1, 60.0),
+            depth_scale_m: 0.001,
+            rgb8: vec![0; 4 * 3],
+            depth_f32: vec![0.1, 1.05, 2.0, 0.0],
+            depth_u16_mm: vec![100, 1050, 2000, 0],
+            seg_id: None,
+        };
+        let png = frame.to_depth_png(0.1, 2.0);
+        assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+
+        // Locate IDAT chunk and extract stored-zlib RGB8 scanline (filter byte 0 + 4*3 RGB bytes)
+        let idat_pos = png
+            .windows(4)
+            .position(|w| w == b"IDAT")
+            .expect("IDAT chunk present");
+        let idat_data_start = idat_pos + 4;
+        // zlib stored block: 2-byte header (0x78, 0x01) + 1-byte bfinal + 2-byte len + 2-byte nlen
+        let scanline_start = idat_data_start + 7;
+        assert_eq!(png[scanline_start], 0, "expected PNG filter type 0");
+        let pixels = &png[scanline_start + 1..scanline_start + 1 + 12];
+
+        let near_luma = pixels[0];
+        let mid_luma = pixels[3];
+        let far_luma = pixels[6];
+        let bg_luma = pixels[9];
+
+        assert_eq!(near_luma, 0, "near depth (min_m) must map to 0 (dark)");
+        assert!(
+            mid_luma > near_luma && mid_luma < far_luma,
+            "mid depth ({mid_luma}) must lie strictly between near ({near_luma}) and far ({far_luma})"
+        );
+        assert_eq!(far_luma, 255, "far depth (max_m) must map to 255 (bright)");
+        assert_eq!(
+            bg_luma, 255,
+            "invalid/background depth (0.0) must map to 255"
+        );
+        // Verify grayscale RGB equality for every pixel
+        for px in pixels.chunks_exact(3) {
+            assert_eq!(px[0], px[1]);
+            assert_eq!(px[1], px[2]);
+        }
+    }
+
+    #[test]
+    fn p2_2_extreme_fovy_and_zero_normal_geometry_render_safely() {
+        use actua_kernel::{RenderGeom, RenderGeomPrimitive, RenderMesh, RenderSnapshot};
+
+        // Degenerate/zero-normal mesh + normal box
+        let snap = RenderSnapshot {
+            meshes: vec![RenderMesh {
+                vertices: vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+                indices: vec![[0, 1, 2]],
+            }],
+            geoms: vec![
+                RenderGeom {
+                    geom_id: 0,
+                    name: "degen_mesh".to_string(),
+                    body_id: 1,
+                    body_name: "body1".to_string(),
+                    primitive: RenderGeomPrimitive::Mesh { mesh_id: 0 },
+                    pos: [0.0, 0.0, 0.0],
+                    quat: [1.0, 0.0, 0.0, 0.0],
+                    rgba: [0.8, 0.2, 0.2, 1.0],
+                },
+                RenderGeom {
+                    geom_id: 1,
+                    name: "box_geom".to_string(),
+                    body_id: 2,
+                    body_name: "body2".to_string(),
+                    primitive: RenderGeomPrimitive::Box {
+                        half_extents: [0.2, 0.2, 0.2],
+                    },
+                    pos: [0.0, 0.0, 0.0],
+                    quat: [1.0, 0.0, 0.0, 0.0],
+                    rgba: [0.2, 0.7, 0.3, 1.0],
+                },
+            ],
+            cameras: vec![],
+        };
+
+        let mut renderer = RgbdRenderer::new();
+        for bad_fovy in [0.0, -45.0, 180.0, 360.0, f64::NAN] {
+            let cam = RgbdCamera {
+                name: "extreme_cam".to_string(),
+                width: 32,
+                height: 32,
+                fovy_deg: bad_fovy,
+                near: 0.05,
+                far: 5.0,
+                pos: [0.0, 0.0, 1.5],
+                quat: [1.0, 0.0, 0.0, 0.0],
+                convention: CameraConvention::OpenGlMuJoCo,
+                render_seg: true,
+            };
+            let frame = renderer.render_rgbd(&snap, &cam);
+            assert_eq!(frame.depth_f32.len(), 32 * 32);
+            assert!(
+                frame.depth_f32.iter().all(|d| d.is_finite()),
+                "non-finite depth produced for fovy_deg={bad_fovy}"
+            );
+        }
+    }
 }

@@ -464,4 +464,147 @@ part = mesh("offset_part.obj", unit="m") | mat("aluminum", mu=part_mu) | on(tabl
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn p0_1_p1_1_p2_1_mcp_blocks_nested_robot_xml_escapes_nul_bytes_and_invalid_files() {
+        let base = std::env::temp_dir().join(format!("actua-mcp-robot-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(root.join("meshes")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let tiny_obj = "\
+v 0 0 0
+v 0.1 0 0
+v 0 0.1 0
+v 0 0 0.1
+f 1 3 2
+f 1 2 4
+f 2 3 4
+f 3 1 4
+";
+        std::fs::write(outside.join("secret.xml"), "<mujoco><worldbody/></mujoco>").unwrap();
+        std::fs::write(outside.join("mug.obj"), tiny_obj).unwrap();
+        std::fs::write(root.join("meshes/ok.obj"), tiny_obj).unwrap();
+
+        // Prepare malicious robot XML files strictly INSIDE --root
+        std::fs::write(
+            root.join("inc_passwd.xml"),
+            "<mujoco><include file=\"/etc/passwd\"/><worldbody/></mujoco>",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("inc_outside.xml"),
+            format!(
+                "<mujoco><include file=\"{}\"/><worldbody/></mujoco>",
+                outside.join("secret.xml").display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("mesh_outside.urdf"),
+            format!(
+                "<robot name=\"r\"><link name=\"l\"><visual><geometry><mesh filename=\"{}\"/></geometry></visual></link></robot>",
+                outside.join("mug.obj").display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("xxe.xml"),
+            "<!DOCTYPE foo [ <!ENTITY x SYSTEM \"file:///etc/passwd\"> ]><mujoco><worldbody/></mujoco>",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("is_a_dir")).unwrap();
+        std::fs::write(root.join("bad_utf8.xml"), [0xFFu8, 0xFE, 0x80]).unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.join("mug.obj"), root.join("sym_mug.obj")).unwrap();
+            std::fs::write(
+                root.join("sym_mesh.xml"),
+                "<mujoco><asset><mesh name=\"m\" file=\"sym_mug.obj\"/></asset><worldbody/></mujoco>",
+            )
+            .unwrap();
+        }
+
+        // Valid robot XML with nested <include> + <mesh> strictly INSIDE --root
+        std::fs::write(
+            root.join("sub_link.xml"),
+            r#"<mujocoinclude>
+  <asset><mesh name="ok_mesh" file="meshes/ok.obj"/></asset>
+  <worldbody>
+    <body name="base_link" pos="0 0 0.2">
+      <joint name="j0" type="hinge" axis="0 0 1" range="-1.5 1.5"/>
+      <geom name="ok_geom" type="mesh" mesh="ok_mesh" mass="0.5"/>
+    </body>
+  </worldbody>
+</mujocoinclude>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("valid_nested.xml"),
+            "<mujoco><include file=\"sub_link.xml\"/></mujoco>",
+        )
+        .unwrap();
+
+        let sb = Sandbox::new(vec![root.clone()]).unwrap();
+        let mut session = McpSession::new(sb);
+
+        let mut evil_cases = vec![
+            ("inc_passwd.xml", "mjcf"),
+            ("inc_outside.xml", "mjcf"),
+            ("mesh_outside.urdf", "urdf"),
+            ("xxe.xml", "mjcf"),
+            ("is_a_dir", "mjcf"),
+            ("bad_utf8.xml", "mjcf"),
+        ];
+        #[cfg(unix)]
+        evil_cases.push(("sym_mesh.xml", "mjcf"));
+
+        for (fname, fmt) in evil_cases {
+            let dsl = format!(
+                "world {{ gravity: -9.81 m/s^2, dt: 2ms, seed: 1 }}\nfloor = plane() | mat(\"concrete\")\narm = robot(\"{fname}\", format=\"{fmt}\")\n"
+            );
+            let res = session
+                .dispatch_tool("define", &json!({ "code": dsl, "strict": true }))
+                .unwrap();
+            assert_eq!(
+                res.json["committed"], false,
+                "malicious/invalid robot '{fname}' must NOT commit: {}",
+                res.json
+            );
+            assert_eq!(res.json["rolled_back"], true);
+            assert!(
+                res.json["lints"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|d| d["code"] == "PHY-E006"),
+                "expected PHY-E006 for '{fname}', got {}",
+                res.json
+            );
+        }
+
+        // P1-1: DSL containing NUL byte in ee(site=...) must return clean rollback, never panic!
+        let nul_dsl = "world { gravity: -9.81 m/s^2, dt: 2ms, seed: 1 }\nfloor = plane() | mat(\"concrete\")\narm = robot(\"builtin://actua_arm6\", format=\"mjcf\") | ee(site=\"ee\0evil\")\n";
+        let nul_res = session
+            .dispatch_tool("define", &json!({ "code": nul_dsl, "strict": true }))
+            .unwrap();
+        assert_eq!(nul_res.json["committed"], false);
+        assert_eq!(nul_res.json["rolled_back"], true);
+
+        // Valid nested <include> + <mesh> inside --root commits cleanly via VFS!
+        let ok_dsl = "world { gravity: -9.81 m/s^2, dt: 2ms, seed: 1 }\nfloor = plane() | mat(\"concrete\")\narm = robot(\"valid_nested.xml\", format=\"mjcf\") | at(0, 0, 0.2m)\n";
+        let ok_res = session
+            .dispatch_tool("define", &json!({ "code": ok_dsl, "strict": true }))
+            .unwrap();
+        assert_eq!(
+            ok_res.json["committed"], true,
+            "valid nested robot inside --root must commit cleanly via VFS: {}",
+            ok_res.json
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

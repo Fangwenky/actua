@@ -757,23 +757,9 @@ fn check_e006_references_and_assets(
                     }
                 }
             }
-            GeometryPrimitive::Robot { uri, .. }
-                if !uri.is_empty() && !uri.starts_with("builtin://") =>
-            {
-                let check_path = e
-                    .robot
-                    .as_ref()
-                    .and_then(|r| r.resolved_path.as_deref())
-                    .unwrap_or(uri.as_str());
-                let p = PathBuf::from(check_path);
-                let outside_sandbox = !is_path_within_sandbox(&p, &cfg.sandbox_roots);
-                let missing = e
-                    .robot
-                    .as_ref()
-                    .and_then(|r| r.xml_content.as_ref())
-                    .is_none()
-                    && !p.exists();
-                if outside_sandbox || missing {
+            GeometryPrimitive::Robot { uri, .. } => {
+                let robot_spec = e.robot.as_ref();
+                if let Some(load_err) = robot_spec.and_then(|r| r.load_error.as_deref()) {
                     diags.push(Diagnostic {
                         code: "PHY-E006".to_string(),
                         severity: LintSeverity::Error,
@@ -781,14 +767,85 @@ fn check_e006_references_and_assets(
                         entity: Some(e.name.clone()),
                         related_entity: None,
                         span: e.source_span,
-                        measured: json!({ "robot_uri": uri, "outside_sandbox": outside_sandbox }),
-                        limit: json!({ "must_exist_in_sandbox": true }),
+                        measured: json!({ "robot_uri": uri, "load_error": load_err }),
+                        limit: json!({ "must_exist_in_sandbox": true, "sanitized_xml": true }),
                         message: format!(
-                            "Robot asset '{}' for entity '{}' is missing or outside allowed sandbox roots.",
+                            "Robot asset '{}' for entity '{}' failed sandbox/XML validation: {load_err}",
                             uri, e.name
                         ),
-                        hint: "Check the URDF/MJCF path and ensure it resides within a configured `--root` directory.".to_string(),
+                        hint: "Ensure the URDF/MJCF file and all nested <include>/<mesh> assets are regular UTF-8 files (<= 16 MiB) inside `--root` without <!DOCTYPE>/<!ENTITY>.".to_string(),
                     });
+                    continue;
+                }
+
+                let loaded_xml = robot_spec.and_then(|r| r.xml_content.as_deref());
+                if let Some(xml) = loaded_xml {
+                    let empty = std::collections::BTreeMap::new();
+                    let vfs_assets = robot_spec.map(|r| &r.vfs_assets).unwrap_or(&empty);
+                    if let Err(err) = crate::robot_xml::verify_sanitized_xml(xml, vfs_assets) {
+                        diags.push(Diagnostic {
+                            code: "PHY-E006".to_string(),
+                            severity: LintSeverity::Error,
+                            category: "dangling_reference".to_string(),
+                            entity: Some(e.name.clone()),
+                            related_entity: None,
+                            span: e.source_span,
+                            measured: json!({ "robot_uri": uri, "sandbox_error": err.to_string() }),
+                            limit: json!({ "sanitized_xml": true }),
+                            message: format!(
+                                "Robot XML '{}' for entity '{}' contains forbidden or unsanitized external references: {err}",
+                                uri, e.name
+                            ),
+                            hint: "Remove <!DOCTYPE>/<!ENTITY> and ensure all nested <include>/<mesh>/<texture> references stay within `--root`.".to_string(),
+                        });
+                        continue;
+                    }
+                }
+
+                if !uri.is_empty() && !uri.starts_with("builtin://") {
+                    let check_path = robot_spec
+                        .and_then(|r| r.resolved_path.as_deref())
+                        .unwrap_or(uri.as_str());
+                    let p = PathBuf::from(check_path);
+                    let outside_sandbox = !is_path_within_sandbox(&p, &cfg.sandbox_roots);
+                    let missing_or_not_file = loaded_xml.is_none() && !p.is_file();
+                    if outside_sandbox || missing_or_not_file {
+                        diags.push(Diagnostic {
+                            code: "PHY-E006".to_string(),
+                            severity: LintSeverity::Error,
+                            category: "dangling_reference".to_string(),
+                            entity: Some(e.name.clone()),
+                            related_entity: None,
+                            span: e.source_span,
+                            measured: json!({ "robot_uri": uri, "outside_sandbox": outside_sandbox }),
+                            limit: json!({ "must_exist_in_sandbox": true }),
+                            message: format!(
+                                "Robot asset '{}' for entity '{}' is missing, not a regular file, or outside allowed sandbox roots.",
+                                uri, e.name
+                            ),
+                            hint: "Check the URDF/MJCF path and ensure it resides within a configured `--root` directory.".to_string(),
+                        });
+                    } else if loaded_xml.is_none() && p.is_file() {
+                        if let Err(err) =
+                            crate::robot_xml::load_and_sanitize_robot_xml(&p, &cfg.sandbox_roots)
+                        {
+                            diags.push(Diagnostic {
+                                code: "PHY-E006".to_string(),
+                                severity: LintSeverity::Error,
+                                category: "dangling_reference".to_string(),
+                                entity: Some(e.name.clone()),
+                                related_entity: None,
+                                span: e.source_span,
+                                measured: json!({ "robot_uri": uri, "load_error": err.to_string() }),
+                                limit: json!({ "must_exist_in_sandbox": true, "sanitized_xml": true }),
+                                message: format!(
+                                    "Robot asset '{}' for entity '{}' failed sandbox/XML validation: {err}",
+                                    uri, e.name
+                                ),
+                                hint: "Ensure the URDF/MJCF file and all nested assets are valid UTF-8 (<= 16 MiB) inside `--root`.".to_string(),
+                            });
+                        }
+                    }
                 }
             }
             _ => {}

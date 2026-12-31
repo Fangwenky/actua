@@ -212,6 +212,10 @@ pub const mjJNT_BALL: c_int = 1;
 pub const mjJNT_SLIDE: c_int = 2;
 pub const mjJNT_HINGE: c_int = 3;
 
+// mjtTrn enum values (verified against MuJoCo 4.2.0 <mujoco/mjtype.h> with C _Static_assert)
+pub const mjTRN_JOINT: c_int = 0;
+pub const mjTRN_JOINTINPARENT: c_int = 1;
+
 // mjtIntegrator enum values
 pub const mjINT_EULER: c_int = 0;
 pub const mjINT_RK4: c_int = 1;
@@ -518,6 +522,7 @@ extern "C" {
     pub fn actua_mj_model_mesh_facenum(m: *const mjModel) -> *const c_int;
     pub fn actua_mj_model_mesh_vert(m: *const mjModel) -> *const c_float;
     pub fn actua_mj_model_mesh_face(m: *const mjModel) -> *const c_int;
+    pub fn actua_mj_model_actuator_trntype(m: *const mjModel) -> *const c_int;
     pub fn actua_mj_model_actuator_trnid(m: *const mjModel) -> *const c_int;
     pub fn actua_mj_model_actuator_forcelimited_at(m: *const mjModel, idx: c_int) -> c_int;
     pub fn actua_mj_model_actuator_forcerange(m: *const mjModel) -> *const f64;

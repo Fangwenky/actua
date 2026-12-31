@@ -7,12 +7,19 @@
 //! (`<robot>.<link>`, `<robot>.<joint>`, `<robot>.ee`), synthesizes declared `position`/`pd`/`torque`
 //! actuators, and mounts moving wrist/link cameras directly onto the live robot kinematic tree.
 
-use actua_kernel::{EntitySpec, GeometryPrimitive, KernelError, RobotActuatorSpec, SceneSpec};
+use actua_kernel::{
+    verify_sanitized_xml, EntitySpec, GeometryPrimitive, KernelError, RobotActuatorSpec, SceneSpec,
+};
 use actua_mujoco_sys as sys;
 use glam::{DQuat, DVec3};
-use std::collections::{HashMap, HashSet};
-use std::ffi::{c_char, CStr, CString};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr;
+
+fn to_cstring(label: &str, value: &str) -> Result<CString, KernelError> {
+    CString::new(value)
+        .map_err(|e| KernelError::Compile(format!("{label} contains interior NUL byte: {e}")))
+}
 
 /// Built-in pure Apache-2.0 6-DOF desktop manipulator + 2-finger parallel gripper (MJCF).
 pub const BUILTIN_ACTUA_ARM6_MJCF: &str = r#"<mujoco model="actua_arm6">
@@ -130,35 +137,110 @@ pub unsafe fn attach_robots_and_cameras(
     vfs: *mut sys::mjVFS,
     scene: &SceneSpec,
 ) -> Result<(), KernelError> {
-    let world_c = CString::new("world").unwrap();
-    let world_body = unsafe { sys::mjs_findBody(spec, world_c.as_ptr()) };
+    let world_body = unsafe { sys::mjs_findBody(spec, c"world".as_ptr()) };
     if world_body.is_null() {
         return Err(KernelError::Compile(
             "world body missing from scene mjSpec".to_string(),
         ));
     }
 
+    let empty_vfs: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut loaded_vfs_keys: HashSet<String> = HashSet::new();
+
     // 1. Attach each robot assembly into worldbody via a positioned mjsFrame + mjs_attach.
-    for entity in &scene.entities {
-        let GeometryPrimitive::Robot { ref uri, .. } = entity.primitive else {
+    for (robot_idx, entity) in scene.entities.iter().enumerate() {
+        let GeometryPrimitive::Robot {
+            ref uri,
+            ref format,
+        } = entity.primitive
+        else {
             continue;
         };
+        if let Some(load_err) = entity.robot.as_ref().and_then(|r| r.load_error.as_deref()) {
+            return Err(KernelError::Compile(format!(
+                "PHY-E006: robot '{}' ({uri}) failed sandbox/XML validation: {load_err}",
+                entity.name
+            )));
+        }
         let xml_opt = entity
             .robot
             .as_ref()
             .and_then(|r| r.xml_content.as_deref())
             .or_else(|| builtin_robot_xml(uri));
         let Some(robot_xml) = xml_opt else {
-            continue;
+            return Err(KernelError::Compile(format!(
+                "PHY-E006: robot '{}' ({uri}) has no loadable URDF/MJCF XML",
+                entity.name
+            )));
         };
 
-        let c_xml = CString::new(robot_xml)
-            .map_err(|e| KernelError::Compile(format!("robot XML contains NUL: {e}")))?;
+        let vfs_assets = entity
+            .robot
+            .as_ref()
+            .map(|r| &r.vfs_assets)
+            .unwrap_or(&empty_vfs);
+
+        // Defense-in-depth: reject <!DOCTYPE>/<!ENTITY>, host compiler dirs, and any
+        // unpreloaded <include>/<mesh>/<texture>/<hfield>/<skin> references BEFORE MuJoCo sees them.
+        verify_sanitized_xml(robot_xml, vfs_assets).map_err(|e| {
+            KernelError::Compile(format!(
+                "PHY-E006: robot '{}' ({uri}) rejected by XML sandbox: {e}",
+                entity.name
+            ))
+        })?;
+
+        // Preload all validated nested XML/mesh/texture/hfield/skin buffers into MuJoCo's VFS.
+        for (vfs_key, bytes) in vfs_assets {
+            if !loaded_vfs_keys.insert(vfs_key.clone()) {
+                continue;
+            }
+            let c_key = to_cstring("robot VFS asset key", vfs_key)?;
+            let len = i32::try_from(bytes.len()).map_err(|_| {
+                KernelError::Compile(format!(
+                    "PHY-E006: VFS asset '{vfs_key}' exceeds MuJoCo buffer size limit"
+                ))
+            })?;
+            let rc = unsafe {
+                sys::mj_addBufferVFS(vfs, c_key.as_ptr(), bytes.as_ptr() as *const c_void, len)
+            };
+            if rc != 0 {
+                return Err(KernelError::Compile(format!(
+                    "PHY-E006: mj_addBufferVFS failed for '{vfs_key}' (rc={rc})"
+                )));
+            }
+        }
+
+        // Add the sanitized root XML itself to VFS and parse exclusively via VFS (`mj_parseXML`).
+        let is_urdf =
+            format.eq_ignore_ascii_case("urdf") || robot_xml.trim_start().contains("<robot");
+        let root_ext = if is_urdf { "urdf" } else { "xml" };
+        let root_vfs_key = format!("actua_vfs_robot_{robot_idx}_root.{root_ext}");
+        let c_root_key = to_cstring("robot VFS root key", &root_vfs_key)?;
+        let root_len = i32::try_from(robot_xml.len()).map_err(|_| {
+            KernelError::Compile(format!(
+                "PHY-E006: robot '{}' XML exceeds MuJoCo buffer size limit",
+                entity.name
+            ))
+        })?;
+        let rc_root = unsafe {
+            sys::mj_addBufferVFS(
+                vfs,
+                c_root_key.as_ptr(),
+                robot_xml.as_ptr() as *const c_void,
+                root_len,
+            )
+        };
+        if rc_root != 0 {
+            return Err(KernelError::Compile(format!(
+                "PHY-E006: mj_addBufferVFS failed for root '{root_vfs_key}' (rc={rc_root})"
+            )));
+        }
+        loaded_vfs_keys.insert(root_vfs_key);
 
         let mut err_buf = [0 as c_char; 2048];
         let robot_spec = unsafe {
-            sys::mj_parseXMLString(
-                c_xml.as_ptr(),
+            sys::mj_parseXML(
+                c_root_key.as_ptr(),
                 vfs,
                 err_buf.as_mut_ptr(),
                 err_buf.len() as i32,
@@ -184,7 +266,16 @@ pub unsafe fn attach_robots_and_cameras(
                 entity.name
             )));
         }
-        let frame_name = CString::new(format!("{}_mount_frame", entity.name)).unwrap();
+        let frame_name = match to_cstring(
+            "robot mount frame name",
+            &format!("{}_mount_frame", entity.name),
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                unsafe { sys::mj_deleteSpec(robot_spec) };
+                return Err(e);
+            }
+        };
         let frame_elem = unsafe { sys::actua_mjs_frame_element(frame) };
         unsafe {
             sys::mjs_setName(frame_elem, frame_name.as_ptr());
@@ -196,12 +287,16 @@ pub unsafe fn attach_robots_and_cameras(
         }
 
         let prefix = format!("{}.", entity.name);
-        let c_prefix = CString::new(prefix.as_str()).unwrap();
-        let c_suffix = CString::new("").unwrap();
-        let child_elem = unsafe { sys::actua_mjs_spec_element(robot_spec) };
-        let attached = unsafe {
-            sys::mjs_attach(frame_elem, child_elem, c_prefix.as_ptr(), c_suffix.as_ptr())
+        let c_prefix = match to_cstring("robot name prefix", &prefix) {
+            Ok(c) => c,
+            Err(e) => {
+                unsafe { sys::mj_deleteSpec(robot_spec) };
+                return Err(e);
+            }
         };
+        let child_elem = unsafe { sys::actua_mjs_spec_element(robot_spec) };
+        let attached =
+            unsafe { sys::mjs_attach(frame_elem, child_elem, c_prefix.as_ptr(), c"".as_ptr()) };
         unsafe { sys::mj_deleteSpec(robot_spec) };
 
         if attached.is_null() {
@@ -253,7 +348,7 @@ unsafe fn ensure_robot_sites(
         .and_then(|r| r.ee_site.as_deref())
         .unwrap_or("ee");
     let ee_site_full = format!("{prefix}{ee_site_local}");
-    let c_ee_full = CString::new(ee_site_full.as_str()).unwrap();
+    let c_ee_full = to_cstring("robot ee site name", &ee_site_full)?;
 
     let mut ee_host_body: *mut sys::mjsBody = ptr::null_mut();
     let existing_ee = unsafe { sys::mjs_findElement(spec, sys::mjOBJ_SITE, c_ee_full.as_ptr()) };
@@ -269,7 +364,7 @@ unsafe fn ensure_robot_sites(
             candidate_bodies.push(format!("{prefix}{fallback}"));
         }
         for cand in &candidate_bodies {
-            let c_name = CString::new(cand.as_str()).unwrap();
+            let c_name = to_cstring("robot ee body name", cand)?;
             let b = unsafe { sys::mjs_findBody(spec, c_name.as_ptr()) };
             if !b.is_null() {
                 ee_host_body = b;
@@ -307,7 +402,7 @@ unsafe fn ensure_robot_sites(
 
     // Ensure `<robot>.wrist_cam_mount` exists on the EE host body (convenience mount for wrist RGB-D).
     let wrist_site_full = format!("{prefix}wrist_cam_mount");
-    let c_wrist = CString::new(wrist_site_full.as_str()).unwrap();
+    let c_wrist = to_cstring("robot wrist_cam_mount site name", &wrist_site_full)?;
     let existing_wrist = unsafe { sys::mjs_findElement(spec, sys::mjOBJ_SITE, c_wrist.as_ptr()) };
     if existing_wrist.is_null() && !ee_host_body.is_null() {
         let site = unsafe { sys::mjs_addSite(ee_host_body, ptr::null()) };
@@ -414,8 +509,8 @@ unsafe fn ensure_robot_actuators(
             )));
         }
         let act_elem = unsafe { sys::actua_mjs_actuator_element(act) };
-        let c_aname = CString::new(act_name.as_str()).unwrap();
-        let c_jname = CString::new(full_jname.as_str()).unwrap();
+        let c_aname = to_cstring("robot actuator name", &act_name)?;
+        let c_jname = to_cstring("robot joint name", &full_jname)?;
         unsafe {
             sys::mjs_setName(act_elem, c_aname.as_ptr());
         }
@@ -491,7 +586,7 @@ unsafe fn attach_mounted_camera(
     mount_target: &str,
     cam: &actua_kernel::CameraSpec,
 ) -> Result<(), KernelError> {
-    let c_target = CString::new(mount_target).unwrap();
+    let c_target = to_cstring("camera mount target", mount_target)?;
     let (host_body, site_pos, site_quat) = {
         let site_elem = unsafe { sys::mjs_findElement(spec, sys::mjOBJ_SITE, c_target.as_ptr()) };
         if !site_elem.is_null() {
@@ -542,7 +637,7 @@ unsafe fn attach_mounted_camera(
         )));
     }
     let cam_elem = unsafe { sys::actua_mjs_camera_element(mj_cam) };
-    let c_cam_name = CString::new(cam_name).unwrap();
+    let c_cam_name = to_cstring("camera name", cam_name)?;
     unsafe {
         sys::mjs_setName(cam_elem, c_cam_name.as_ptr());
         sys::actua_mjs_camera_configure(
