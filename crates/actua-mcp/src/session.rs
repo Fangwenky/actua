@@ -106,11 +106,12 @@ impl McpSession {
             seed_override,
             base_dir: Some(self.sandbox.primary_root().to_path_buf()),
             cache_dir: Some(self.sandbox.primary_root().join(".actua-cache")),
-            load_meshes: false,
+            sandbox_roots: self.sandbox.roots().to_vec(),
+            load_meshes: true,
             ..Default::default()
         };
 
-        // First compile without loading meshes so we can validate EVERY mesh path through Sandbox!
+        // Compile with pre-load sandbox_roots enforced by actua-dsl (P1-2).
         let mut scene = match if mode == "patch" {
             let base = self.branch_dsl.get(&branch).cloned().unwrap_or_default();
             patch_dsl(&base, code, &opts)
@@ -136,7 +137,7 @@ impl McpSession {
             }
         };
 
-        // Enforce --root sandbox on all mesh asset paths before loading!
+        // Enforce --root sandbox on any mesh assets not already loaded inside sandbox_roots.
         let mut sandbox_diags = Vec::new();
         let cache = actua_kernel::AssetCache::new(self.sandbox.primary_root().join(".actua-cache"));
         for entity in &mut scene.entities {
@@ -147,6 +148,9 @@ impl McpSession {
                 ref mut mesh,
             } = entity.primitive
             {
+                if mesh.is_some() {
+                    continue;
+                }
                 match self.sandbox.resolve_read(path) {
                     Ok(safe_path) => match actua_kernel::load_mesh_file(&safe_path, unit_scale) {
                         Ok(loaded) => {
@@ -338,6 +342,7 @@ impl McpSession {
                     seed_override,
                     base_dir: Some(self.sandbox.primary_root().to_path_buf()),
                     cache_dir: Some(self.sandbox.primary_root().join(".actua-cache")),
+                    sandbox_roots: self.sandbox.roots().to_vec(),
                     load_meshes: true,
                 };
                 let sw_scene =

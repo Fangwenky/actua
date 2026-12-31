@@ -13,7 +13,8 @@ use crate::protocol::{
 use actua_kernel::{Perturbation, SceneSpec, SimKernel, SimStateBlob};
 use actua_mj::MuJoCoKernel;
 use actua_timeline::{
-    ActorKind, InterventionEvent, InterventionKind, InterventionPayload, TimelineStore,
+    ActorKind, ArbiterState, InterventionEvent, InterventionKind, InterventionPayload,
+    TimelineStore,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -28,11 +29,12 @@ pub struct StudioSession {
     pub duration_s: f64,
     pub dt_ns: u64,
     pub control_state: ControlState,
+    pub arbiter: ArbiterState,
     pub playing: bool,
     pub speed: f64,
     pub active_branch_id: String,
     pub compare_branch_id: Option<String>,
-    handoff_deadline: Option<(Instant, u64)>,
+    last_handoff_tick: Option<Instant>,
     takeover_started: Option<(u64, f64)>,
 
     scene: SceneSpec,
@@ -96,11 +98,12 @@ impl StudioSession {
             duration_s: 5.0,
             dt_ns,
             control_state: ControlState::PolicyAutonomous,
+            arbiter: ArbiterState::PolicyAutonomous,
             playing: false,
             speed: 1.0,
             active_branch_id: "main".to_string(),
             compare_branch_id: None,
-            handoff_deadline: None,
+            last_handoff_tick: None,
             takeover_started: None,
             scene,
             store,
@@ -183,22 +186,44 @@ impl StudioSession {
         }
     }
 
-    /// Check if an active `HANDOFF_BLENDING` timer has elapsed and complete transition to `POLICY_AUTONOMOUS`.
+    fn transition_arbiter(
+        &mut self,
+        target: ArbiterState,
+        reset_action_chunk: bool,
+    ) -> Result<(ControlState, ControlState), String> {
+        let prev = arbiter_to_wire(self.arbiter);
+        let next = self.arbiter.transition(target, reset_action_chunk)?;
+        self.arbiter = next;
+        let next_wire = arbiter_to_wire(next);
+        self.control_state = next_wire;
+        Ok((prev, next_wire))
+    }
+
+    /// Advance `ArbiterState::step_countdown()` using elapsed wall-clock ms and emit
+    /// `ControlStateChange` when `HANDOFF_BLENDING` finishes into `POLICY_AUTONOMOUS`.
     pub fn poll_handoff_completion(&mut self) -> Option<ServerToClientMessage> {
-        if let Some((deadline, blend_ms)) = self.handoff_deadline {
-            if Instant::now() >= deadline {
-                self.handoff_deadline = None;
-                let prev = self.control_state;
-                self.control_state = ControlState::PolicyAutonomous;
-                return Some(ServerToClientMessage::ControlStateChange {
-                    prev_state: prev,
-                    new_state: ControlState::PolicyAutonomous,
-                    sim_step: self.current_step(),
-                    reset_action_chunk: false,
-                    blend_duration_ms: blend_ms,
-                    reason: Some("handoff_blend_completed".to_string()),
-                });
-            }
+        let ArbiterState::HandoffBlending { total_ms, .. } = self.arbiter else {
+            self.last_handoff_tick = None;
+            return None;
+        };
+        let now = Instant::now();
+        let dt_ms = self
+            .last_handoff_tick
+            .map(|prev| now.saturating_duration_since(prev).as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
+        self.last_handoff_tick = Some(now);
+        self.arbiter.step_countdown(dt_ms);
+        if self.arbiter == ArbiterState::PolicyAutonomous {
+            self.last_handoff_tick = None;
+            self.control_state = ControlState::PolicyAutonomous;
+            return Some(ServerToClientMessage::ControlStateChange {
+                prev_state: ControlState::HandoffBlending,
+                new_state: ControlState::PolicyAutonomous,
+                sim_step: self.current_step(),
+                reset_action_chunk: false,
+                blend_duration_ms: total_ms.round() as u64,
+                reason: Some("handoff_blend_completed".to_string()),
+            });
         }
         None
     }
@@ -276,37 +301,44 @@ impl StudioSession {
         match action {
             PlaybackAction::Play => {
                 self.playing = true;
-                if self.control_state == ControlState::HumanPausedEdit
-                    || self.control_state == ControlState::Idle
-                {
-                    let prev = self.control_state;
-                    self.control_state = ControlState::PolicyAutonomous;
-                    return vec![
-                        ServerToClientMessage::ControlStateChange {
-                            prev_state: prev,
-                            new_state: ControlState::PolicyAutonomous,
-                            sim_step: self.current_step(),
-                            reset_action_chunk: true,
-                            blend_duration_ms: 0,
-                            reason: Some("playback_resumed".to_string()),
-                        },
-                        self.build_pose_frame(),
-                    ];
+                if matches!(
+                    self.arbiter,
+                    ArbiterState::HumanPausedEdit | ArbiterState::Idle
+                ) {
+                    if let Ok((prev, new_state)) =
+                        self.transition_arbiter(ArbiterState::PolicyAutonomous, true)
+                    {
+                        return vec![
+                            ServerToClientMessage::ControlStateChange {
+                                prev_state: prev,
+                                new_state,
+                                sim_step: self.current_step(),
+                                reset_action_chunk: true,
+                                blend_duration_ms: 0,
+                                reason: Some("playback_resumed".to_string()),
+                            },
+                            self.build_pose_frame(),
+                        ];
+                    }
                 }
                 vec![self.build_pose_frame()]
             }
             PlaybackAction::Pause => {
                 self.playing = false;
-                let prev = self.control_state;
-                self.control_state = ControlState::HumanPausedEdit;
-                vec![ServerToClientMessage::ControlStateChange {
-                    prev_state: prev,
-                    new_state: ControlState::HumanPausedEdit,
-                    sim_step: self.current_step(),
-                    reset_action_chunk: false,
-                    blend_duration_ms: 0,
-                    reason: Some("human_paused".to_string()),
-                }]
+                self.last_handoff_tick = None;
+                if let Ok((prev, new_state)) =
+                    self.transition_arbiter(ArbiterState::HumanPausedEdit, false)
+                {
+                    return vec![ServerToClientMessage::ControlStateChange {
+                        prev_state: prev,
+                        new_state,
+                        sim_step: self.current_step(),
+                        reset_action_chunk: false,
+                        blend_duration_ms: 0,
+                        reason: Some("human_paused".to_string()),
+                    }];
+                }
+                vec![]
             }
             PlaybackAction::StepForward => {
                 self.playing = false;
@@ -462,17 +494,19 @@ impl StudioSession {
                 let force = extract_vec3(payload.as_ref(), "force")
                     .or_else(|| extract_vec3(payload.as_ref(), "impulse_ns"))
                     .unwrap_or([2.0, 0.0, 0.0]);
-                let prev = self.control_state;
-                if prev == ControlState::PolicyAutonomous {
-                    self.control_state = ControlState::PolicyUnderPerturbation;
-                    out.push(ServerToClientMessage::ControlStateChange {
-                        prev_state: prev,
-                        new_state: ControlState::PolicyUnderPerturbation,
-                        sim_step: self.current_step(),
-                        reset_action_chunk: false,
-                        blend_duration_ms: 0,
-                        reason: Some("human_environment_perturbation".to_string()),
-                    });
+                if self.arbiter == ArbiterState::PolicyAutonomous {
+                    if let Ok((prev, new_state)) =
+                        self.transition_arbiter(ArbiterState::PolicyUnderPerturbation, false)
+                    {
+                        out.push(ServerToClientMessage::ControlStateChange {
+                            prev_state: prev,
+                            new_state,
+                            sim_step: self.current_step(),
+                            reset_action_chunk: false,
+                            blend_duration_ms: 0,
+                            reason: Some("human_environment_perturbation".to_string()),
+                        });
+                    }
                 }
 
                 let cur_step = self.current_step();
@@ -602,31 +636,34 @@ impl StudioSession {
                 out.push(self.build_pose_frame());
             }
             ClientInterveneAction::TakeoverStart => {
-                let prev = self.control_state;
                 let step = self.current_step();
-                self.control_state = ControlState::HumanTakeover;
-                self.handoff_deadline = None;
-                self.takeover_started = Some((step, self.current_time_s()));
-                out.push(ServerToClientMessage::ControlStateChange {
-                    prev_state: prev,
-                    new_state: ControlState::HumanTakeover,
-                    sim_step: step,
-                    reset_action_chunk: true,
-                    blend_duration_ms: 0,
-                    reason: Some("human_takeover_engaged".to_string()),
-                });
-                let ev = self.push_event(
-                    step,
-                    &active,
-                    &actor,
-                    "human",
-                    "human_takeover",
-                    entity,
-                    "Human takeover engaged".to_string(),
-                    "Control transferred to human operator; VLA action chunk flushed.".to_string(),
-                    payload,
-                );
-                out.push(ServerToClientMessage::EventAppended { event: ev });
+                if let Ok((prev, new_state)) =
+                    self.transition_arbiter(ArbiterState::HumanTakeover, true)
+                {
+                    self.last_handoff_tick = None;
+                    self.takeover_started = Some((step, self.current_time_s()));
+                    out.push(ServerToClientMessage::ControlStateChange {
+                        prev_state: prev,
+                        new_state,
+                        sim_step: step,
+                        reset_action_chunk: true,
+                        blend_duration_ms: 0,
+                        reason: Some("human_takeover_engaged".to_string()),
+                    });
+                    let ev = self.push_event(
+                        step,
+                        &active,
+                        &actor,
+                        "human",
+                        "human_takeover",
+                        entity,
+                        "Human takeover engaged".to_string(),
+                        "Control transferred to human operator; VLA action chunk flushed."
+                            .to_string(),
+                        payload,
+                    );
+                    out.push(ServerToClientMessage::EventAppended { event: ev });
+                }
             }
             ClientInterveneAction::TakeoverHandoff => {
                 let requested_ms = payload
@@ -634,49 +671,48 @@ impl StudioSession {
                     .and_then(|v| v.get("blend_duration_ms"))
                     .and_then(Value::as_u64);
                 let blend_ms = clamp_handoff_blend_ms(requested_ms);
-                let prev = self.control_state;
                 let step = self.current_step();
                 let t_s = self.current_time_s();
 
-                self.control_state = ControlState::HandoffBlending;
-                self.handoff_deadline = Some((
-                    Instant::now() + std::time::Duration::from_millis(blend_ms),
-                    blend_ms,
-                ));
+                let target = ArbiterState::handoff_blending(blend_ms as f64);
+                if let Ok((prev, new_state)) = self.transition_arbiter(target, true) {
+                    self.last_handoff_tick = Some(Instant::now());
 
-                if let Some((start_step, start_s)) = self.takeover_started.take() {
-                    if let Some(bm) = self.branch_meta.get_mut(&active) {
-                        bm.takeover_spans.push(TakeoverSpan {
-                            start_s,
-                            end_s: t_s,
-                            start_step,
-                            end_step: step,
-                            handoff_blend_ms: blend_ms,
-                        });
+                    if let Some((start_step, start_s)) = self.takeover_started.take() {
+                        if let Some(bm) = self.branch_meta.get_mut(&active) {
+                            bm.takeover_spans.push(TakeoverSpan {
+                                start_s,
+                                end_s: t_s,
+                                start_step,
+                                end_step: step,
+                                handoff_blend_ms: blend_ms,
+                            });
+                        }
                     }
-                }
 
-                out.push(ServerToClientMessage::ControlStateChange {
-                    prev_state: prev,
-                    new_state: ControlState::HandoffBlending,
-                    sim_step: step,
-                    reset_action_chunk: true,
-                    blend_duration_ms: blend_ms,
-                    reason: Some(format!("handoff_blending_{blend_ms}ms_reset_action_chunk")),
-                });
-                let ev = self.push_event(
-                    step,
-                    &active,
-                    &actor,
-                    "human",
-                    "handoff_blending",
-                    entity,
-                    format!("Handoff blending ({blend_ms}ms)"),
-                    "Smooth control handoff to policy with reset_action_chunk=true.".to_string(),
-                    payload,
-                );
-                out.push(ServerToClientMessage::EventAppended { event: ev });
-                out.push(self.build_timeline_sync());
+                    out.push(ServerToClientMessage::ControlStateChange {
+                        prev_state: prev,
+                        new_state,
+                        sim_step: step,
+                        reset_action_chunk: true,
+                        blend_duration_ms: blend_ms,
+                        reason: Some(format!("handoff_blending_{blend_ms}ms_reset_action_chunk")),
+                    });
+                    let ev = self.push_event(
+                        step,
+                        &active,
+                        &actor,
+                        "human",
+                        "handoff_blending",
+                        entity,
+                        format!("Handoff blending ({blend_ms}ms)"),
+                        "Smooth control handoff to policy with reset_action_chunk=true."
+                            .to_string(),
+                        payload,
+                    );
+                    out.push(ServerToClientMessage::EventAppended { event: ev });
+                    out.push(self.build_timeline_sync());
+                }
             }
             ClientInterveneAction::SendDiff => {
                 let step = self.current_step();
@@ -849,6 +885,18 @@ impl StudioSession {
 
 pub fn default_handoff_ms() -> u64 {
     DEFAULT_HANDOFF_BLEND_MS
+}
+
+fn arbiter_to_wire(state: ArbiterState) -> ControlState {
+    match state {
+        ArbiterState::Idle => ControlState::Idle,
+        ArbiterState::PolicyAutonomous => ControlState::PolicyAutonomous,
+        ArbiterState::PolicyUnderPerturbation => ControlState::PolicyUnderPerturbation,
+        ArbiterState::HumanPausedEdit => ControlState::HumanPausedEdit,
+        ArbiterState::HumanTakeover => ControlState::HumanTakeover,
+        ArbiterState::HandoffBlending { .. } => ControlState::HandoffBlending,
+        ArbiterState::FaultEstop => ControlState::FaultEstop,
+    }
 }
 
 fn map_actor(s: &str) -> ActorKind {

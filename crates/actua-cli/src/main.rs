@@ -64,9 +64,22 @@ fn compile_from_file(path: &Path) -> Result<(String, SceneSpec), String> {
         .as_ref()
         .map(|d| d.join(".actua-cache"))
         .unwrap_or_else(|| PathBuf::from(".actua-cache"));
+    let sandbox_roots: Vec<PathBuf> = base_dir
+        .as_ref()
+        .and_then(|d| {
+            let p = if d.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                d.as_path()
+            };
+            fs::canonicalize(p).ok()
+        })
+        .into_iter()
+        .collect();
     let opts = CompileOptions {
         base_dir,
         cache_dir: Some(cache_dir),
+        sandbox_roots,
         load_meshes: true,
         ..Default::default()
     };
