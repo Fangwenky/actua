@@ -347,3 +347,175 @@ fn cli_gate_contracts_lint_strict_eval_format_run_replay_and_invalid_args() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_scenario_c_urdf_mjcf_lint_eval_run_replay_and_robot_sandbox() {
+    let root = workspace_root();
+    let scen_c = root.join("examples/scenario_c_grasp.actua");
+
+    // 1. Strict lint on Scenario C (URDF 6-DOF arm + wrist/front cameras + ceramic mug): 0 errors, 0 warnings!
+    let lint_c = Command::new(actua_bin())
+        .args([
+            "lint",
+            "--strict",
+            "--format",
+            "json",
+            scen_c.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        lint_c.status.success(),
+        "lint Scenario C failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&lint_c.stdout),
+        String::from_utf8_lossy(&lint_c.stderr)
+    );
+    let lint_v: Value = serde_json::from_slice(&lint_c.stdout).unwrap();
+    assert_eq!(lint_v["ok"], true);
+    assert_eq!(lint_v["committed"], true);
+    assert_eq!(lint_v["rolled_back"], false);
+    assert_eq!(lint_v["errors"], 0);
+    assert_eq!(
+        lint_v["warnings"], 0,
+        "unexpected lint warnings on Scenario C: {}",
+        lint_v
+    );
+
+    // 2. Eval Scenario C
+    let eval_c = Command::new(actua_bin())
+        .args(["eval", "--format", "json", scen_c.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(eval_c.status.success());
+    let eval_v: Value = serde_json::from_slice(&eval_c.stdout).unwrap();
+    assert_eq!(eval_v["entities"].as_array().unwrap().len(), 7);
+    assert_eq!(eval_v["goals"].as_array().unwrap().len(), 3);
+
+    // 3. Run & Replay Scenario C (bit-exact deterministic across run and replay!)
+    let run_c = Command::new(actua_bin())
+        .args([
+            "run",
+            "--scene",
+            scen_c.to_str().unwrap(),
+            "--seed",
+            "2026",
+            "--steps",
+            "100",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run_c.status.success(),
+        "run Scenario C failed: {}",
+        String::from_utf8_lossy(&run_c.stderr)
+    );
+    let run_v: Value = serde_json::from_slice(&run_c.stdout).unwrap();
+
+    let replay_c = Command::new(actua_bin())
+        .args([
+            "replay",
+            "--scene",
+            scen_c.to_str().unwrap(),
+            "--seed",
+            "2026",
+            "--steps",
+            "100",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        replay_c.status.success(),
+        "replay Scenario C failed: {}",
+        String::from_utf8_lossy(&replay_c.stderr)
+    );
+    let replay_v: Value = serde_json::from_slice(&replay_c.stdout).unwrap();
+    assert_eq!(run_v["state_sha256"], replay_v["state_sha256"]);
+    assert_eq!(run_v["qpos"], replay_v["qpos"]);
+    assert_eq!(run_v["qvel"], replay_v["qvel"]);
+    // 6 arm revolute + 2 gripper slide + 7 freejoint (cup) = 15 qpos
+    assert_eq!(run_v["qpos"].as_array().unwrap().len(), 15);
+
+    // 4. Also verify MJCF robot import (examples/assets/actua_arm6.xml) + torque actuator mode
+    let tmp = std::env::temp_dir().join(format!("actua-cli-mjcf-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let mjcf_copy = tmp.join("arm6.xml");
+    std::fs::copy(root.join("examples/assets/actua_arm6.xml"), &mjcf_copy).unwrap();
+    let mjcf_scene = tmp.join("mjcf_robot.actua");
+    std::fs::write(
+        &mjcf_scene,
+        r#"
+world { gravity: -9.81 m/s^2, dt: 2ms, control_rate: 50Hz, seed: 99 }
+floor = plane() | mat("concrete")
+table = box(1.0m, 0.8m, 0.75m) | static | mat("wood") | on(floor.top, at=(0, 0))
+arm = robot("arm6.xml", format="mjcf")
+  | on(table.top, at=(-0.2m, 0))
+  | groups(arm=["shoulder_pan", "shoulder_lift", "elbow", "wrist_1", "wrist_2", "wrist_3"], gripper=["finger_left_joint", "finger_right_joint"])
+  | pose("home")
+  | actuator(group="arm", mode="torque", max_torque=18 N*m)
+  | actuator(group="gripper", mode="position", kp=60, kv=6, max_torque=25 N)
+cam_wrist = camera(res=(224, 224), fov=65deg, channels=["rgb", "depth"]) | mount(arm.wrist_cam_mount)
+"#,
+    )
+    .unwrap();
+    let lint_m = Command::new(actua_bin())
+        .args([
+            "lint",
+            "--strict",
+            "--format",
+            "json",
+            mjcf_scene.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        lint_m.status.success(),
+        "MJCF robot lint failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&lint_m.stdout),
+        String::from_utf8_lossy(&lint_m.stderr)
+    );
+
+    // 5. Robot path escaping sandbox must be rejected with PHY-E006 via MCP --root!
+    let escape_dsl = format!(
+        "world {{ gravity: -9.81 m/s^2, dt: 2ms, seed: 1 }}\nfloor = plane() | mat(\"concrete\")\narm = robot(\"{}\", format=\"urdf\")\n",
+        root.join("examples/assets/actua_arm6.urdf").display()
+    );
+    let mut mcp = Command::new(actua_bin())
+        .args(["mcp", "--root", tmp.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = mcp.stdin.as_mut().unwrap();
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "define", "arguments": { "code": escape_dsl, "strict": true } }
+        });
+        writeln!(stdin, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+    }
+    let out = mcp.wait_with_output().unwrap();
+    let resp: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let def_payload: Value =
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(def_payload["committed"], false);
+    assert_eq!(def_payload["rolled_back"], true);
+    assert!(
+        def_payload["lints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "PHY-E006"),
+        "expected PHY-E006 for robot path outside --root sandbox, got {}",
+        def_payload
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

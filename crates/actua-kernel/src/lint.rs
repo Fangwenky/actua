@@ -159,6 +159,51 @@ pub fn lint_zero_step_kernel(
 
     let contacts = kernel.contacts();
     check_contacts_e001_w001_w002(scene, &contacts, cfg, &mut report.diagnostics);
+
+    // Check compiled robot / model joint limits at t=0 (PHY-E003)
+    for j in kernel.joint_states() {
+        if j.limited {
+            let lo = j.range[0];
+            let hi = j.range[1];
+            if !lo.is_finite() || !hi.is_finite() || lo >= hi {
+                report.diagnostics.push(Diagnostic {
+                    code: "PHY-E003".to_string(),
+                    severity: LintSeverity::Error,
+                    category: "joint_limit_conflict".to_string(),
+                    entity: Some(j.name.clone()),
+                    related_entity: Some(j.body.clone()),
+                    span: None,
+                    measured: json!({ "limit_min": lo, "limit_max": hi, "qpos": j.qpos }),
+                    limit: json!({ "requires": "limit_min < limit_max" }),
+                    message: format!(
+                        "Compiled joint '{}' has invalid limits [{lo:.4}, {hi:.4}].",
+                        j.name
+                    ),
+                    hint: "Fix joint lower/upper limits in the URDF/MJCF robot description."
+                        .to_string(),
+                });
+            } else if j.qpos < lo - 1e-6 || j.qpos > hi + 1e-6 {
+                report.diagnostics.push(Diagnostic {
+                    code: "PHY-E003".to_string(),
+                    severity: LintSeverity::Error,
+                    category: "joint_limit_conflict".to_string(),
+                    entity: Some(j.name.clone()),
+                    related_entity: Some(j.body.clone()),
+                    span: None,
+                    measured: json!({ "initial_q": j.qpos, "limit_min": lo, "limit_max": hi }),
+                    limit: json!({ "limit_min": lo, "limit_max": hi }),
+                    message: format!(
+                        "Compiled joint '{}' initial qpos={:.4} is outside limits [{:.4}, {:.4}].",
+                        j.name, j.qpos, lo, hi
+                    ),
+                    hint: format!(
+                        "Clamp initial pose for '{}' into [{:.4}, {:.4}].",
+                        j.name, lo, hi
+                    ),
+                });
+            }
+        }
+    }
 }
 
 fn check_contacts_e001_w001_w002(
@@ -581,6 +626,11 @@ fn check_e005_timestep_static(scene: &SceneSpec, cfg: &LintConfig, diags: &mut V
     }
 
     for e in &scene.entities {
+        // Multi-link robot assemblies carry per-joint inertias and armatures in URDF/MJCF;
+        // skip naive single-body scalar inertia approximation for Robot primitives.
+        if matches!(e.primitive, GeometryPrimitive::Robot { .. }) {
+            continue;
+        }
         if let Some(ref act) = e.actuator {
             if act.kp > 0.0 {
                 let eff_i = e
@@ -678,15 +728,51 @@ fn check_e006_references_and_assets(
         }
     }
 
-    // Always enforce sandbox roots for mesh assets (even if already loaded in-memory),
-    // and check file existence when mesh has not been loaded yet.
+    // Always enforce sandbox roots for mesh AND robot file assets (even if already loaded in-memory),
+    // and check file existence when not loaded yet.
     for e in &scene.entities {
-        if let GeometryPrimitive::Mesh { path, mesh, .. } = &e.primitive {
-            if !path.is_empty() {
-                let p = PathBuf::from(path);
-                let outside_sandbox = !is_path_within_sandbox(&p, &cfg.sandbox_roots);
-                let missing = mesh.is_none() && !p.exists();
+        match &e.primitive {
+            GeometryPrimitive::Mesh { path, mesh, .. } => {
+                if !path.is_empty() {
+                    let p = PathBuf::from(path);
+                    let outside_sandbox = !is_path_within_sandbox(&p, &cfg.sandbox_roots);
+                    let missing = mesh.is_none() && !p.exists();
 
+                    if outside_sandbox || missing {
+                        diags.push(Diagnostic {
+                            code: "PHY-E006".to_string(),
+                            severity: LintSeverity::Error,
+                            category: "dangling_reference".to_string(),
+                            entity: Some(e.name.clone()),
+                            related_entity: None,
+                            span: e.source_span,
+                            measured: json!({ "asset_path": path, "outside_sandbox": outside_sandbox }),
+                            limit: json!({ "must_exist_in_sandbox": true }),
+                            message: format!(
+                                "Asset '{}' for entity '{}' is missing or outside allowed sandbox roots.",
+                                path, e.name
+                            ),
+                            hint: "Check the file path and ensure it resides within a configured `--root` directory.".to_string(),
+                        });
+                    }
+                }
+            }
+            GeometryPrimitive::Robot { uri, .. }
+                if !uri.is_empty() && !uri.starts_with("builtin://") =>
+            {
+                let check_path = e
+                    .robot
+                    .as_ref()
+                    .and_then(|r| r.resolved_path.as_deref())
+                    .unwrap_or(uri.as_str());
+                let p = PathBuf::from(check_path);
+                let outside_sandbox = !is_path_within_sandbox(&p, &cfg.sandbox_roots);
+                let missing = e
+                    .robot
+                    .as_ref()
+                    .and_then(|r| r.xml_content.as_ref())
+                    .is_none()
+                    && !p.exists();
                 if outside_sandbox || missing {
                     diags.push(Diagnostic {
                         code: "PHY-E006".to_string(),
@@ -695,16 +781,17 @@ fn check_e006_references_and_assets(
                         entity: Some(e.name.clone()),
                         related_entity: None,
                         span: e.source_span,
-                        measured: json!({ "asset_path": path, "outside_sandbox": outside_sandbox }),
+                        measured: json!({ "robot_uri": uri, "outside_sandbox": outside_sandbox }),
                         limit: json!({ "must_exist_in_sandbox": true }),
                         message: format!(
-                            "Asset '{}' for entity '{}' is missing or outside allowed sandbox roots.",
-                            path, e.name
+                            "Robot asset '{}' for entity '{}' is missing or outside allowed sandbox roots.",
+                            uri, e.name
                         ),
-                        hint: "Check the file path and ensure it resides within a configured `--root` directory.".to_string(),
+                        hint: "Check the URDF/MJCF path and ensure it resides within a configured `--root` directory.".to_string(),
                     });
                 }
             }
+            _ => {}
         }
     }
 }
@@ -845,6 +932,9 @@ fn check_w003_w004_meshes(scene: &SceneSpec, cfg: &LintConfig, diags: &mut Vec<D
 /// `PHY-W005`: actuator gain overload (`zeta < 0.2` underdamped oscillation).
 fn check_w005_actuator_gains(scene: &SceneSpec, cfg: &LintConfig, diags: &mut Vec<Diagnostic>) {
     for e in &scene.entities {
+        if matches!(e.primitive, GeometryPrimitive::Robot { .. }) {
+            continue;
+        }
         if let Some(ref act) = e.actuator {
             if act.kp > 0.0 {
                 let eff_i = e
@@ -936,12 +1026,41 @@ fn check_w006_camera_clip_and_occlusion(scene: &SceneSpec, diags: &mut Vec<Diagn
             if matches!(other.primitive, GeometryPrimitive::Plane { .. }) {
                 continue;
             }
+            // Wrist/link-mounted cameras are intentionally close to their parent robot assembly.
+            if let Some(ref mp) = cam_entity.mount_parent {
+                let mount_root = mp.split('.').next().unwrap_or(mp);
+                if mount_root == other.name {
+                    continue;
+                }
+            }
             let other_pos = DVec3::from_array(other.pose.pos);
-            let approx_r = approx_bounding_radius(&other.primitive);
-            let center_dist = cam_pos.distance(other_pos);
-            let surface_dist = (center_dist - approx_r).max(0.0);
+            let other_q = match crate::validate_and_normalize_quat(other.pose.quat) {
+                Ok(q) => glam::DQuat::from_xyzw(q[1], q[2], q[3], q[0]),
+                Err(_) => glam::DQuat::IDENTITY,
+            };
+            let local_p = other_q.inverse() * (cam_pos - other_pos);
+            let (inside, surface_dist) = match &other.primitive {
+                GeometryPrimitive::Box { size } => {
+                    let hx = size[0] * 0.5;
+                    let hy = size[1] * 0.5;
+                    let hz = size[2] * 0.5;
+                    let qx = local_p.x.abs() - hx;
+                    let qy = local_p.y.abs() - hy;
+                    let qz = local_p.z.abs() - hz;
+                    let inside = qx < -1e-4 && qy < -1e-4 && qz < -1e-4;
+                    let out =
+                        (qx.max(0.0).powi(2) + qy.max(0.0).powi(2) + qz.max(0.0).powi(2)).sqrt();
+                    (inside, if inside { 0.0 } else { out })
+                }
+                _ => {
+                    let approx_r = approx_bounding_radius(&other.primitive);
+                    let center_dist = cam_pos.distance(other_pos);
+                    let inside = center_dist < approx_r * 0.95;
+                    (inside, (center_dist - approx_r).max(0.0))
+                }
+            };
 
-            if center_dist < approx_r * 0.95 {
+            if inside {
                 occluded_by = Some(&other.name);
             }
             if surface_dist < nearest_dist {
@@ -1227,6 +1346,7 @@ mod tests {
             camera: None,
             source_span: Some(crate::types::SourceSpan { line: 10, col: 1 }),
             mesh_analysis: None,
+            robot: None,
         }
     }
 
@@ -1364,6 +1484,8 @@ mod tests {
             channels: vec!["rgb".to_string()],
             near: 0.5,
             far: 2.0,
+            mount_offset: [0.0; 3],
+            mount_quat: [1.0, 0.0, 0.0, 0.0],
         });
         s.entities.push(cam);
 

@@ -18,7 +18,7 @@ edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/Fangwenky/actua"
 homepage = "https://github.com/Fangwenky/actua"
-rust-version = "1.78"
+rust-version = "1.87"
 
 [workspace.dependencies]
 actua-mujoco-sys = { path = "crates/actua-mujoco-sys", version = "0.1.0" }
@@ -30,12 +30,14 @@ actua-render = { path = "crates/actua-render", version = "0.1.0" }
 actua-mcp = { path = "crates/actua-mcp", version = "0.1.0" }
 actua-server = { path = "crates/actua-server", version = "0.1.0" }
 
+bytemuck = { version = "1.25", features = ["derive"] }
 cc = "1.2"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 glam = { version = "0.29", features = ["serde"] }
 gltf = { version = "1.4", default-features = false, features = ["utils"] }
 hex = "0.4"
 lru = "0.12"
+pollster = "1.0"
 rand = "0.8"
 rand_chacha = "0.3"
 serde = { version = "1.0", features = ["derive"] }
@@ -46,6 +48,7 @@ thiserror = "2.0"
 tobj = "4.0"
 tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "io-util"] }
 tokio-tungstenite = "0.24"
+wgpu = { version = "31", default-features = false, features = ["std", "wgsl", "vulkan", "metal", "dx12"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"

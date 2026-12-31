@@ -17,7 +17,7 @@ prim-name     ::= "plane" | "box" | "sphere" | "cyl" | "ramp" | "mesh" | "robot"
 modifier      ::= "static"
                 | "fixed"
                 | mod-name ws "(" ws arg-list? ws ")"
-mod-name      ::= "mat" | "mass" | "collider" | "at" | "on" | "offset" | "rot" | "facing" | "mount" | "vel" | "pose" | "actuator" | "probe"
+mod-name      ::= "mat" | "mass" | "collider" | "at" | "on" | "offset" | "rot" | "facing" | "mount" | "vel" | "pose" | "actuator" | "group" | "groups" | "ee" | "gripper" | "probe"
 
 joint-stmt    ::= "joint" ws ident ws ":" ws joint-type ws "(" ws arg-list ws ")"
 joint-type    ::= "hinge" | "slide" | "ball" | "free" | "fixed"

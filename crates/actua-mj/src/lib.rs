@@ -13,14 +13,16 @@
 //!   `mj_getState` / `mj_setState` (`mjSTATE_INTEGRATION`).
 
 pub mod mjcf;
+pub mod robot;
 
 use actua_kernel::{
-    BodyState, ContactRecord, EnergySnapshot, EntityHandle, GeometryPrimitive, KernelError,
-    KernelProvenance, Perturbation, SceneSpec, SimKernel, SimStateBlob, StaticStabilityReport,
-    StructuralOp,
+    ActuatorState, BodyState, CameraExtrinsics, ContactRecord, EnergySnapshot, EntityHandle,
+    GeometryPrimitive, JointKind, JointState, KernelError, KernelProvenance, Perturbation,
+    RenderGeom, RenderGeomPrimitive, RenderMesh, RenderSnapshot, SceneSpec, SimKernel,
+    SimStateBlob, SiteState, StaticStabilityReport, StructuralOp,
 };
 use actua_mujoco_sys as sys;
-use glam::{DQuat, DVec3};
+use glam::{DMat3, DQuat, DVec3};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::ffi::{c_char, CStr, CString};
@@ -121,6 +123,12 @@ impl MuJoCoKernel {
                     .into_owned();
                 sys::actua_mj_vfs_destroy(vfs);
                 return Err(KernelError::Compile(format!("mj_parseXMLString: {msg}")));
+            }
+
+            if let Err(err) = robot::attach_robots_and_cameras(spec, vfs, &scene) {
+                sys::mj_deleteSpec(spec);
+                sys::actua_mj_vfs_destroy(vfs);
+                return Err(err);
             }
 
             let model = sys::mj_compile(spec, vfs);
@@ -380,6 +388,74 @@ impl MuJoCoKernel {
                 ang_vel,
             })?;
         }
+
+        // Apply initial robot joint poses (`pose("home")` and per-joint overrides) and matching
+        // position/PD actuator `ctrl` targets so robots start in smooth static equilibrium.
+        struct RobotInitPose {
+            name: String,
+            pose_name: Option<String>,
+            overrides: Vec<(String, f64)>,
+        }
+        let robot_inits: Vec<RobotInitPose> = self
+            .scene
+            .entities
+            .iter()
+            .filter_map(|e| {
+                let r = e.robot.as_ref()?;
+                let overrides: Vec<(String, f64)> = r
+                    .initial_qpos
+                    .iter()
+                    .map(|(k, &v)| (k.clone(), v))
+                    .collect();
+                Some(RobotInitPose {
+                    name: e.name.clone(),
+                    pose_name: r.initial_pose_name.clone(),
+                    overrides,
+                })
+            })
+            .collect();
+
+        for RobotInitPose {
+            name: rname,
+            pose_name,
+            overrides,
+        } in robot_inits
+        {
+            let mut targets: HashMap<String, f64> = HashMap::new();
+            if pose_name.as_deref() == Some("home") {
+                for (j, q) in robot::default_home_pose() {
+                    targets.insert(j.to_string(), q);
+                }
+            }
+            for (j, q) in overrides {
+                targets.insert(j, q);
+            }
+
+            let mut sorted_targets: Vec<(String, f64)> = targets.into_iter().collect();
+            sorted_targets.sort_by(|a, b| a.0.cmp(&b.0));
+
+            for (local_j, q_val) in sorted_targets {
+                let full_j = format!("{rname}.{local_j}");
+                if let Some(j_handle) = self
+                    .resolve_joint(&full_j)
+                    .or_else(|| self.resolve_joint(&local_j))
+                {
+                    let _ = self.apply_perturbation(&Perturbation::SetJointQpos {
+                        joint: j_handle,
+                        value: q_val,
+                    });
+                    if let Some(a_handle) = self
+                        .resolve_actuator(&full_j)
+                        .or_else(|| self.resolve_actuator(&local_j))
+                    {
+                        let _ = self.apply_perturbation(&Perturbation::SetControl {
+                            actuator: a_handle,
+                            value: q_val,
+                        });
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -440,6 +516,7 @@ impl SimKernel for MuJoCoKernel {
     fn forward(&mut self) -> Result<(), KernelError> {
         unsafe {
             sys::mj_forward(self.model, self.data);
+            sys::mj_camlight(self.model, self.data);
             sys::mj_energyPos(self.model, self.data);
             sys::mj_energyVel(self.model, self.data);
         }
@@ -705,6 +782,31 @@ impl SimKernel for MuJoCoKernel {
                     .ok_or_else(|| KernelError::InvalidHandle(format!("actuator {actuator:?}")))?;
                 unsafe {
                     *sys::actua_mj_data_ctrl(self.data).add(aid as usize) = *value;
+                }
+            }
+            Perturbation::SetJointQpos { joint, value } => {
+                if !value.is_finite() {
+                    return Err(KernelError::Backend(format!(
+                        "non-finite joint qpos value: {value}"
+                    )));
+                }
+                let &jid = self
+                    .joint_handle_to_id
+                    .get(joint)
+                    .ok_or_else(|| KernelError::InvalidHandle(format!("joint {joint:?}")))?;
+                unsafe {
+                    let jtype = *sys::actua_mj_model_jnt_type(self.model).add(jid as usize);
+                    if jtype != sys::mjJNT_HINGE && jtype != sys::mjJNT_SLIDE {
+                        return Err(KernelError::InvalidHandle(format!(
+                            "joint {jid} is not a 1-DOF hinge/slide joint"
+                        )));
+                    }
+                    let qadr = *sys::actua_mj_model_jnt_qposadr(self.model).add(jid as usize);
+                    let dadr = *sys::actua_mj_model_jnt_dofadr(self.model).add(jid as usize);
+                    *sys::actua_mj_data_qpos(self.data).add(qadr as usize) = *value;
+                    *sys::actua_mj_data_qvel(self.data).add(dadr as usize) = 0.0;
+                    sys::mj_kinematics(self.model, self.data);
+                    sys::mj_camlight(self.model, self.data);
                 }
             }
         }
@@ -1179,6 +1281,364 @@ impl SimKernel for MuJoCoKernel {
         unsafe { std::slice::from_raw_parts(sys::actua_mj_data_qvel(self.data), n).to_vec() }
     }
 
+    fn qfrc_actuator(&self) -> Vec<f64> {
+        let n = self.nv();
+        if n == 0 {
+            return Vec::new();
+        }
+        unsafe {
+            std::slice::from_raw_parts(sys::actua_mj_data_qfrc_actuator(self.data), n).to_vec()
+        }
+    }
+
+    fn sensordata(&self) -> Vec<f64> {
+        unsafe {
+            let n = sys::actua_mj_model_nsensordata(self.model).max(0) as usize;
+            if n == 0 {
+                return Vec::new();
+            }
+            std::slice::from_raw_parts(sys::actua_mj_data_sensordata(self.data), n).to_vec()
+        }
+    }
+
+    fn site_states(&self) -> Vec<SiteState> {
+        unsafe {
+            let nsite = sys::actua_mj_model_nsite(self.model).max(0) as usize;
+            if nsite == 0 {
+                return Vec::new();
+            }
+            let site_xpos = sys::actua_mj_data_site_xpos(self.data);
+            let site_xmat = sys::actua_mj_data_site_xmat(self.data);
+            let site_bodyid = sys::actua_mj_model_site_bodyid(self.model);
+            let mut out = Vec::with_capacity(nsite);
+            for id in 0..nsite {
+                let nptr = sys::mj_id2name(self.model, sys::mjOBJ_SITE, id as i32);
+                let name = if nptr.is_null() {
+                    format!("site_{id}")
+                } else {
+                    CStr::from_ptr(nptr).to_string_lossy().into_owned()
+                };
+                let bid = *site_bodyid.add(id);
+                let body = self
+                    .body_id_to_name
+                    .get(bid.max(0) as usize)
+                    .cloned()
+                    .unwrap_or_else(|| format!("body_{bid}"));
+                let pos = [
+                    *site_xpos.add(id * 3),
+                    *site_xpos.add(id * 3 + 1),
+                    *site_xpos.add(id * 3 + 2),
+                ];
+                let m = std::slice::from_raw_parts(site_xmat.add(id * 9), 9);
+                let quat = xmat_row_major_to_quat_wxyz(m);
+                out.push(SiteState {
+                    name,
+                    body,
+                    pos,
+                    quat,
+                });
+            }
+            out
+        }
+    }
+
+    fn camera_extrinsics(&self) -> Vec<CameraExtrinsics> {
+        unsafe {
+            let ncam = sys::actua_mj_model_ncam(self.model).max(0) as usize;
+            if ncam == 0 {
+                return Vec::new();
+            }
+            let cam_xpos = sys::actua_mj_data_cam_xpos(self.data);
+            let cam_xmat = sys::actua_mj_data_cam_xmat(self.data);
+            let cam_bodyid = sys::actua_mj_model_cam_bodyid(self.model);
+            let cam_fovy = sys::actua_mj_model_cam_fovy(self.model);
+            let mut out = Vec::with_capacity(ncam);
+            for id in 0..ncam {
+                let nptr = sys::mj_id2name(self.model, sys::mjOBJ_CAMERA, id as i32);
+                let name = if nptr.is_null() {
+                    format!("cam_{id}")
+                } else {
+                    CStr::from_ptr(nptr).to_string_lossy().into_owned()
+                };
+                let bid = *cam_bodyid.add(id);
+                let body = self
+                    .body_id_to_name
+                    .get(bid.max(0) as usize)
+                    .cloned()
+                    .unwrap_or_else(|| format!("body_{bid}"));
+                let pos = [
+                    *cam_xpos.add(id * 3),
+                    *cam_xpos.add(id * 3 + 1),
+                    *cam_xpos.add(id * 3 + 2),
+                ];
+                let m = std::slice::from_raw_parts(cam_xmat.add(id * 9), 9);
+                let quat = xmat_row_major_to_quat_wxyz(m);
+                let fovy_deg = *cam_fovy.add(id);
+                let cam_spec = self
+                    .scene
+                    .find_entity(&name)
+                    .and_then(|e| e.camera.as_ref());
+                let res = cam_spec.map(|c| c.res).unwrap_or([224, 224]);
+                let near = cam_spec.map(|c| c.near).unwrap_or(0.02);
+                let far = cam_spec.map(|c| c.far).unwrap_or(10.0);
+                let channels = cam_spec
+                    .map(|c| c.channels.clone())
+                    .unwrap_or_else(|| vec!["rgb".to_string(), "depth".to_string()]);
+                out.push(CameraExtrinsics {
+                    name,
+                    body,
+                    pos,
+                    quat,
+                    fovy_deg,
+                    res,
+                    near,
+                    far,
+                    channels,
+                });
+            }
+            out
+        }
+    }
+
+    fn joint_states(&self) -> Vec<JointState> {
+        unsafe {
+            let njnt = sys::actua_mj_model_njnt(self.model).max(0) as usize;
+            if njnt == 0 {
+                return Vec::new();
+            }
+            let jnt_type = sys::actua_mj_model_jnt_type(self.model);
+            let jnt_bodyid = sys::actua_mj_model_jnt_bodyid(self.model);
+            let jnt_qadr = sys::actua_mj_model_jnt_qposadr(self.model);
+            let jnt_dadr = sys::actua_mj_model_jnt_dofadr(self.model);
+            let jnt_range = sys::actua_mj_model_jnt_range(self.model);
+            let qpos = sys::actua_mj_data_qpos(self.data);
+            let qvel = sys::actua_mj_data_qvel(self.data);
+            let qfrc_act = sys::actua_mj_data_qfrc_actuator(self.data);
+
+            let mut out = Vec::with_capacity(njnt);
+            for id in 0..njnt {
+                let jt = *jnt_type.add(id);
+                let kind = match jt {
+                    sys::mjJNT_HINGE => JointKind::Hinge,
+                    sys::mjJNT_SLIDE => JointKind::Slide,
+                    sys::mjJNT_BALL => JointKind::Ball,
+                    _ => JointKind::Free,
+                };
+                if !matches!(kind, JointKind::Hinge | JointKind::Slide) {
+                    continue;
+                }
+                let nptr = sys::mj_id2name(self.model, sys::mjOBJ_JOINT, id as i32);
+                let name = if nptr.is_null() {
+                    format!("joint_{id}")
+                } else {
+                    CStr::from_ptr(nptr).to_string_lossy().into_owned()
+                };
+                let bid = *jnt_bodyid.add(id);
+                let body = self
+                    .body_id_to_name
+                    .get(bid.max(0) as usize)
+                    .cloned()
+                    .unwrap_or_else(|| format!("body_{bid}"));
+                let qadr = (*jnt_qadr.add(id)).max(0) as usize;
+                let dadr = (*jnt_dadr.add(id)).max(0) as usize;
+                let limited = sys::actua_mj_model_jnt_limited_at(self.model, id as i32) != 0;
+                let range = [*jnt_range.add(id * 2), *jnt_range.add(id * 2 + 1)];
+                out.push(JointState {
+                    name,
+                    body,
+                    kind,
+                    qpos: *qpos.add(qadr),
+                    qvel: *qvel.add(dadr),
+                    qfrc_actuator: *qfrc_act.add(dadr),
+                    limited,
+                    range,
+                });
+            }
+            out
+        }
+    }
+
+    fn actuator_states(&self) -> Vec<ActuatorState> {
+        unsafe {
+            let nu = sys::actua_mj_model_nu(self.model).max(0) as usize;
+            if nu == 0 {
+                return Vec::new();
+            }
+            let ctrl = sys::actua_mj_data_ctrl(self.data);
+            let aforce = sys::actua_mj_data_actuator_force(self.data);
+            let trnid = sys::actua_mj_model_actuator_trnid(self.model);
+            let frange = sys::actua_mj_model_actuator_forcerange(self.model);
+            let crange = sys::actua_mj_model_actuator_ctrlrange(self.model);
+
+            let mut out = Vec::with_capacity(nu);
+            for id in 0..nu {
+                let nptr = sys::mj_id2name(self.model, sys::mjOBJ_ACTUATOR, id as i32);
+                let name = if nptr.is_null() {
+                    format!("actuator_{id}")
+                } else {
+                    CStr::from_ptr(nptr).to_string_lossy().into_owned()
+                };
+                let jid = *trnid.add(id * 2);
+                let jptr = if jid >= 0 {
+                    sys::mj_id2name(self.model, sys::mjOBJ_JOINT, jid)
+                } else {
+                    ptr::null()
+                };
+                let joint = if jptr.is_null() {
+                    String::new()
+                } else {
+                    CStr::from_ptr(jptr).to_string_lossy().into_owned()
+                };
+                let force_limited =
+                    sys::actua_mj_model_actuator_forcelimited_at(self.model, id as i32) != 0;
+                let force_range = [*frange.add(id * 2), *frange.add(id * 2 + 1)];
+                let ctrl_limited =
+                    sys::actua_mj_model_actuator_ctrllimited_at(self.model, id as i32) != 0;
+                let ctrl_range = [*crange.add(id * 2), *crange.add(id * 2 + 1)];
+                out.push(ActuatorState {
+                    name,
+                    joint,
+                    ctrl: *ctrl.add(id),
+                    force: *aforce.add(id),
+                    force_limited,
+                    force_range,
+                    ctrl_limited,
+                    ctrl_range,
+                });
+            }
+            out
+        }
+    }
+
+    fn render_snapshot(&self) -> RenderSnapshot {
+        unsafe {
+            // 1. Export compiled mesh assets
+            let nmesh = sys::actua_mj_model_nmesh(self.model).max(0) as usize;
+            let mut meshes = Vec::with_capacity(nmesh);
+            if nmesh > 0 {
+                let vadr = sys::actua_mj_model_mesh_vertadr(self.model);
+                let vnum = sys::actua_mj_model_mesh_vertnum(self.model);
+                let fadr = sys::actua_mj_model_mesh_faceadr(self.model);
+                let fnum = sys::actua_mj_model_mesh_facenum(self.model);
+                let verts = sys::actua_mj_model_mesh_vert(self.model);
+                let faces = sys::actua_mj_model_mesh_face(self.model);
+                for mid in 0..nmesh {
+                    let va = (*vadr.add(mid)).max(0) as usize;
+                    let vn = (*vnum.add(mid)).max(0) as usize;
+                    let fa = (*fadr.add(mid)).max(0) as usize;
+                    let fnm = (*fnum.add(mid)).max(0) as usize;
+                    let mut mv = Vec::with_capacity(vn);
+                    for i in 0..vn {
+                        let base = (va + i) * 3;
+                        mv.push([*verts.add(base), *verts.add(base + 1), *verts.add(base + 2)]);
+                    }
+                    let mut mf = Vec::with_capacity(fnm);
+                    for i in 0..fnm {
+                        let base = (fa + i) * 3;
+                        let a = (*faces.add(base)).max(0) as u32;
+                        let b = (*faces.add(base + 1)).max(0) as u32;
+                        let c = (*faces.add(base + 2)).max(0) as u32;
+                        mf.push([a, b, c]);
+                    }
+                    meshes.push(RenderMesh {
+                        vertices: mv,
+                        indices: mf,
+                    });
+                }
+            }
+
+            // 2. Export live world-space geoms directly from mjData.geom_xpos/geom_xmat
+            let ngeom = sys::actua_mj_model_ngeom(self.model).max(0) as usize;
+            let mut geoms = Vec::with_capacity(ngeom);
+            if ngeom > 0 {
+                let gtype = sys::actua_mj_model_geom_type(self.model);
+                let gbody = sys::actua_mj_model_geom_bodyid(self.model);
+                let gdata = sys::actua_mj_model_geom_dataid(self.model);
+                let gsize = sys::actua_mj_model_geom_size(self.model);
+                let grgba = sys::actua_mj_model_geom_rgba(self.model);
+                let gxpos = sys::actua_mj_data_geom_xpos(self.data);
+                let gxmat = sys::actua_mj_data_geom_xmat(self.data);
+
+                for gid in 0..ngeom {
+                    let gt = *gtype.add(gid);
+                    let sx = *gsize.add(gid * 3) as f32;
+                    let sy = *gsize.add(gid * 3 + 1) as f32;
+                    let sz = *gsize.add(gid * 3 + 2) as f32;
+                    let primitive = match gt {
+                        sys::mjGEOM_PLANE => RenderGeomPrimitive::Plane {
+                            half_size: [sx.max(2.0), sy.max(2.0)],
+                        },
+                        sys::mjGEOM_BOX => RenderGeomPrimitive::Box {
+                            half_extents: [sx, sy, sz],
+                        },
+                        sys::mjGEOM_SPHERE => RenderGeomPrimitive::Sphere { radius: sx },
+                        sys::mjGEOM_CAPSULE => RenderGeomPrimitive::Capsule {
+                            radius: sx,
+                            half_length: sy,
+                        },
+                        sys::mjGEOM_CYLINDER => RenderGeomPrimitive::Cylinder {
+                            radius: sx,
+                            half_height: sy,
+                        },
+                        sys::mjGEOM_ELLIPSOID => RenderGeomPrimitive::Ellipsoid {
+                            radii: [sx, sy, sz],
+                        },
+                        sys::mjGEOM_MESH => {
+                            let mid = *gdata.add(gid);
+                            if mid < 0 || (mid as usize) >= meshes.len() {
+                                continue;
+                            }
+                            RenderGeomPrimitive::Mesh {
+                                mesh_id: mid as usize,
+                            }
+                        }
+                        _ => continue,
+                    };
+                    let bid = (*gbody.add(gid)).max(0) as usize;
+                    let pos = [
+                        *gxpos.add(gid * 3),
+                        *gxpos.add(gid * 3 + 1),
+                        *gxpos.add(gid * 3 + 2),
+                    ];
+                    let m = std::slice::from_raw_parts(gxmat.add(gid * 9), 9);
+                    let quat = xmat_row_major_to_quat_wxyz(m);
+                    let rgba = [
+                        *grgba.add(gid * 4),
+                        *grgba.add(gid * 4 + 1),
+                        *grgba.add(gid * 4 + 2),
+                        *grgba.add(gid * 4 + 3),
+                    ];
+                    let name = self
+                        .geom_id_to_name
+                        .get(gid)
+                        .cloned()
+                        .unwrap_or_else(|| format!("geom_{gid}"));
+                    let body_name = self
+                        .body_id_to_name
+                        .get(bid)
+                        .cloned()
+                        .unwrap_or_else(|| format!("body_{bid}"));
+                    geoms.push(RenderGeom {
+                        geom_id: gid as u32,
+                        body_id: bid as u32,
+                        name,
+                        body_name,
+                        pos,
+                        quat,
+                        primitive,
+                        rgba,
+                    });
+                }
+            }
+
+            RenderSnapshot {
+                geoms,
+                meshes,
+                cameras: self.camera_extrinsics(),
+            }
+        }
+    }
+
     fn solver_max_iters(&self) -> u32 {
         unsafe { sys::actua_mj_data_solver_niter_max(self.data).max(0) as u32 }
     }
@@ -1247,6 +1707,17 @@ impl SimKernel for MuJoCoKernel {
     fn compile_scene(scene: &SceneSpec) -> Result<Self, KernelError> {
         Self::from_scene(scene)
     }
+}
+
+/// Convert a MuJoCo 3x3 row-major rotation matrix (`xmat[9]`) into a unit quaternion `[w, x, y, z]`.
+fn xmat_row_major_to_quat_wxyz(m: &[f64]) -> [f64; 4] {
+    let mat = DMat3::from_cols(
+        DVec3::new(m[0], m[3], m[6]),
+        DVec3::new(m[1], m[4], m[7]),
+        DVec3::new(m[2], m[5], m[8]),
+    );
+    let q = DQuat::from_mat3(&mat).normalize();
+    [q.w, q.x, q.y, q.z]
 }
 
 /// Bounds-safe contact geom/body name resolver handling negative MuJoCo geom IDs (e.g. flex contacts).
@@ -1366,6 +1837,7 @@ mod tests {
                     camera: None,
                     source_span: None,
                     mesh_analysis: None,
+                    robot: None,
                 },
                 EntitySpec {
                     name: "block".to_string(),
@@ -1394,6 +1866,7 @@ mod tests {
                     camera: None,
                     source_span: None,
                     mesh_analysis: None,
+                    robot: None,
                 },
             ],
             ..Default::default()
@@ -1474,6 +1947,7 @@ mod tests {
                 camera: None,
                 source_span: None,
                 mesh_analysis: None,
+                robot: None,
             })))
             .unwrap();
 
@@ -1666,6 +2140,7 @@ mod tests {
             camera: None,
             source_span: None,
             mesh_analysis: None,
+            robot: None,
         });
         scene.entities.push(EntitySpec {
             name: "arm_link".to_string(),
@@ -1686,6 +2161,7 @@ mod tests {
             camera: None,
             source_span: None,
             mesh_analysis: None,
+            robot: None,
         });
         scene.joints.push(JointSpec {
             name: "elbow".to_string(),
@@ -1767,6 +2243,7 @@ mod tests {
             camera: None,
             source_span: None,
             mesh_analysis: None,
+            robot: None,
         })));
         assert!(err.is_err());
         assert_eq!(kernel.nbody(), orig_nbody);
@@ -1792,6 +2269,7 @@ mod tests {
             camera: None,
             source_span: None,
             mesh_analysis: None,
+            robot: None,
         })));
         assert!(dup_err.is_err());
         assert_eq!(kernel.nbody(), orig_nbody);

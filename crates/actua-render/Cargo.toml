@@ -5,11 +5,19 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "Zero-GPU, pure-Rust CPU software rasterizer and minimal PNG encoder for Phase 1 4-view debug renders"
+description = "Headless wgpu offscreen RGB-D + segmentation renderer with accurate pure-Rust CPU metric-depth fallback"
 
 [dependencies]
 actua-kernel.workspace = true
+bytemuck.workspace = true
 glam.workspace = true
+pollster.workspace = true
+serde.workspace = true
+wgpu.workspace = true
+
+[dev-dependencies]
+actua-dsl.workspace = true
+actua-mj.workspace = true
 
 [lints]
 workspace = true

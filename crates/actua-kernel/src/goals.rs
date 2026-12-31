@@ -132,6 +132,18 @@ fn eval_metric(lhs: &str, ctx: &GoalEvalContext<'_>) -> Option<f64> {
             return Some(0.0);
         }
     }
+    // Support dotted position components like `cup.pos.z` or `cup.com.z`
+    let parts: Vec<&str> = lhs.split('.').map(str::trim).collect();
+    if parts.len() == 3 && matches!(parts[1], "pos" | "com") {
+        let b = ctx.bodies.iter().find(|b| b.name == parts[0])?;
+        let vec = if parts[1] == "com" { b.com } else { b.pos };
+        return match parts[2] {
+            "x" => Some(vec[0]),
+            "y" => Some(vec[1]),
+            "z" => Some(vec[2]),
+            _ => None,
+        };
+    }
     None
 }
 

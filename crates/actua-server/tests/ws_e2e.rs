@@ -640,3 +640,125 @@ async fn ws_seek_stepback_setpose_setparam_fork_and_takeover_play_guard() {
 
     server.shutdown();
 }
+
+#[tokio::test]
+async fn ws_policy_under_perturbation_auto_recovers_to_policy_autonomous() {
+    let scene = compile_dsl(TEST_DSL, &CompileOptions::default()).unwrap();
+    let session = StudioSession::from_scene(
+        "scene_perturb_recover",
+        "Perturbation Recovery Test",
+        TEST_DSL,
+        scene,
+    )
+    .unwrap();
+    let server = spawn_server("127.0.0.1:0", session).await.unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(&server.ws_url())
+        .await
+        .unwrap();
+
+    // 1. Trigger DragPerturb -> enters POLICY_UNDER_PERTURBATION
+    ws.send(Message::Text(
+        serde_json::to_string(&ClientToServerMessage::InterveneCmd {
+            action: ClientInterveneAction::DragPerturb,
+            branch: "main".into(),
+            target_branch: None,
+            at_step: 0,
+            entity: Some("slider".into()),
+            actor: "human:web_viewport".into(),
+            payload: Some(json!({ "force": [2.5, 0.0, 0.0], "duration_steps": 5 })),
+        })
+        .unwrap(),
+    ))
+    .await
+    .unwrap();
+
+    match recv_msg(&mut ws).await {
+        ServerToClientMessage::ControlStateChange {
+            prev_state,
+            new_state,
+            ..
+        } => {
+            assert_eq!(prev_state, ControlState::PolicyAutonomous);
+            assert_eq!(new_state, ControlState::PolicyUnderPerturbation);
+        }
+        other => panic!("expected POLICY_UNDER_PERTURBATION ControlStateChange, got {other:?}"),
+    }
+    let _ = recv_msg(&mut ws).await; // event_appended
+    let _ = recv_msg(&mut ws).await; // timeline_sync
+    let _ = recv_msg(&mut ws).await; // pose_frame
+
+    // 2. Step forward past duration_steps (5 steps) -> automatic recovery ControlStateChange emitted!
+    ws.send(Message::Text(
+        serde_json::to_string(&ClientToServerMessage::PlaybackCmd {
+            action: PlaybackAction::StepForward,
+            branch_id: "main".into(),
+            step: Some(6),
+            time_s: None,
+            speed: None,
+        })
+        .unwrap(),
+    ))
+    .await
+    .unwrap();
+
+    match recv_msg(&mut ws).await {
+        ServerToClientMessage::ControlStateChange {
+            prev_state,
+            new_state,
+            reason,
+            ..
+        } => {
+            assert_eq!(prev_state, ControlState::PolicyUnderPerturbation);
+            assert_eq!(new_state, ControlState::PolicyAutonomous);
+            assert_eq!(reason.as_deref(), Some("perturbation_recovered"));
+        }
+        other => panic!("expected automatic recovery to POLICY_AUTONOMOUS, got {other:?}"),
+    }
+    match recv_msg(&mut ws).await {
+        ServerToClientMessage::PoseFrame { control_state, .. } => {
+            assert_eq!(control_state, ControlState::PolicyAutonomous);
+        }
+        other => panic!("expected PoseFrame in POLICY_AUTONOMOUS, got {other:?}"),
+    }
+
+    // 3. Also test wall-clock settle recovery (no StepForward sent): ApplyImpulse -> auto-recovers via ticker
+    ws.send(Message::Text(
+        serde_json::to_string(&ClientToServerMessage::InterveneCmd {
+            action: ClientInterveneAction::ApplyImpulse,
+            branch: "main".into(),
+            target_branch: None,
+            at_step: 7,
+            entity: Some("slider".into()),
+            actor: "human:web_viewport".into(),
+            payload: Some(json!({ "force": [1.5, 0.0, 0.0] })),
+        })
+        .unwrap(),
+    ))
+    .await
+    .unwrap();
+
+    match recv_msg(&mut ws).await {
+        ServerToClientMessage::ControlStateChange { new_state, .. } => {
+            assert_eq!(new_state, ControlState::PolicyUnderPerturbation);
+        }
+        other => panic!("expected POLICY_UNDER_PERTURBATION, got {other:?}"),
+    }
+    let _ = recv_msg(&mut ws).await; // event_appended
+    let _ = recv_msg(&mut ws).await; // timeline_sync
+    let _ = recv_msg(&mut ws).await; // pose_frame
+
+    // Wait for automatic wall-clock settle broadcast back to POLICY_AUTONOMOUS (~120ms)
+    match recv_msg(&mut ws).await {
+        ServerToClientMessage::ControlStateChange {
+            prev_state,
+            new_state,
+            ..
+        } => {
+            assert_eq!(prev_state, ControlState::PolicyUnderPerturbation);
+            assert_eq!(new_state, ControlState::PolicyAutonomous);
+        }
+        other => panic!("expected wall-clock recovery to POLICY_AUTONOMOUS, got {other:?}"),
+    }
+
+    server.shutdown();
+}

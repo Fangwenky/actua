@@ -1,0 +1,53 @@
+<!-- Copyright 2026 Actua Contributors - SPDX-License-Identifier: Apache-2.0 -->
+<!-- Self-contained pure Apache-2.0 6-DOF desktop manipulator + 2-finger parallel gripper (MJCF) -->
+<mujoco model="actua_arm6">
+  <compiler angle="radian" coordinate="local" autolimits="true"/>
+  <worldbody>
+    <body name="base_link" pos="0 0 0">
+      <inertial pos="0 0 0.030" mass="1.80" diaginertia="0.0024 0.0024 0.0038"/>
+      <geom name="base_geom" type="cylinder" pos="0 0 0.030" size="0.065 0.029" rgba="0.18 0.22 0.28 1.0"/>
+      <body name="shoulder_link" pos="0 0 0.060">
+        <joint name="shoulder_pan" type="hinge" axis="0 0 1" range="-3.14159 3.14159" damping="0.6" armature="0.02"/>
+        <inertial pos="0 0 0.038" mass="0.95" diaginertia="0.0012 0.0012 0.0011"/>
+        <geom name="shoulder_geom" type="cylinder" pos="0 0 0.038" size="0.048 0.034" rgba="0.12 0.68 0.78 1.0"/>
+        <body name="upper_arm_link" pos="0 0 0.078">
+          <joint name="shoulder_lift" type="hinge" axis="0 1 0" range="-2.0944 2.0944" damping="0.6" armature="0.02"/>
+          <inertial pos="0 0 0.125" mass="0.85" diaginertia="0.0044 0.0044 0.0005"/>
+          <geom name="upper_arm_geom" type="cylinder" pos="0 0 0.125" size="0.032 0.118" rgba="0.72 0.76 0.80 1.0"/>
+          <body name="forearm_link" pos="0 0 0.250">
+            <joint name="elbow" type="hinge" axis="0 1 0" range="-2.5307 2.5307" damping="0.5" armature="0.02"/>
+            <inertial pos="0 0 0.110" mass="0.62" diaginertia="0.0025 0.0025 0.0003"/>
+            <geom name="forearm_geom" type="cylinder" pos="0 0 0.110" size="0.026 0.103" rgba="0.30 0.36 0.44 1.0"/>
+            <body name="wrist_1_link" pos="0 0 0.220">
+              <joint name="wrist_1" type="hinge" axis="0 1 0" range="-2.7925 2.7925" damping="0.35" armature="0.01"/>
+              <inertial pos="0 0 0.028" mass="0.28" diaginertia="0.00018 0.00018 0.00010"/>
+              <geom name="wrist_1_geom" type="cylinder" pos="0 0 0.028" size="0.022 0.024" rgba="0.12 0.68 0.78 1.0"/>
+              <body name="wrist_2_link" pos="0 0 0.056">
+                <joint name="wrist_2" type="hinge" axis="0 0 1" range="-3.14159 3.14159" damping="0.30" armature="0.01"/>
+                <inertial pos="0 0 0.026" mass="0.24" diaginertia="0.00014 0.00014 0.00009"/>
+                <geom name="wrist_2_geom" type="cylinder" pos="0 0 0.026" size="0.020 0.022" rgba="0.72 0.76 0.80 1.0"/>
+                <body name="wrist_3_link" pos="0 0 0.052">
+                  <joint name="wrist_3" type="hinge" axis="0 1 0" range="-3.14159 3.14159" damping="0.25" armature="0.01"/>
+                  <inertial pos="0 0 0.015" mass="0.22" diaginertia="0.00020 0.00008 0.00022"/>
+                  <geom name="palm_geom" type="box" pos="0 0 0.015" size="0.020 0.048 0.012" rgba="0.18 0.22 0.28 1.0"/>
+                  <site name="ee" pos="0 0 0.065" size="0.008" rgba="0.1 0.9 0.3 0.8"/>
+                  <site name="wrist_cam_mount" pos="0.045 0 0.015" quat="0 1 0 0" size="0.006" rgba="0.2 0.6 1.0 0.8"/>
+                  <body name="gripper_left" pos="0 0.008 0.030">
+                    <joint name="finger_left_joint" type="slide" axis="0 1 0" range="0.002 0.042" damping="2.0" armature="0.01"/>
+                    <inertial pos="0 0.006 0.035" mass="0.06" diaginertia="0.000028 0.000028 0.000008"/>
+                    <geom name="gripper_left_geom" type="box" pos="0 0.006 0.035" size="0.012 0.006 0.033" friction="1.1 0.02 0.001" rgba="0.88 0.45 0.15 1.0"/>
+                  </body>
+                  <body name="gripper_right" pos="0 -0.008 0.030">
+                    <joint name="finger_right_joint" type="slide" axis="0 -1 0" range="0.002 0.042" damping="2.0" armature="0.01"/>
+                    <inertial pos="0 -0.006 0.035" mass="0.06" diaginertia="0.000028 0.000028 0.000008"/>
+                    <geom name="gripper_right_geom" type="box" pos="0 -0.006 0.035" size="0.012 0.006 0.033" friction="1.1 0.02 0.001" rgba="0.88 0.45 0.15 1.0"/>
+                  </body>
+                </body>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+</mujoco>

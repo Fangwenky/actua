@@ -19,8 +19,9 @@ pub use goals::{
     canonical_pair, evaluate_goal_expression, validate_and_normalize_quat, GoalEvalContext,
 };
 pub use kernel::{
-    BodyState, ContactRecord, EnergySnapshot, EntityHandle, KernelError, KernelProvenance,
-    Perturbation, SimKernel, SimStateBlob, StructuralOp,
+    ActuatorState, BodyState, CameraExtrinsics, ContactRecord, EnergySnapshot, EntityHandle,
+    JointState, KernelError, KernelProvenance, Perturbation, RenderGeom, RenderGeomPrimitive,
+    RenderMesh, RenderSnapshot, SimKernel, SimStateBlob, SiteState, StructuralOp,
 };
 pub use lint::{
     is_path_within_sandbox, is_valid_principal_inertia, lint_scene_static, lint_zero_step_kernel,
@@ -28,7 +29,8 @@ pub use lint::{
 };
 pub use types::{
     ActuatorSpec, AnchorFrame, CameraSpec, ColliderMode, ColliderSpec, ConvexHullMesh, Diagnostic,
-    EntitySpec, GeometryPrimitive, GoalSpec, Integrator, JointKind, JointSpec, LintSeverity,
-    MassProperties, MaterialSpec, MeshAnalysis, ParamSpec, Pose, SceneSpec, SourceSpan,
-    StaticStabilityReport, TriangleMesh, UnresolvedRef, WorldConfig,
+    EntitySpec, GeometryPrimitive, GoalSpec, GripperSpec, Integrator, JointKind, JointSpec,
+    LintSeverity, MassProperties, MaterialSpec, MeshAnalysis, ParamSpec, Pose, RobotActuatorSpec,
+    RobotSpec, SceneSpec, SourceSpan, StaticStabilityReport, TriangleMesh, UnresolvedRef,
+    WorldConfig,
 };

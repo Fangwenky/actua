@@ -101,10 +101,21 @@ pub async fn spawn_server(
                             let _ = tick_tx.send(text);
                         }
                     }
+                    if let Some(rec_msg) = sess.poll_perturbation_recovery() {
+                        if let Ok(text) = serde_json::to_string(&rec_msg) {
+                            let _ = tick_tx.send(text);
+                        }
+                    }
                     if sess.playing {
                         let dt_ms = (sess.dt_ns as f64) * 1e-6;
                         let steps = ((16.0 * sess.speed) / dt_ms.max(0.1)).round().max(1.0) as u64;
-                        if let Ok(frame) = sess.step_active(steps) {
+                        if sess.step_active(steps).is_ok() {
+                            if let Some(rec_msg) = sess.poll_perturbation_recovery() {
+                                if let Ok(text) = serde_json::to_string(&rec_msg) {
+                                    let _ = tick_tx.send(text);
+                                }
+                            }
+                            let frame = sess.build_pose_frame();
                             if let Ok(text) = serde_json::to_string(&frame) {
                                 let _ = tick_tx.send(text);
                             }

@@ -281,6 +281,17 @@ impl ArbiterState {
             }
         }
     }
+
+    /// Recover from `PolicyUnderPerturbation` back to `PolicyAutonomous` once active
+    /// perturbations have finished and settled. Returns `true` if a transition occurred.
+    pub fn recover_from_perturbation(&mut self) -> bool {
+        if *self == ArbiterState::PolicyUnderPerturbation {
+            *self = ArbiterState::PolicyAutonomous;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// Compact node-level physical metrics digest used for fast A/B branch comparison.
