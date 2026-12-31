@@ -4,6 +4,18 @@
 """Actua Python SDK — zero-heavy-dependency Policy Bridge & VLA client."""
 
 from actua.client import ActuaBridgeClient
+from actua import datasets
+from actua.datasets import (
+    DaggerSegment,
+    ValidationResult,
+    extract_dagger_interventions,
+    load_actuabundle,
+    load_lerobot,
+    load_rlds,
+    validate_actuabundle,
+    validate_lerobot,
+    validate_rlds,
+)
 from actua.env import ActuaEnv, BoxSpace, DictSpace, connect
 from actua.protocol import (
     ACTB_HEADER_SIZE,
@@ -58,4 +70,14 @@ __all__ = [
     "connect",
     "VlaActionChunk",
     "VlaClient",
+    "datasets",
+    "ValidationResult",
+    "DaggerSegment",
+    "load_lerobot",
+    "validate_lerobot",
+    "load_rlds",
+    "validate_rlds",
+    "load_actuabundle",
+    "validate_actuabundle",
+    "extract_dagger_interventions",
 ]

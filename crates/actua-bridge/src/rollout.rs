@@ -625,8 +625,7 @@ pub fn record_rollout(
             sim_step_before,
             actor: actor_label.to_string(),
             control_state: state_str.to_string(),
-            is_human_intervention: state_str == "HUMAN_TAKEOVER"
-                || state_str == "POLICY_UNDER_PERTURBATION",
+            is_human_intervention: matches!(state_str, "HUMAN_TAKEOVER" | "HANDOFF_BLENDING"),
             q_target: q_cmd,
             gripper_target: grip_cmd,
             human_drag_entity: human_drag_ent,

@@ -23,9 +23,10 @@ use actua_kernel::{
 use actua_mj::{DragIkConfig, DragIkTarget, MuJoCoKernel};
 use actua_render::{RgbdCamera, RgbdRenderer};
 use actua_timeline::{
-    collect_dsl_vfs_assets, record_actuabundle, replay_from_root, ActorKind, ArbiterState,
-    CausalMetricSnapshot, HumanCausalDiffTracker, HumanInterventionRecord, InterventionEvent,
-    InterventionKind, InterventionPayload, PollHumanDiff, TimelineStore,
+    collect_dsl_vfs_assets, export_lerobot_v2, export_rlds, record_actuabundle,
+    record_dataset_episode, replay_from_root, ActorKind, ArbiterState, CausalMetricSnapshot,
+    HumanCausalDiffTracker, HumanInterventionRecord, InterventionEvent, InterventionKind,
+    InterventionPayload, PollHumanDiff, TimelineStore,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -85,6 +86,10 @@ pub struct StudioSession {
     handoff_start_targets: BTreeMap<String, f64>,
     handoff_goal_targets: BTreeMap<String, f64>,
     next_diff_seq: u64,
+    /// Pending `ControlTransition` events per branch flushed on the next `advance_branch`
+    /// so `TimelineStore` and dataset exporters retain exact multi-frame `HUMAN_TAKEOVER`
+    /// and `HANDOFF_BLENDING` state spans.
+    pending_control_transitions: HashMap<String, Vec<InterventionEvent>>,
 }
 
 impl StudioSession {
@@ -180,6 +185,24 @@ impl StudioSession {
             handoff_start_targets: BTreeMap::new(),
             handoff_goal_targets: BTreeMap::new(),
             next_diff_seq: 1,
+            pending_control_transitions: {
+                let mut m = HashMap::new();
+                m.insert(
+                    "main".to_string(),
+                    vec![InterventionEvent {
+                        event_id: 0,
+                        step: 0,
+                        actor: ActorKind::Policy,
+                        kind: InterventionKind::ControlTakeover,
+                        entity: None,
+                        payload: InterventionPayload::ControlTransition {
+                            new_state: ArbiterState::PolicyAutonomous,
+                            reset_action_chunk: false,
+                        },
+                    }],
+                );
+                m
+            },
         })
     }
 
@@ -544,7 +567,8 @@ impl StudioSession {
             }
         };
 
-        let mut tl_events = Vec::with_capacity(sol.actuator_names.len() + 2);
+        let mut tl_events = self.drain_control_transitions(&active, head_step);
+        tl_events.reserve(sol.actuator_names.len() + 2);
         for (aname, &q_val) in sol.actuator_names.iter().zip(sol.q_target.iter()) {
             self.last_human_joint_targets.insert(aname.clone(), q_val);
             tl_events.push(InterventionEvent {
@@ -635,7 +659,7 @@ impl StudioSession {
         &mut self,
         format: DatasetExportFormat,
         branch_id: &str,
-        _include_cameras: bool,
+        include_cameras: bool,
         out_override: Option<&str>,
     ) -> ServerToClientMessage {
         let count_human_steps = |events: &[InterventionEvent]| -> u64 {
@@ -677,20 +701,6 @@ impl StudioSession {
         };
         let human_steps = count_human_steps(&events);
 
-        match format {
-            DatasetExportFormat::Lerobot | DatasetExportFormat::Rlds => {
-                return make_err(
-                    head.step,
-                    human_steps,
-                    format!(
-                        "dataset export format '{}' is scheduled for M3 PR 2 (use 'actuabundle' in M3 PR 1)",
-                        format.as_str()
-                    ),
-                );
-            }
-            DatasetExportFormat::Actuabundle => {}
-        }
-
         let Some(ref root) = self.export_root else {
             return make_err(
                 head.step,
@@ -699,61 +709,145 @@ impl StudioSession {
                     .to_string(),
             );
         };
-        let default_rel = format!(
-            "{}_{}_step{}.actuabundle",
-            sanitize_export_token(&self.scene_name),
-            sanitize_export_token(branch_id),
-            head.step
-        );
+        let default_rel = match format {
+            DatasetExportFormat::Actuabundle => format!(
+                "{}_{}_step{}.actuabundle",
+                sanitize_export_token(&self.scene_name),
+                sanitize_export_token(branch_id),
+                head.step
+            ),
+            DatasetExportFormat::Lerobot => format!(
+                "{}_{}_step{}_lerobot",
+                sanitize_export_token(&self.scene_name),
+                sanitize_export_token(branch_id),
+                head.step
+            ),
+            DatasetExportFormat::Rlds => format!(
+                "{}_{}_step{}_rlds",
+                sanitize_export_token(&self.scene_name),
+                sanitize_export_token(branch_id),
+                head.step
+            ),
+        };
         let rel_out = out_override.unwrap_or(&default_rel);
         let dest = match resolve_sandboxed_export_path(root, rel_out) {
             Ok(p) => p,
             Err(e) => return make_err(head.step, human_steps, e),
         };
 
-        let summary = self.store.observe_summary(branch_id, 100).ok();
-        let vfs_assets = match collect_dsl_vfs_assets(&self.dsl_source, &self.asset_search_roots) {
-            Ok(v) => v,
-            Err(e) => return make_err(head.step, human_steps, e.to_string()),
-        };
         let mut replay_kernel = match MuJoCoKernel::from_scene(&self.scene) {
             Ok(k) => k,
             Err(e) => return make_err(head.step, human_steps, e.to_string()),
         };
-        let bundle = match record_actuabundle(
-            self.scene_name.clone(),
-            branch_id.to_string(),
-            self.dsl_source.clone(),
-            &self.scene,
-            vfs_assets,
-            head.seed,
-            head.step,
-            &events,
-            &mut replay_kernel,
-            summary,
-        ) {
-            Ok(b) => b,
-            Err(e) => return make_err(head.step, human_steps, e.to_string()),
-        };
-        match bundle.save_to_path(&dest) {
-            Ok(_bytes) => {
-                let out_str: String = dest
-                    .display()
-                    .to_string()
-                    .chars()
-                    .take(MAX_EXPORT_PATH_LEN)
-                    .collect();
-                ServerToClientMessage::ExportResult {
-                    format,
-                    ok: true,
-                    output_path: out_str,
-                    episode_steps: head.step,
-                    human_intervention_steps: human_steps,
-                    sha256: bundle.trajectory_sha256,
-                    error: None,
+
+        match format {
+            DatasetExportFormat::Actuabundle => {
+                let summary = self.store.observe_summary(branch_id, 100).ok();
+                let vfs_assets =
+                    match collect_dsl_vfs_assets(&self.dsl_source, &self.asset_search_roots) {
+                        Ok(v) => v,
+                        Err(e) => return make_err(head.step, human_steps, e.to_string()),
+                    };
+                let bundle = match record_actuabundle(
+                    self.scene_name.clone(),
+                    branch_id.to_string(),
+                    self.dsl_source.clone(),
+                    &self.scene,
+                    vfs_assets,
+                    head.seed,
+                    head.step,
+                    &events,
+                    &mut replay_kernel,
+                    summary,
+                ) {
+                    Ok(b) => b,
+                    Err(e) => return make_err(head.step, human_steps, e.to_string()),
+                };
+                match bundle.save_to_path(&dest) {
+                    Ok(_bytes) => {
+                        let out_str: String = dest
+                            .display()
+                            .to_string()
+                            .chars()
+                            .take(MAX_EXPORT_PATH_LEN)
+                            .collect();
+                        ServerToClientMessage::ExportResult {
+                            format,
+                            ok: true,
+                            output_path: out_str,
+                            episode_steps: head.step,
+                            human_intervention_steps: human_steps,
+                            sha256: bundle.trajectory_sha256,
+                            error: None,
+                        }
+                    }
+                    Err(e) => make_err(head.step, human_steps, e.to_string()),
                 }
             }
-            Err(e) => make_err(head.step, human_steps, e.to_string()),
+            DatasetExportFormat::Lerobot | DatasetExportFormat::Rlds => {
+                let dt_s = replay_kernel.dt();
+                let period = self
+                    .scene
+                    .world
+                    .control_rate_hz
+                    .map(|hz| ((1.0 / hz.max(1.0)) / dt_s).round().max(1.0) as u64)
+                    .unwrap_or(10)
+                    .max(1);
+                let mut renderer = include_cameras.then(RgbdRenderer::new);
+                let mut render_cb = |k: &dyn SimKernel, _frame_idx: u64| {
+                    let mut out = BTreeMap::new();
+                    if let Some(ref mut r) = renderer {
+                        let snap = k.render_snapshot();
+                        for ext in &snap.cameras {
+                            let mut cam = RgbdCamera::from_extrinsics(ext);
+                            cam.render_seg = false;
+                            let frame = r.render_rgbd(&snap, &cam);
+                            out.insert(ext.name.clone(), frame.to_rgb_png());
+                        }
+                    }
+                    out
+                };
+                let cb_opt = if include_cameras {
+                    Some(&mut render_cb as actua_timeline::CameraFrameRenderer<'_>)
+                } else {
+                    None
+                };
+                let episode = match record_dataset_episode(
+                    self.scene_name.clone(),
+                    format!("actua studio demonstration: {}", self.scene_name),
+                    &self.scene,
+                    head.seed,
+                    head.step.max(period),
+                    period,
+                    &events,
+                    &mut replay_kernel,
+                    cb_opt,
+                ) {
+                    Ok(ep) => ep,
+                    Err(e) => return make_err(head.step, human_steps, e),
+                };
+                let rep = if format == DatasetExportFormat::Lerobot {
+                    export_lerobot_v2(&dest, &episode, include_cameras)
+                } else {
+                    export_rlds(&dest, &episode, include_cameras)
+                };
+                match rep {
+                    Ok(r) => {
+                        let out_str: String =
+                            r.output_dir.chars().take(MAX_EXPORT_PATH_LEN).collect();
+                        ServerToClientMessage::ExportResult {
+                            format,
+                            ok: true,
+                            output_path: out_str,
+                            episode_steps: r.episode_steps,
+                            human_intervention_steps: r.human_intervention_steps,
+                            sha256: r.sha256,
+                            error: None,
+                        }
+                    }
+                    Err(e) => make_err(head.step, human_steps, e),
+                }
+            }
         }
     }
 
@@ -1002,7 +1096,41 @@ impl StudioSession {
         self.arbiter = next;
         let next_wire = arbiter_to_wire(next);
         self.control_state = next_wire;
+        let branch = self.active_branch_id.clone();
+        let step = self.branch_head_step(&branch);
+        let actor = match next {
+            ArbiterState::HumanTakeover
+            | ArbiterState::HandoffBlending { .. }
+            | ArbiterState::HumanPausedEdit => ActorKind::HumanTeleop,
+            ArbiterState::PolicyUnderPerturbation => ActorKind::HumanViewport,
+            _ => ActorKind::Policy,
+        };
+        self.pending_control_transitions
+            .entry(branch)
+            .or_default()
+            .push(InterventionEvent {
+                event_id: 0,
+                step,
+                actor,
+                kind: InterventionKind::ControlTakeover,
+                entity: None,
+                payload: InterventionPayload::ControlTransition {
+                    new_state: next,
+                    reset_action_chunk,
+                },
+            });
         Ok((prev, next_wire))
+    }
+
+    fn drain_control_transitions(&mut self, branch: &str, step: u64) -> Vec<InterventionEvent> {
+        let mut evs = self
+            .pending_control_transitions
+            .remove(branch)
+            .unwrap_or_default();
+        for ev in &mut evs {
+            ev.step = step;
+        }
+        evs
     }
 
     /// Advance `ArbiterState::step_countdown()` using elapsed wall-clock ms and emit
@@ -1140,7 +1268,8 @@ impl StudioSession {
             self.replay_branch_kernel_to(&branch, head_step)?;
         }
         let extra_steps = target_step - head_step;
-        let mut blend_events = Vec::new();
+        let mut blend_events = self.drain_control_transitions(&branch, head_step);
+        let dt_ms = (self.dt_ns as f64) * 1e-6;
         if let ArbiterState::HandoffBlending {
             remaining_ms,
             total_ms,
@@ -1148,7 +1277,6 @@ impl StudioSession {
         } = self.arbiter
         {
             if !self.handoff_start_targets.is_empty() && !self.handoff_goal_targets.is_empty() {
-                let dt_ms = (self.dt_ns as f64) * 1e-6;
                 let keys: Vec<String> = self.handoff_start_targets.keys().cloned().collect();
                 let start_vec: Vec<f64> =
                     keys.iter().map(|k| self.handoff_start_targets[k]).collect();
@@ -1177,7 +1305,7 @@ impl StudioSession {
                         blend_events.push(InterventionEvent {
                             event_id: 0,
                             step: head_step + s,
-                            actor: ActorKind::Policy,
+                            actor: ActorKind::HumanTeleop,
                             kind: InterventionKind::ActionCmd,
                             entity: None,
                             payload: InterventionPayload::SetControl {
@@ -1199,6 +1327,16 @@ impl StudioSession {
         self.kernels.insert(branch.clone(), kernel);
         res.map_err(|e| e.to_string())?;
         self.branch_step_cursor.insert(branch.clone(), target_step);
+        if matches!(self.arbiter, ArbiterState::HandoffBlending { .. }) {
+            self.arbiter.step_countdown(extra_steps as f64 * dt_ms);
+            self.control_state = arbiter_to_wire(self.arbiter);
+            if self.arbiter == ArbiterState::PolicyAutonomous {
+                self.last_handoff_tick = None;
+            } else {
+                // Keep wall-clock fallback aligned with active sim-time stepping.
+                self.last_handoff_tick = Some(Instant::now());
+            }
+        }
         self.record_active_contacts(&branch);
         Ok(self.build_pose_frame())
     }
@@ -1749,10 +1887,12 @@ impl StudioSession {
                     entity: Some(ent.clone()),
                     payload: ev_payload,
                 };
+                let mut step_evs = self.drain_control_transitions(&active, head_step);
+                step_evs.push(tl_ev);
                 if let Some(mut k) = self.kernels.remove(&active) {
                     if self
                         .store
-                        .advance_branch(&active, 1, vec![tl_ev], &mut k)
+                        .advance_branch(&active, 1, step_evs, &mut k)
                         .is_ok()
                     {
                         self.branch_step_cursor
@@ -1896,10 +2036,12 @@ impl StudioSession {
                         entity: Some(ent.clone()),
                         payload: InterventionPayload::SetPose { pos, quat: quat_mj },
                     };
+                    let mut step_evs = self.drain_control_transitions(&active, head_step);
+                    step_evs.push(tl_ev);
                     if let Some(mut k) = self.kernels.remove(&active) {
                         if self
                             .store
-                            .advance_branch(&active, 1, vec![tl_ev], &mut k)
+                            .advance_branch(&active, 1, step_evs, &mut k)
                             .is_ok()
                         {
                             self.branch_step_cursor
@@ -1967,10 +2109,12 @@ impl StudioSession {
                         entity: Some(ent.clone()),
                         payload: ip,
                     };
+                    let mut step_evs = self.drain_control_transitions(&active, head_step);
+                    step_evs.push(tl_ev);
                     if let Some(mut k) = self.kernels.remove(&active) {
                         if self
                             .store
-                            .advance_branch(&active, 1, vec![tl_ev], &mut k)
+                            .advance_branch(&active, 1, step_evs, &mut k)
                             .is_ok()
                         {
                             self.branch_step_cursor

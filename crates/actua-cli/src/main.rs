@@ -20,8 +20,10 @@ use actua_mj::{DragIkConfig, DragIkTarget, MuJoCoKernel};
 use actua_render::{render_four_view_sheet, render_four_views, RgbdCamera, RgbdRenderer};
 use actua_server::{encode_base64, spawn_server, StudioSession};
 use actua_timeline::{
-    collect_dsl_vfs_assets, record_actuabundle, replay_and_verify_bundle, ActorKind, ActuaBundle,
-    InterventionEvent, InterventionKind, InterventionPayload, TimelineStore,
+    collect_dsl_vfs_assets, export_lerobot_v2, export_rlds, is_human_intervention_state,
+    record_actuabundle, record_dataset_episode, replay_and_verify_bundle, ActorKind, ActuaBundle,
+    DatasetCameraSpec, DatasetEpisode, DatasetStep, InterventionEvent, InterventionKind,
+    InterventionPayload, TimelineStore,
 };
 use serde_json::{json, Value};
 use std::env;
@@ -73,7 +75,7 @@ fn print_usage() {
            actua lint [--strict|--no-strict] [--json] [--format <json|text>] <file.actua>\n  \
            actua run [<file.actua> | --scene <file.actua> | --bundle <file.actuabundle>] [--log <events.json>] [--seed <n>] [--steps <n>] [--duration <sec> | --duration-s <sec>] [--summary] [--json] [--format <json|text>] [--render <dir>] [--export <path>] [--determinism-runs <n>]\n  \
            actua replay [<file.actua> | --scene <file.actua> | --bundle <file.actuabundle>] [--log <events.json>] [--seed <n>] [--steps <n>] [--duration-s <sec>] [--format <json|text>]\n  \
-           actua export [<file.actua> | --scene <file.actua>] [--log <events.json>] [--seed <n>] [--steps <n>] [--duration-s <sec>] [--adversarial-demo] --format actuabundle --out <path.actuabundle>\n  \
+           actua export [<file.actua> | --scene <file.actua> | --bundle <file.actuabundle>] [--rollout <rollout.json>] [--log <events.json>] [--seed <n>] [--steps <n>] [--duration-s <sec>] [--adversarial-demo] [--simulate-handoff] [--include-cameras] --format <actuabundle|lerobot|rlds> (--out <path> | --output <path>) [--format-output <json|text>]\n  \
            actua serve <file.actua> [--host 127.0.0.1] [--port 7310] [--root <dir>]\n  \
            actua mcp [--root <dir>]...\n  \
            actua bridge <file.actua> [--uds <sock>] [--tcp <host:port>] [--clock lockstep|paced] [--hz <rate>] [--depth-format Depth16|Depth32Float] [--record-log <path>] [--max-connections <n>]\n  \
@@ -1921,6 +1923,8 @@ fn run_offline_bundle_replay(
 
 fn cmd_export(args: &[String]) -> ExitCode {
     let mut scene_file: Option<String> = None;
+    let mut bundle_file: Option<String> = None;
+    let mut rollout_file: Option<String> = None;
     let mut log_file: Option<String> = None;
     let mut seed_override: Option<u64> = None;
     let mut steps_override: Option<u64> = None;
@@ -1928,6 +1932,8 @@ fn cmd_export(args: &[String]) -> ExitCode {
     let mut format_str = "actuabundle".to_string();
     let mut out_path: Option<PathBuf> = None;
     let mut adversarial_demo = false;
+    let mut simulate_handoff = false;
+    let mut include_cameras = false;
     let mut out_fmt = OutputFormat::Json;
 
     let mut i = 0;
@@ -1935,7 +1941,7 @@ fn cmd_export(args: &[String]) -> ExitCode {
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "usage: actua export [<file.actua> | --scene <file.actua>] [--log <events.json>] [--seed <n>] [--steps <n>] [--duration-s <sec>] [--adversarial-demo] --format actuabundle --out <path.actuabundle>"
+                    "usage: actua export [<file.actua> | --scene <file.actua> | --bundle <file.actuabundle>] [--rollout <rollout.json>] [--log <events.json>] [--seed <n>] [--steps <n>] [--duration-s <sec>] [--adversarial-demo] [--simulate-handoff] [--include-cameras] --format <actuabundle|lerobot|rlds> (--out <path> | --output <path>) [--format-output <json|text>]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -1945,6 +1951,22 @@ fn cmd_export(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
                 scene_file = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--bundle" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --bundle requires a path");
+                    return ExitCode::from(2);
+                }
+                bundle_file = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--rollout" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --rollout requires a rollout log JSON path");
+                    return ExitCode::from(2);
+                }
+                rollout_file = Some(args[i + 1].clone());
                 i += 2;
             }
             "--log" => {
@@ -1999,15 +2021,15 @@ fn cmd_export(args: &[String]) -> ExitCode {
             }
             "--format" => {
                 if i + 1 >= args.len() {
-                    eprintln!("error: --format requires 'actuabundle'");
+                    eprintln!("error: --format requires 'actuabundle', 'lerobot', or 'rlds'");
                     return ExitCode::from(2);
                 }
                 format_str = args[i + 1].to_ascii_lowercase();
                 i += 2;
             }
-            "--out" => {
+            "--out" | "--output" => {
                 if i + 1 >= args.len() {
-                    eprintln!("error: --out requires a file path");
+                    eprintln!("error: {} requires a file or directory path", args[i]);
                     return ExitCode::from(2);
                 }
                 out_path = Some(PathBuf::from(&args[i + 1]));
@@ -2017,12 +2039,38 @@ fn cmd_export(args: &[String]) -> ExitCode {
                 adversarial_demo = true;
                 i += 1;
             }
+            "--simulate-handoff" => {
+                simulate_handoff = true;
+                i += 1;
+            }
+            "--include-cameras" => {
+                include_cameras = true;
+                i += 1;
+            }
+            "--format-output" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --format-output requires 'json' or 'text'");
+                    return ExitCode::from(2);
+                }
+                match parse_format(&args[i + 1]) {
+                    Ok(f) => out_fmt = f,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
             "--text" => {
                 out_fmt = OutputFormat::Text;
                 i += 1;
             }
-            a if !a.starts_with('-') && scene_file.is_none() => {
-                scene_file = Some(a.to_string());
+            a if !a.starts_with('-') && scene_file.is_none() && bundle_file.is_none() => {
+                if a.ends_with(".actuabundle") {
+                    bundle_file = Some(a.to_string());
+                } else {
+                    scene_file = Some(a.to_string());
+                }
                 i += 1;
             }
             other => {
@@ -2032,26 +2080,105 @@ fn cmd_export(args: &[String]) -> ExitCode {
         }
     }
 
-    let (Some(scene_path), Some(out_path)) = (scene_file, out_path) else {
+    let Some(out_path) = out_path else {
         eprintln!(
-            "usage: actua export [<file.actua> | --scene <file.actua>] [--log <events.json>] [--seed <n>] [--steps <n>] [--adversarial-demo] --format actuabundle --out <path.actuabundle>"
+            "usage: actua export [<file.actua> | --scene <file.actua> | --bundle <file.actuabundle>] --format <actuabundle|lerobot|rlds> --out <path>"
         );
         return ExitCode::from(2);
     };
-    if format_str != "actuabundle" {
+    if scene_file.is_none() && bundle_file.is_none() {
         eprintln!(
-            "error: unsupported export format '{format_str}' in M3 PR 1 (supported: 'actuabundle'; LeRobot/RLDS coming in M3 PR 2)"
+            "error: export requires a scene (<file.actua> / --scene) or --bundle <file.actuabundle>"
+        );
+        return ExitCode::from(2);
+    }
+    if !matches!(format_str.as_str(), "actuabundle" | "lerobot" | "rlds") {
+        eprintln!(
+            "error: unsupported export format '{format_str}' (supported: 'actuabundle', 'lerobot', 'rlds')"
         );
         return ExitCode::from(2);
     }
 
-    let (src, scene) = match compile_from_file(Path::new(&scene_path), seed_override) {
-        Ok(x) => x,
-        Err(e) => {
-            eprintln!("export compile error: {e}");
+    let mut interventions: Vec<InterventionEvent> = Vec::new();
+    let mut bundle_steps_opt: Option<u64> = None;
+    let mut bundle_control_period_opt: Option<u64> = None;
+    let mut temp_guard: Option<TempDirGuard> = None;
+
+    let (src, scene, scene_name, asset_roots) = if let Some(ref bpath) = bundle_file {
+        let bundle = match ActuaBundle::load_from_path(Path::new(bpath)) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("export bundle load error: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        let tmp_dir = env::temp_dir().join(format!(
+            "actua_export_bundle_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        if let Err(e) = fs::create_dir_all(&tmp_dir) {
+            eprintln!("export temp dir error: {e}");
             return ExitCode::from(1);
         }
+        if let Err(e) = bundle.materialize_vfs_assets(&tmp_dir) {
+            eprintln!("export bundle vfs error: {e}");
+            return ExitCode::from(1);
+        }
+        let canon_tmp = fs::canonicalize(&tmp_dir).unwrap_or_else(|_| tmp_dir.clone());
+        let opts = CompileOptions {
+            seed_override: Some(seed_override.unwrap_or(bundle.seed)),
+            base_dir: Some(tmp_dir.clone()),
+            cache_dir: Some(tmp_dir.join(".actua-cache")),
+            sandbox_roots: vec![canon_tmp],
+            load_meshes: true,
+            ..Default::default()
+        };
+        let compiled = match compile_dsl(&bundle.dsl_source, &opts) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("export bundle compile error: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        interventions.extend(bundle.intervention_log);
+        bundle_steps_opt = Some(bundle.steps);
+        bundle_control_period_opt = Some(bundle.control_period_steps);
+        let roots = vec![tmp_dir.clone()];
+        temp_guard = Some(TempDirGuard(tmp_dir));
+        (bundle.dsl_source, compiled, bundle.scene_name, roots)
+    } else {
+        let scene_path = scene_file.as_deref().unwrap_or("");
+        let (src, scene) = match compile_from_file(Path::new(scene_path), seed_override) {
+            Ok(x) => x,
+            Err(e) => {
+                eprintln!("export compile error: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        let roots: Vec<PathBuf> = Path::new(scene_path)
+            .parent()
+            .map(|p| {
+                if p.as_os_str().is_empty() {
+                    PathBuf::from(".")
+                } else {
+                    p.to_path_buf()
+                }
+            })
+            .into_iter()
+            .collect();
+        let sname = Path::new(scene_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("actua_scene")
+            .to_string();
+        (src, scene, sname, roots)
     };
+    let _keep_tmp = temp_guard;
+
     let mut kernel = match MuJoCoKernel::from_scene(&scene) {
         Ok(k) => k,
         Err(e) => {
@@ -2063,11 +2190,12 @@ fn cmd_export(args: &[String]) -> ExitCode {
         s
     } else if let Some(dur) = duration_s {
         (dur / kernel.dt()).round().max(1.0) as u64
+    } else if let Some(bs) = bundle_steps_opt {
+        bs.max(1)
     } else {
         200
     };
 
-    let mut interventions: Vec<InterventionEvent> = Vec::new();
     if let Some(ref lpath) = log_file {
         let raw = match fs::read_to_string(lpath) {
             Ok(s) => s,
@@ -2119,52 +2247,167 @@ fn cmd_export(args: &[String]) -> ExitCode {
         }
     }
 
-    let search_roots: Vec<PathBuf> = Path::new(&scene_path)
-        .parent()
-        .map(|p| {
-            if p.as_os_str().is_empty() {
-                PathBuf::from(".")
-            } else {
-                p.to_path_buf()
+    if format_str == "actuabundle" {
+        let vfs_assets = match collect_dsl_vfs_assets(&src, &asset_roots) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("export vfs asset error: {e}");
+                return ExitCode::from(1);
             }
-        })
-        .into_iter()
-        .collect();
-    let vfs_assets = match collect_dsl_vfs_assets(&src, &search_roots) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("export vfs asset error: {e}");
-            return ExitCode::from(1);
-        }
-    };
-    let scene_name = Path::new(&scene_path)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("actua_scene")
-        .to_string();
+        };
+        let bundle = match record_actuabundle(
+            scene_name,
+            "main".to_string(),
+            src,
+            &scene,
+            vfs_assets,
+            scene.world.seed,
+            steps,
+            &interventions,
+            &mut kernel,
+            None,
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("export record error: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        let bytes = match bundle.save_to_path(&out_path) {
+            Ok(n) => n,
+            Err(e) => {
+                eprintln!("export write error: {e}");
+                return ExitCode::from(1);
+            }
+        };
 
-    let bundle = match record_actuabundle(
-        scene_name,
-        "main".to_string(),
-        src,
-        &scene,
-        vfs_assets,
-        scene.world.seed,
-        steps,
-        &interventions,
-        &mut kernel,
-        None,
-    ) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("export record error: {e}");
-            return ExitCode::from(1);
+        if out_fmt == OutputFormat::Json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "format": "actuabundle",
+                    "format_version": bundle.format_version,
+                    "out": out_path.display().to_string(),
+                    "bytes": bytes,
+                    "steps": bundle.steps,
+                    "seed": bundle.seed,
+                    "interventions": bundle.intervention_log.len(),
+                    "vfs_assets": bundle.vfs_assets.len(),
+                    "state_sha256": bundle.state_sha256,
+                    "trajectory_sha256": bundle.trajectory_sha256,
+                    "step_digests": bundle.step_records,
+                }))
+                .unwrap()
+            );
+        } else {
+            println!(
+                "actua export OK: {} ({} bytes, steps={}, trajectory_sha256={})",
+                out_path.display(),
+                bytes,
+                bundle.steps,
+                &bundle.trajectory_sha256[..16.min(bundle.trajectory_sha256.len())]
+            );
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let episode = if let Some(ref rpath) = rollout_file {
+        let log = match load_rollout_log(Path::new(rpath)) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("export rollout read error: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        match build_episode_from_rollout(&scene_name, &scene, &log, include_cameras) {
+            Ok(ep) => ep,
+            Err(e) => {
+                eprintln!("export rollout replay error: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    } else if simulate_handoff {
+        let control_steps = (steps / 10).max(80);
+        let log = match record_rollout(
+            &src,
+            &scene,
+            None,
+            control_steps,
+            seed_override.unwrap_or(scene.world.seed),
+            16,
+            true,
+        ) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("export simulate-handoff error: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        match build_episode_from_rollout(&scene_name, &scene, &log, include_cameras) {
+            Ok(ep) => ep,
+            Err(e) => {
+                eprintln!("export simulate-handoff replay error: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        let dt_s = kernel.dt();
+        let period = bundle_control_period_opt.unwrap_or_else(|| {
+            scene
+                .world
+                .control_rate_hz
+                .map(|hz| ((1.0 / hz.max(1.0)) / dt_s).round().max(1.0) as u64)
+                .unwrap_or(10)
+                .max(1)
+        });
+        let mut renderer = include_cameras.then(RgbdRenderer::new);
+        let mut render_cb = |k: &dyn SimKernel, _frame_idx: u64| {
+            let mut out = std::collections::BTreeMap::new();
+            if let Some(ref mut r) = renderer {
+                let snap = k.render_snapshot();
+                for ext in &snap.cameras {
+                    let mut cam = RgbdCamera::from_extrinsics(ext);
+                    cam.render_seg = false;
+                    let frame = r.render_rgbd(&snap, &cam);
+                    out.insert(ext.name.clone(), frame.to_rgb_png());
+                }
+            }
+            out
+        };
+        let cb_opt = if include_cameras {
+            Some(&mut render_cb as actua_timeline::CameraFrameRenderer<'_>)
+        } else {
+            None
+        };
+        match record_dataset_episode(
+            &scene_name,
+            format!("actua task: {scene_name}"),
+            &scene,
+            scene.world.seed,
+            steps,
+            period,
+            &interventions,
+            &mut kernel,
+            cb_opt,
+        ) {
+            Ok(ep) => ep,
+            Err(e) => {
+                eprintln!("export dataset record error: {e}");
+                return ExitCode::from(1);
+            }
         }
     };
-    let bytes = match bundle.save_to_path(&out_path) {
-        Ok(n) => n,
+
+    let rep = match format_str.as_str() {
+        "lerobot" => export_lerobot_v2(&out_path, &episode, include_cameras),
+        "rlds" => export_rlds(&out_path, &episode, include_cameras),
+        _ => unreachable!(),
+    };
+    let rep = match rep {
+        Ok(r) => r,
         Err(e) => {
-            eprintln!("export write error: {e}");
+            eprintln!("export {format_str} error: {e}");
             return ExitCode::from(1);
         }
     };
@@ -2174,30 +2417,173 @@ fn cmd_export(args: &[String]) -> ExitCode {
             "{}",
             serde_json::to_string_pretty(&json!({
                 "ok": true,
-                "format": "actuabundle",
-                "format_version": bundle.format_version,
-                "out": out_path.display().to_string(),
-                "bytes": bytes,
-                "steps": bundle.steps,
-                "seed": bundle.seed,
-                "interventions": bundle.intervention_log.len(),
-                "vfs_assets": bundle.vfs_assets.len(),
-                "state_sha256": bundle.state_sha256,
-                "trajectory_sha256": bundle.trajectory_sha256,
-                "step_digests": bundle.step_records,
+                "format": rep.format,
+                "output_dir": rep.output_dir,
+                "episode_steps": rep.episode_steps,
+                "human_intervention_steps": rep.human_intervention_steps,
+                "files_written": rep.files_written,
+                "total_bytes": rep.total_bytes,
+                "cameras_included": rep.cameras_included,
+                "sha256": rep.sha256,
             }))
             .unwrap()
         );
     } else {
         println!(
-            "actua export OK: {} ({} bytes, steps={}, trajectory_sha256={})",
-            out_path.display(),
-            bytes,
-            bundle.steps,
-            &bundle.trajectory_sha256[..16.min(bundle.trajectory_sha256.len())]
+            "actua export {} OK: {} (steps={}, human_steps={}, files={}, sha256={})",
+            rep.format,
+            rep.output_dir,
+            rep.episode_steps,
+            rep.human_intervention_steps,
+            rep.files_written,
+            &rep.sha256[..16.min(rep.sha256.len())]
         );
     }
     ExitCode::SUCCESS
+}
+
+fn build_episode_from_rollout(
+    scene_name: &str,
+    scene: &SceneSpec,
+    log: &actua_bridge::RolloutLog,
+    include_cameras: bool,
+) -> Result<DatasetEpisode, String> {
+    let mut kernel = MuJoCoKernel::from_scene(scene).map_err(|e| e.to_string())?;
+    let act_map = actua_bridge::RobotActuatorMap::from_scene_and_kernel(scene, &kernel)
+        .with_mujoco_fast_indices(&kernel);
+    let dt_s = kernel.dt();
+    let period = log.control_period_steps.max(1);
+    let fps = (1.0 / (dt_s * period as f64)).max(1.0);
+
+    let (robot_type, arm_joints, ee_site) =
+        if let Some(r_ent) = scene.entities.iter().find(|e| e.robot.is_some()) {
+            let rspec = r_ent.robot.as_ref().unwrap();
+            let joints: Vec<String> = rspec
+                .joint_groups
+                .get("arm")
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|j| format!("{}.{j}", r_ent.name))
+                .collect();
+            let site = Some(format!(
+                "{}.{}",
+                r_ent.name,
+                rspec.ee_site.as_deref().unwrap_or("ee")
+            ));
+            (r_ent.name.clone(), joints, site)
+        } else {
+            ("actua_arm6".to_string(), Vec::new(), None)
+        };
+
+    let mut cameras: Vec<DatasetCameraSpec> = scene
+        .entities
+        .iter()
+        .filter_map(|e| {
+            e.camera.as_ref().map(|c| DatasetCameraSpec {
+                name: e.name.clone(),
+                width: c.res[0].max(1),
+                height: c.res[1].max(1),
+            })
+        })
+        .collect();
+    if cameras.is_empty() {
+        cameras.push(DatasetCameraSpec {
+            name: "cam_wrist".to_string(),
+            width: 224,
+            height: 224,
+        });
+    }
+
+    let mut renderer = include_cameras.then(RgbdRenderer::new);
+    let total = log.events.len();
+    let mut steps_out = Vec::with_capacity(total);
+
+    for (idx, ev) in log.events.iter().enumerate() {
+        act_map.apply_controls_direct(&mut kernel, &ev.q_target, ev.gripper_target);
+        if let (Some(ref ent), Some(force)) = (&ev.human_drag_entity, ev.human_drag_force) {
+            if let Some(bh) = kernel.resolve_body(ent) {
+                let _ = kernel.apply_perturbation(&Perturbation::ApplyWrench {
+                    body: bh,
+                    force,
+                    torque: [0.0; 3],
+                });
+            }
+        }
+        kernel.step_n(period).map_err(|e| e.to_string())?;
+        if let Some(ref ent) = ev.human_drag_entity {
+            if let Some(bh) = kernel.resolve_body(ent) {
+                let _ = kernel.apply_perturbation(&Perturbation::ClearWrench { body: bh });
+            }
+        }
+
+        let jstates = kernel.joint_states();
+        let mut obs_state = Vec::with_capacity(arm_joints.len() * 2);
+        let mut qvel = Vec::with_capacity(arm_joints.len());
+        for jn in &arm_joints {
+            if let Some(js) = jstates.iter().find(|j| &j.name == jn) {
+                obs_state.push(if js.qpos.is_finite() { js.qpos } else { 0.0 });
+                qvel.push(if js.qvel.is_finite() { js.qvel } else { 0.0 });
+            } else {
+                obs_state.push(0.0);
+                qvel.push(0.0);
+            }
+        }
+        obs_state.extend(qvel);
+        if obs_state.is_empty() {
+            obs_state = kernel.qpos();
+        }
+        let (ee_pos, ee_quat) = ee_site
+            .as_deref()
+            .and_then(|s| kernel.site_state(s))
+            .map(|st| (st.pos, st.quat))
+            .unwrap_or(([0.0; 3], [1.0, 0.0, 0.0, 0.0]));
+
+        let mut action = ev.q_target.clone();
+        action.push(ev.gripper_target);
+
+        let mut camera_pngs = std::collections::BTreeMap::new();
+        if let Some(ref mut r) = renderer {
+            let snap = kernel.render_snapshot();
+            for ext in &snap.cameras {
+                let mut cam = RgbdCamera::from_extrinsics(ext);
+                cam.render_seg = false;
+                let frame = r.render_rgbd(&snap, &cam);
+                camera_pngs.insert(ext.name.clone(), frame.to_rgb_png());
+            }
+        }
+
+        let is_human = ev.is_human_intervention || is_human_intervention_state(&ev.control_state);
+        let is_last = idx + 1 == total;
+        steps_out.push(DatasetStep {
+            frame_index: idx as u64,
+            sim_step: ev.sim_step_before + period,
+            timestamp_s: ((idx as f64) / fps * 1_000_000.0).round() / 1_000_000.0,
+            observation_state: obs_state,
+            ee_pos,
+            ee_quat_wxyz: ee_quat,
+            action,
+            reward: if is_last { 1.0 } else { 0.0 },
+            discount: if is_last { 0.0 } else { 1.0 },
+            is_first: idx == 0,
+            is_last,
+            is_terminal: is_last,
+            is_human_intervention: is_human,
+            control_state: ev.control_state.clone(),
+            camera_pngs,
+        });
+    }
+
+    Ok(DatasetEpisode {
+        dataset_name: scene_name.to_string(),
+        robot_type,
+        task_description: format!("actua embodied demonstration: {scene_name}"),
+        fps,
+        seed: log.seed,
+        provenance: kernel.provenance(),
+        cameras,
+        steps: steps_out,
+    })
 }
 
 fn run_takeover_trace_rollout(

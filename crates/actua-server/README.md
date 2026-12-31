@@ -42,4 +42,4 @@ Local HTTP + WebSocket simulation server backing **Actua Web Studio** (`apps/stu
 10. `joint_telemetry_frame` (v0.2.0)
 11. `policy_status` (v0.2.0)
 12. **`human_diff_ready`** (v0.3.0): `{ type: "human_diff_ready", diff_id, intervention_kind, entity, step_range: [start, end], delta_summary, metric_deltas, token_estimate, cause_summary }` — structured `< 300`-token semantic causal diff emitted on `send_diff`
-13. **`export_result`** (v0.3.0): `{ type: "export_result", format: "actuabundle" | "lerobot" | "rlds", ok, output_path, episode_steps, human_intervention_steps, sha256, error? }` — result of sandboxed `export_dataset` request (`.actuabundle` live in M3 PR 1; LeRobot/RLDS return clean `ok: false` until M3 PR 2)
+13. **`export_result`** (v0.3.0): `{ type: "export_result", format: "actuabundle" | "lerobot" | "rlds", ok, output_path, episode_steps, human_intervention_steps, sha256, error? }` — result of sandboxed `export_dataset` request (all 3 formats: `.actuabundle` ZIP, LeRobot v2 Parquet, and RLDS live in M3 PR 2)

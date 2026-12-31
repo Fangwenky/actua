@@ -253,8 +253,9 @@ fn m3_bridge_shadow_observe_takeover_and_200ms_smoothstep_handoff_with_reset_chu
         stats.reset_action_chunk_count
     );
 
-    // 4. Verify rollout log persisted `is_human_intervention = true` on HUMAN_TAKEOVER steps
-    //    and NEVER applied the shadowed +1.2 rad policy target!
+    // 4. Verify rollout log persisted `is_human_intervention = true` on BOTH
+    //    HUMAN_TAKEOVER and HANDOFF_BLENDING steps, and NEVER applied the shadowed
+    //    +1.2 rad policy target during HUMAN_TAKEOVER!
     let log = load_rollout_log(&log_path).expect("rollout log saved");
     let human_events: Vec<_> = log
         .events
@@ -266,13 +267,31 @@ fn m3_bridge_shadow_observe_takeover_and_200ms_smoothstep_handoff_with_reset_chu
         "expected >= 5 logged human intervention steps, got {}",
         human_events.len()
     );
+    let mut saw_takeover = false;
+    let mut saw_blending = false;
     for he in &human_events {
-        assert_eq!(he.control_state, "HUMAN_TAKEOVER");
         assert!(
-            (he.q_target[0] - 1.2).abs() > 0.5,
-            "shadowed policy target (1.2 rad) must NEVER leak onto actuators during HUMAN_TAKEOVER!"
+            matches!(
+                he.control_state.as_str(),
+                "HUMAN_TAKEOVER" | "HANDOFF_BLENDING"
+            ),
+            "unexpected control_state '{}' flagged as is_human_intervention",
+            he.control_state
         );
+        if he.control_state == "HUMAN_TAKEOVER" {
+            saw_takeover = true;
+            assert!(
+                (he.q_target[0] - 1.2).abs() > 0.5,
+                "shadowed policy target (1.2 rad) must NEVER leak onto actuators during HUMAN_TAKEOVER!"
+            );
+        } else if he.control_state == "HANDOFF_BLENDING" {
+            saw_blending = true;
+        }
     }
+    assert!(
+        saw_takeover && saw_blending,
+        "expected both HUMAN_TAKEOVER and HANDOFF_BLENDING tagged is_human_intervention"
+    );
     assert!(
         max_delta_qvel_handoff.is_finite() && max_delta_qvel_handoff < 1.0,
         "handoff velocity delta must remain bounded and finite (got {max_delta_qvel_handoff})"

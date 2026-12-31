@@ -225,16 +225,23 @@ async fn ws_studio_handshake_stream_perturb_fork_and_200ms_handoff() {
     ))
     .await
     .unwrap();
-    match recv_msg(&mut ws).await {
-        ServerToClientMessage::ControlStateChange {
-            new_state,
-            reset_action_chunk,
-            ..
-        } => {
-            assert_eq!(new_state, ControlState::HumanTakeover);
-            assert!(reset_action_chunk);
+    loop {
+        match recv_msg(&mut ws).await {
+            ServerToClientMessage::ControlStateChange {
+                new_state: ControlState::PolicyAutonomous,
+                ..
+            } => continue,
+            ServerToClientMessage::ControlStateChange {
+                new_state,
+                reset_action_chunk,
+                ..
+            } => {
+                assert_eq!(new_state, ControlState::HumanTakeover);
+                assert!(reset_action_chunk);
+                break;
+            }
+            other => panic!("expected HUMAN_TAKEOVER state change, got {other:?}"),
         }
-        other => panic!("expected HUMAN_TAKEOVER state change, got {other:?}"),
     }
     let _ = recv_msg(&mut ws).await; // event_appended
 
@@ -1253,7 +1260,7 @@ async fn ws_0_3_0_spring_drag_ik_takeover_human_diff_and_sandboxed_export() {
         other => panic!("expected ExportResult(actuabundle), got {other:?}"),
     }
 
-    // 6b. lerobot -> clean ok=false until M3 PR 2
+    // 6b. lerobot (with include_cameras=true) -> ok=true with LeRobot v2 Parquet + aligned PNGs
     let exp_lerobot = json!({
         "type": "export_dataset",
         "format": "lerobot",
@@ -1265,16 +1272,69 @@ async fn ws_0_3_0_spring_drag_ik_takeover_human_diff_and_sandboxed_export() {
         .unwrap();
     match recv_msg(&mut ws).await {
         ServerToClientMessage::ExportResult {
-            format, ok, error, ..
+            format,
+            ok,
+            output_path,
+            episode_steps,
+            human_intervention_steps,
+            sha256,
+            error,
         } => {
             assert_eq!(format, actua_server::DatasetExportFormat::Lerobot);
-            assert!(!ok);
-            assert!(error.unwrap_or_default().contains("M3 PR 2"));
+            assert!(ok, "export_dataset lerobot failed: {error:?}");
+            assert!(!output_path.is_empty());
+            assert!(episode_steps > 0);
+            assert!(human_intervention_steps > 0);
+            assert_eq!(sha256.len(), 64);
+            assert!(error.is_none());
+            let lr_root = std::path::Path::new(&output_path);
+            assert!(lr_root.join("meta/info.json").exists());
+            assert!(lr_root.join("meta/episodes.jsonl").exists());
+            assert!(lr_root.join("meta/tasks.jsonl").exists());
+            assert!(lr_root
+                .join("data/chunk-000/episode_000000.parquet")
+                .exists());
+            assert!(lr_root
+                .join("images/observation.images.cam_wrist/episode_000000/frame_000000.png")
+                .exists());
         }
         other => panic!("expected ExportResult(lerobot), got {other:?}"),
     }
 
-    // 6c. unsafe branch_id ("../escape") -> rejected cleanly with ok=false
+    // 6c. rlds (with include_cameras=false) -> ok=true with RLDS manifest + JSONL episode
+    let exp_rlds = json!({
+        "type": "export_dataset",
+        "format": "rlds",
+        "branch_id": "main",
+        "include_cameras": false
+    });
+    ws.send(Message::Text(exp_rlds.to_string())).await.unwrap();
+    match recv_msg(&mut ws).await {
+        ServerToClientMessage::ExportResult {
+            format,
+            ok,
+            output_path,
+            episode_steps,
+            human_intervention_steps,
+            sha256,
+            error,
+        } => {
+            assert_eq!(format, actua_server::DatasetExportFormat::Rlds);
+            assert!(ok, "export_dataset rlds failed: {error:?}");
+            assert!(!output_path.is_empty());
+            assert!(episode_steps > 0);
+            assert!(human_intervention_steps > 0);
+            assert_eq!(sha256.len(), 64);
+            assert!(error.is_none());
+            let rlds_root = std::path::Path::new(&output_path);
+            assert!(rlds_root.join("dataset_info.json").exists());
+            assert!(rlds_root.join("features.json").exists());
+            assert!(rlds_root.join("episodes/episode_000000.jsonl").exists());
+        }
+        other => panic!("expected ExportResult(rlds), got {other:?}"),
+    }
+
+    // 6d. unsafe branch_id ("../escape") -> rejected cleanly with ok=false
     let exp_bad = json!({
         "type": "export_dataset",
         "format": "actuabundle",
@@ -1466,4 +1526,387 @@ box_a = box(0.2m, 0.2m, 0.2m) | mass(1.0 kg) | mat("wood") | on(floor.top, at=(0
     );
 
     server.shutdown();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn p0_1_ws_export_dataset_blocks_file_and_directory_dangling_symlinks_all_three_formats() {
+    use std::os::unix::fs::symlink;
+
+    let dsl = r#"
+world { gravity: -9.81 m/s^2, dt: 2ms, control_rate: 50Hz, seed: 42 }
+floor = plane() | mat("concrete")
+box_a = box(0.2m, 0.2m, 0.2m) | mass(1.0 kg) | mat("wood") | on(floor.top, at=(0, 0))
+"#;
+    let scene = compile_dsl(dsl, &CompileOptions::default()).unwrap();
+    let export_root =
+        std::env::temp_dir().join(format!("actua-p0-1-sandbox-root-{}", std::process::id()));
+    let outside_base =
+        std::env::temp_dir().join(format!("actua-p0-1-outside-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&export_root);
+    let _ = std::fs::remove_dir_all(&outside_base);
+    std::fs::create_dir_all(&export_root).unwrap();
+
+    let outside_file = outside_base.join("pwn_bundle.actuabundle");
+    let outside_lr_dir = outside_base.join("pwn_lerobot");
+    let outside_rlds_dir = outside_base.join("pwn_rlds");
+
+    // Plant both a file dangling symlink and directory dangling symlinks inside --root!
+    symlink(&outside_file, export_root.join("dangling_file.actuabundle")).unwrap();
+    symlink(&outside_lr_dir, export_root.join("dangling_lr_dir")).unwrap();
+    symlink(&outside_rlds_dir, export_root.join("dangling_rlds_dir")).unwrap();
+
+    let session = StudioSession::from_scene("p0_1_test", "P0-1 Test", dsl.to_string(), scene)
+        .unwrap()
+        .with_export_root(export_root.clone());
+    let server = spawn_server("127.0.0.1:0", session).await.unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(server.ws_url())
+        .await
+        .unwrap();
+
+    ws.send(Message::Text(
+        serde_json::to_string(&ClientToServerMessage::ClientHello {
+            client_id: "p0_1_client".into(),
+            protocol_ver: "0.3.0".into(),
+            capabilities: ClientCapabilities {
+                supports_handoff_blending: true,
+                default_handoff_blend_ms: 200,
+                supports_human_perturb: true,
+                supports_drag_ik: Some(true),
+                supports_dataset_export: Some(true),
+            },
+        })
+        .unwrap(),
+    ))
+    .await
+    .unwrap();
+    for _ in 0..4 {
+        let _ = recv_msg(&mut ws).await;
+    }
+
+    let attacks = [
+        ("actuabundle", "dangling_file.actuabundle"),
+        ("lerobot", "dangling_lr_dir"),
+        ("rlds", "dangling_rlds_dir/nested_export"),
+    ];
+    for (fmt, out_rel) in attacks {
+        let req = json!({
+            "type": "export_dataset",
+            "format": fmt,
+            "branch_id": "main",
+            "include_cameras": false,
+            "out": out_rel
+        });
+        ws.send(Message::Text(req.to_string())).await.unwrap();
+        match recv_msg(&mut ws).await {
+            ServerToClientMessage::ExportResult { ok, error, .. } => {
+                assert!(
+                    !ok,
+                    "WS export_dataset({fmt}, out={out_rel}) MUST reject dangling symlink"
+                );
+                assert!(
+                    error.as_deref().unwrap_or("").contains("symlink"),
+                    "expected symlink error for {fmt}, got {error:?}"
+                );
+            }
+            other => panic!("expected ExportResult(error) for {fmt}, got {other:?}"),
+        }
+    }
+
+    assert!(
+        !outside_base.exists()
+            && !outside_file.exists()
+            && !outside_lr_dir.exists()
+            && !outside_rlds_dir.exists(),
+        "ZERO files or directories may be created outside --root sandbox!"
+    );
+
+    server.shutdown();
+    let _ = std::fs::remove_dir_all(&export_root);
+    let _ = std::fs::remove_dir_all(&outside_base);
+}
+
+#[tokio::test]
+async fn p1_1_ws_export_preserves_multi_frame_human_takeover_and_200ms_handoff_blending_masks() {
+    let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let examples_dir = repo_root.join("examples");
+    let sc_path = examples_dir.join("scenario_c_grasp.actua");
+    let src = std::fs::read_to_string(&sc_path).unwrap();
+    let opts = CompileOptions {
+        base_dir: Some(examples_dir.clone()),
+        cache_dir: Some(std::env::temp_dir().join("actua-server-p1-1-cache")),
+        sandbox_roots: vec![std::fs::canonicalize(&examples_dir).unwrap()],
+        load_meshes: true,
+        ..Default::default()
+    };
+    let scene = compile_dsl(&src, &opts).unwrap();
+
+    let export_dir =
+        std::env::temp_dir().join(format!("actua-server-p1-1-export-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&export_dir);
+    std::fs::create_dir_all(&export_dir).unwrap();
+
+    let session = StudioSession::from_scene("p1_1_scene", "P1-1 Scenario C", src, scene)
+        .unwrap()
+        .with_export_root(export_dir.clone())
+        .with_asset_search_roots(vec![examples_dir]);
+    let server = spawn_server("127.0.0.1:0", session).await.unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(server.ws_url())
+        .await
+        .unwrap();
+
+    ws.send(Message::Text(
+        serde_json::to_string(&ClientToServerMessage::ClientHello {
+            client_id: "p1_1_client".into(),
+            protocol_ver: "0.3.0".into(),
+            capabilities: ClientCapabilities {
+                supports_handoff_blending: true,
+                default_handoff_blend_ms: 200,
+                supports_human_perturb: true,
+                supports_drag_ik: Some(true),
+                supports_dataset_export: Some(true),
+            },
+        })
+        .unwrap(),
+    ))
+    .await
+    .unwrap();
+    for _ in 0..10 {
+        let _ = recv_msg(&mut ws).await;
+    }
+
+    // Helper: step forward N sim steps and drain until the resulting PoseFrame arrives.
+    async fn step_forward(
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        sim_steps: u64,
+    ) {
+        ws.send(Message::Text(
+            serde_json::to_string(&ClientToServerMessage::PlaybackCmd {
+                action: PlaybackAction::StepForward,
+                branch_id: "main".into(),
+                step: Some(sim_steps),
+                time_s: None,
+                speed: None,
+            })
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+        // Wait for PoseFrame + embodied stream frames (drain until PolicyStatusFrame)
+        loop {
+            if matches!(
+                recv_msg(ws).await,
+                ServerToClientMessage::PolicyStatus { .. }
+            ) {
+                break;
+            }
+        }
+    }
+
+    // 1. 20 autonomous control frames (200 sim steps at dt=2ms, 50Hz => period=10)
+    step_forward(&mut ws, 200).await;
+
+    // 2. Engage HUMAN_TAKEOVER -> run 15 takeover control frames (150 sim steps)
+    ws.send(Message::Text(
+        serde_json::to_string(&ClientToServerMessage::InterveneCmd {
+            action: ClientInterveneAction::TakeoverStart,
+            branch: "main".into(),
+            target_branch: None,
+            at_step: 200,
+            entity: Some("arm".into()),
+            actor: "human:teleop_ik".into(),
+            payload: None,
+        })
+        .unwrap(),
+    ))
+    .await
+    .unwrap();
+    loop {
+        if matches!(
+            recv_msg(&mut ws).await,
+            ServerToClientMessage::EventAppended { .. }
+        ) {
+            break;
+        }
+    }
+    // Drive 2 Drag-IK frames (20 steps) + 13 plain takeover frames (130 steps) = 15 HUMAN_TAKEOVER frames!
+    let ik_msg = json!({
+        "type": "drag_ik_target",
+        "target_pos": [0.22, 0.02, 0.90],
+        "target_quat": [0.0, 0.0, 0.0, 1.0],
+        "gripper_open": 0.4,
+        "max_linear_vel_m_s": 0.5,
+        "source": "mouse_gizmo",
+        "steps": 20
+    });
+    ws.send(Message::Text(ik_msg.to_string())).await.unwrap();
+    loop {
+        if matches!(
+            recv_msg(&mut ws).await,
+            ServerToClientMessage::JointTelemetryFrame { .. }
+        ) {
+            break;
+        }
+    }
+    step_forward(&mut ws, 130).await;
+
+    // 3. Trigger 200ms HANDOFF_BLENDING -> step 10 blending frames (100 sim steps = 200ms)
+    //    + 5 autonomous tail frames (50 sim steps) = 50 total frames!
+    ws.send(Message::Text(
+        serde_json::to_string(&ClientToServerMessage::InterveneCmd {
+            action: ClientInterveneAction::TakeoverHandoff,
+            branch: "main".into(),
+            target_branch: None,
+            at_step: 350,
+            entity: Some("arm".into()),
+            actor: "human:teleop_ik".into(),
+            payload: Some(json!({ "blend_duration_ms": 200 })),
+        })
+        .unwrap(),
+    ))
+    .await
+    .unwrap();
+    loop {
+        if matches!(
+            recv_msg(&mut ws).await,
+            ServerToClientMessage::TimelineSync { .. }
+        ) {
+            break;
+        }
+    }
+    // Step 100 sim steps (200ms HANDOFF_BLENDING) + 50 sim steps (POLICY_AUTONOMOUS tail)
+    step_forward(&mut ws, 100).await;
+    step_forward(&mut ws, 50).await;
+
+    // 4. Export BOTH LeRobot v2 and RLDS via live WS `export_dataset`
+    ws.send(Message::Text(
+        json!({
+            "type": "export_dataset",
+            "format": "lerobot",
+            "branch_id": "main",
+            "include_cameras": false
+        })
+        .to_string(),
+    ))
+    .await
+    .unwrap();
+    let lr_out_path = loop {
+        if let ServerToClientMessage::ExportResult {
+            format,
+            ok,
+            output_path,
+            episode_steps,
+            human_intervention_steps,
+            error,
+            ..
+        } = recv_msg(&mut ws).await
+        {
+            assert_eq!(format, actua_server::DatasetExportFormat::Lerobot);
+            assert!(ok, "lerobot export failed: {error:?}");
+            assert_eq!(episode_steps, 50, "expected 50 total control frames");
+            assert_eq!(
+                human_intervention_steps, 25,
+                "expected 15 HUMAN_TAKEOVER + 10 HANDOFF_BLENDING = 25 human_intervention_steps"
+            );
+            break output_path;
+        }
+    };
+    let pq_bytes = std::fs::read(
+        std::path::Path::new(&lr_out_path).join("data/chunk-000/episode_000000.parquet"),
+    )
+    .expect("exported LeRobot Parquet readable");
+    assert_eq!(&pq_bytes[..4], b"PAR1");
+    assert_eq!(&pq_bytes[pq_bytes.len() - 4..], b"PAR1");
+    let pq_lossy = String::from_utf8_lossy(&pq_bytes);
+    assert!(pq_lossy.contains("HUMAN_TAKEOVER"));
+    assert!(pq_lossy.contains("HANDOFF_BLENDING"));
+    assert!(pq_lossy.contains("POLICY_AUTONOMOUS"));
+
+    ws.send(Message::Text(
+        json!({
+            "type": "export_dataset",
+            "format": "rlds",
+            "branch_id": "main",
+            "include_cameras": false
+        })
+        .to_string(),
+    ))
+    .await
+    .unwrap();
+    let rlds_out_path = loop {
+        if let ServerToClientMessage::ExportResult {
+            format,
+            ok,
+            output_path,
+            episode_steps,
+            human_intervention_steps,
+            error,
+            ..
+        } = recv_msg(&mut ws).await
+        {
+            assert_eq!(format, actua_server::DatasetExportFormat::Rlds);
+            assert!(ok, "rlds export failed: {error:?}");
+            assert_eq!(episode_steps, 50);
+            assert_eq!(human_intervention_steps, 25);
+            break output_path;
+        }
+    };
+
+    // Parse RLDS episode_000000.jsonl frame-by-frame to verify exact labels across all 50 frames!
+    let rlds_lines: Vec<serde_json::Value> = std::fs::read_to_string(
+        std::path::Path::new(&rlds_out_path).join("episodes/episode_000000.jsonl"),
+    )
+    .unwrap()
+    .lines()
+    .filter(|l| !l.trim().is_empty())
+    .map(|l| serde_json::from_str(l).unwrap())
+    .collect();
+    assert_eq!(rlds_lines.len(), 50);
+    for (idx, row) in rlds_lines.iter().enumerate() {
+        let cs = row["control_state"].as_str().unwrap();
+        let hi = row["is_human_intervention"].as_bool().unwrap();
+        if idx < 20 {
+            assert_eq!(cs, "POLICY_AUTONOMOUS", "frame {idx}");
+            assert!(
+                !hi,
+                "frame {idx} autonomous must have is_human_intervention=false"
+            );
+        } else if idx < 35 {
+            assert_eq!(cs, "HUMAN_TAKEOVER", "frame {idx}");
+            assert!(
+                hi,
+                "frame {idx} HUMAN_TAKEOVER must have is_human_intervention=true"
+            );
+        } else if idx < 45 {
+            assert_eq!(cs, "HANDOFF_BLENDING", "frame {idx}");
+            assert!(
+                hi,
+                "frame {idx} HANDOFF_BLENDING must have is_human_intervention=true"
+            );
+        } else {
+            assert_eq!(cs, "POLICY_AUTONOMOUS", "frame {idx}");
+            assert!(
+                !hi,
+                "frame {idx} post-handoff autonomous must have is_human_intervention=false"
+            );
+        }
+    }
+
+    // Verify P2-3: RLDS dataset_info.json includes cameras_included
+    let info: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(std::path::Path::new(&rlds_out_path).join("dataset_info.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(info["cameras_included"], false);
+
+    server.shutdown();
+    let _ = std::fs::remove_dir_all(&export_dir);
 }

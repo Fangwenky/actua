@@ -698,5 +698,68 @@ fn cli_m3_export_actuabundle_isolated_offline_replay_and_takeover_trace() {
         .any(|e| e["new_state"] == "HANDOFF_BLENDING" && e["reset_action_chunk"] == true));
     assert!(trace["steps"].as_array().unwrap().len() >= 600);
 
+    // 4. Export LeRobot v2 (with --simulate-handoff --include-cameras) and RLDS datasets
+    let lr_out_dir = tmp.join("lerobot_sc");
+    let lr_cmd = Command::new(actua_bin())
+        .args([
+            "export",
+            sc.to_str().unwrap(),
+            "--steps",
+            "300",
+            "--simulate-handoff",
+            "--include-cameras",
+            "--format",
+            "lerobot",
+            "--output",
+            lr_out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run actua export lerobot");
+    assert!(
+        lr_cmd.status.success(),
+        "actua export lerobot failed: stderr={}",
+        String::from_utf8_lossy(&lr_cmd.stderr)
+    );
+    let lr_json: Value = serde_json::from_slice(&lr_cmd.stdout).unwrap();
+    assert_eq!(lr_json["ok"], true);
+    assert_eq!(lr_json["format"], "lerobot");
+    assert!(lr_json["episode_steps"].as_u64().unwrap() >= 30);
+    assert!(lr_json["human_intervention_steps"].as_u64().unwrap() > 0);
+    assert_eq!(lr_json["cameras_included"], true);
+    assert_eq!(lr_json["sha256"].as_str().unwrap().len(), 64);
+    assert!(lr_out_dir
+        .join("data/chunk-000/episode_000000.parquet")
+        .exists());
+    assert!(lr_out_dir
+        .join("images/observation.images.cam_wrist/episode_000000/frame_000000.png")
+        .exists());
+
+    let rlds_out_dir = tmp.join("rlds_sc");
+    let rlds_cmd = Command::new(actua_bin())
+        .args([
+            "export",
+            sc.to_str().unwrap(),
+            "--steps",
+            "300",
+            "--simulate-handoff",
+            "--format",
+            "rlds",
+            "--output",
+            rlds_out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run actua export rlds");
+    assert!(
+        rlds_cmd.status.success(),
+        "actua export rlds failed: stderr={}",
+        String::from_utf8_lossy(&rlds_cmd.stderr)
+    );
+    let rlds_json: Value = serde_json::from_slice(&rlds_cmd.stdout).unwrap();
+    assert_eq!(rlds_json["ok"], true);
+    assert_eq!(rlds_json["format"], "rlds");
+    assert!(rlds_json["human_intervention_steps"].as_u64().unwrap() > 0);
+    assert!(rlds_out_dir.join("dataset_info.json").exists());
+    assert!(rlds_out_dir.join("episodes/episode_000000.jsonl").exists());
+
     let _ = std::fs::remove_dir_all(&tmp);
 }
