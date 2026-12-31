@@ -129,4 +129,76 @@ describe('OfflineReplayEngine (Deterministic Physics & Multi-Branch Diff)', () =
     expect(duringBlend.policyStatus?.action_chunk_idx).toBe(0);
     expect(duringBlend.policyStatus?.reset_action_chunk_count).toBeGreaterThanOrEqual(1);
   });
+
+  it('P2-1 (M2): independently accumulates multiple Scene C perturbations at their own timestamps', () => {
+    const engine = new OfflineReplayEngine();
+    const main = SCENE_C_TABLETOP_GRASP.initialBranches[0]!;
+
+    const p1 = {
+      id: 'p_multi_1',
+      kind: 'drag_perturb' as const,
+      step: 120,
+      t_s: 1.0,
+      entity: 'ceramic_mug',
+      actor: 'human:web_viewport' as const,
+      delta_pos: [0.08, 0, 0.02] as [number, number, number],
+    };
+    const p2 = {
+      id: 'p_multi_2',
+      kind: 'apply_impulse' as const,
+      step: 216,
+      t_s: 1.8,
+      entity: 'ceramic_mug',
+      actor: 'human:web_viewport' as const,
+      impulse_ns: [0.45, 0, 0.15] as [number, number, number],
+    };
+
+    const singleBranch = {
+      ...main,
+      id: 'b_single_p1',
+      parent_id: 'main',
+      fork_step: 120,
+      fork_time_s: 1.0,
+      origin: 'human' as const,
+      perturbations: [p1],
+      takeover_spans: [],
+    };
+    const multiBranch = {
+      ...singleBranch,
+      id: 'b_multi_p1_p2',
+      perturbations: [p1, p2],
+    };
+
+    // Before p2 (t=1.5s): multiBranch must match singleBranch identically
+    const singleAt15 = engine.sampleAt(SCENE_C_TABLETOP_GRASP, singleBranch, 1.5);
+    const multiAt15 = engine.sampleAt(SCENE_C_TABLETOP_GRASP, multiBranch, 1.5);
+    expect(multiAt15.bodies.find((b) => b.entity === 'ceramic_mug')!.pos).toEqual(
+      singleAt15.bodies.find((b) => b.entity === 'ceramic_mug')!.pos
+    );
+
+    // Exactly at p2 onset (t=1.80s, dtOp2=0): continuous position (no premature jump from folding min(t_s))
+    const singleAt18 = engine.sampleAt(SCENE_C_TABLETOP_GRASP, singleBranch, 1.8);
+    const multiAt18 = engine.sampleAt(SCENE_C_TABLETOP_GRASP, multiBranch, 1.8);
+    expect(
+      Math.abs(
+        multiAt18.bodies.find((b) => b.entity === 'ceramic_mug')!.pos[0] -
+          singleAt18.bodies.find((b) => b.entity === 'ceramic_mug')!.pos[0]
+      )
+    ).toBeLessThan(1e-6);
+
+    // After p2 develops (t=2.25s): p2 accumulates independently on top of p1
+    const singleAt225 = engine.sampleAt(SCENE_C_TABLETOP_GRASP, singleBranch, 2.25);
+    const multiAt225 = engine.sampleAt(SCENE_C_TABLETOP_GRASP, multiBranch, 2.25);
+    expect(multiAt225.bodies.find((b) => b.entity === 'ceramic_mug')!.pos[0]).toBeGreaterThan(
+      singleAt225.bodies.find((b) => b.entity === 'ceramic_mug')!.pos[0] + 0.04
+    );
+
+    // Second perturbation triggers its own independent push contact force spike & perturbation state at t=1.85s
+    const singleAt185 = engine.sampleAt(SCENE_C_TABLETOP_GRASP, singleBranch, 1.85);
+    const multiAt185 = engine.sampleAt(SCENE_C_TABLETOP_GRASP, multiBranch, 1.85);
+    expect(multiAt185.telemetry.contact_force_n).toBeGreaterThan(
+      singleAt185.telemetry.contact_force_n + 4.0
+    );
+    expect(multiAt185.replayControlState).toBe('POLICY_UNDER_PERTURBATION');
+  });
 });

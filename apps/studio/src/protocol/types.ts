@@ -284,7 +284,30 @@ export interface PongMsg {
 
 export type WellKnownCameraId = 'wrist' | 'third_person';
 export type CameraPipEncoding = 'rgb8_png_b64' | 'depth16_png_b64' | 'jpeg_b64';
+export type CameraPipChannel = 'color' | 'depth';
 export type PolicyClockMode = 'lockstep' | 'paced';
+
+/**
+ * Resolves the logical PiP stream channel ('color' vs 'depth') from frame encoding.
+ */
+export function getCameraPipChannel(encoding: CameraPipEncoding): CameraPipChannel {
+  return encoding === 'depth16_png_b64' ? 'depth' : 'color';
+}
+
+/**
+ * Builds the composite cache key `${cameraId}:${channel}` so RGB and Depth streams
+ * from the same camera_id (e.g. 'wrist') coexist without overwriting each other.
+ */
+export function makeCameraPipChannelKey(
+  cameraId: string,
+  channelOrEncoding: CameraPipChannel | CameraPipEncoding
+): string {
+  const channel: CameraPipChannel =
+    channelOrEncoding === 'color' || channelOrEncoding === 'depth'
+      ? channelOrEncoding
+      : getCameraPipChannel(channelOrEncoding);
+  return `${cameraId}:${channel}`;
+}
 
 export interface CameraPipFrameMsg {
   type: 'camera_pip_frame';

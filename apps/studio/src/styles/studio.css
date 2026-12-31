@@ -1986,6 +1986,10 @@ input[type="range"].actua-slider::-webkit-slider-thumb {
   display: none !important;
 }
 
+[data-view="export"] .pip-window {
+  bottom: 84px;
+}
+
 .export-title-badge {
   position: absolute;
   top: 16px;

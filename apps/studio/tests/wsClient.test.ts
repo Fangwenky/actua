@@ -877,4 +877,46 @@ describe('Phase 2 (M2) WS Protocol Backward Compatibility & New Embodied Frames'
 
     warnSpy.mockRestore();
   });
+
+  it('P1-1: preserves both RGB and Depth frames for the same camera_id without overwriting', () => {
+    let socket: MockWebSocket | null = null;
+    const client = new ActuaWsClient({
+      wsFactory: () => {
+        socket = new MockWebSocket();
+        return socket;
+      },
+    });
+    client.connect();
+    socket!.open();
+
+    // Same camera_id ('wrist') pushes RGB followed immediately by Depth
+    socket!.receive({
+      type: 'camera_pip_frame',
+      camera_id: 'wrist',
+      encoding: 'rgb8_png_b64',
+      width: 224,
+      height: 224,
+      sim_step: 10,
+      sim_time_ns: 20_000_000,
+      data_b64: validPngB64,
+    });
+    socket!.receive({
+      type: 'camera_pip_frame',
+      camera_id: 'wrist',
+      encoding: 'depth16_png_b64',
+      width: 224,
+      height: 224,
+      sim_step: 10,
+      sim_time_ns: 20_000_000,
+      data_b64: validPngB64,
+      depth_min_m: 0.03,
+      depth_max_m: 1.5,
+    });
+
+    expect(client.getLatestCameraPipFrames().size).toBe(2);
+    expect(client.getLatestCameraPipFrame('wrist', 'color')?.encoding).toBe('rgb8_png_b64');
+    expect(client.getLatestCameraPipFrame('wrist', 'depth')?.encoding).toBe('depth16_png_b64');
+    // Default getter remains backward compatible
+    expect(client.getLatestCameraPipFrame('wrist')?.encoding).toBe('rgb8_png_b64');
+  });
 });

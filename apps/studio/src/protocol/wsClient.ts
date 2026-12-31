@@ -2,6 +2,7 @@ import { HandoffBlender, HandoffState } from './handoff';
 import {
   ActorKind,
   AuthoritySource,
+  CameraPipChannel,
   CameraPipFrameMsg,
   ClientInterveneAction,
   ClientToServerMessage,
@@ -16,6 +17,7 @@ import {
   ServerToClientMessage,
   decodeServerMessage,
   encodeClientMessage,
+  makeCameraPipChannelKey,
 } from './types';
 
 export type WsConnectionStatus =
@@ -67,7 +69,7 @@ export interface ActuaWsClientOptions {
 }
 
 const WS_OPEN = 1;
-const MAX_CACHED_CAMERAS = 16;
+const MAX_CACHED_CAMERA_CHANNELS = 32;
 
 /**
  * Risk R1 provenance enforcement:
@@ -149,8 +151,19 @@ export class ActuaWsClient {
     return this.droppedMessages;
   }
 
-  getLatestCameraPipFrame(cameraId: string): CameraPipFrameMsg | null {
-    return this.latestCameraPipFrames.get(cameraId) ?? null;
+  getLatestCameraPipFrame(
+    cameraId: string,
+    channel?: CameraPipChannel
+  ): CameraPipFrameMsg | null {
+    if (channel) {
+      return this.latestCameraPipFrames.get(makeCameraPipChannelKey(cameraId, channel)) ?? null;
+    }
+    return (
+      this.latestCameraPipFrames.get(makeCameraPipChannelKey(cameraId, 'color')) ??
+      this.latestCameraPipFrames.get(makeCameraPipChannelKey(cameraId, 'depth')) ??
+      this.latestCameraPipFrames.get(cameraId) ??
+      null
+    );
   }
 
   getLatestCameraPipFrames(): ReadonlyMap<string, CameraPipFrameMsg> {
@@ -536,13 +549,17 @@ export class ActuaWsClient {
         break;
       }
       case 'camera_pip_frame': {
-        if (!this.latestCameraPipFrames.has(msg.camera_id) && this.latestCameraPipFrames.size >= MAX_CACHED_CAMERAS) {
+        const channelKey = makeCameraPipChannelKey(msg.camera_id, msg.encoding);
+        if (
+          !this.latestCameraPipFrames.has(channelKey) &&
+          this.latestCameraPipFrames.size >= MAX_CACHED_CAMERA_CHANNELS
+        ) {
           const oldestKey = this.latestCameraPipFrames.keys().next().value;
           if (oldestKey !== undefined) {
             this.latestCameraPipFrames.delete(oldestKey);
           }
         }
-        this.latestCameraPipFrames.set(msg.camera_id, msg);
+        this.latestCameraPipFrames.set(channelKey, msg);
         this.listeners.onCameraPipFrame?.(msg);
         break;
       }

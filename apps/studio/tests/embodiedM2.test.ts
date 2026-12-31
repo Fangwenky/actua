@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { JointTelemetryFrameMsg, PolicyStatusMsg } from '../src/protocol/types';
+import {
+  CameraPipFrameMsg,
+  JointTelemetryFrameMsg,
+  PolicyStatusMsg,
+  makeCameraPipChannelKey,
+} from '../src/protocol/types';
 import { OfflineReplayEngine } from '../src/sim/replayEngine';
 import { SCENE_C_TABLETOP_GRASP } from '../src/sim/scenes';
 import {
@@ -15,6 +20,7 @@ import {
   colorizeDepth16Buffer,
   formatPipPolicyBadges,
   formatPipProvenance,
+  getDepthColormapLut,
   renderRobotCameraPiP,
   sampleDepthColormap,
   selectLiveCameraFrame,
@@ -127,6 +133,9 @@ class MockDoc {
 
 function createMockCanvas() {
   const ops: string[] = [];
+  const drawnImages: unknown[] = [];
+  const putImageDataCalls: unknown[] = [];
+  const texts: string[] = [];
   const ctx = {
     fillStyle: '',
     strokeStyle: '',
@@ -147,7 +156,19 @@ function createMockCanvas() {
     save: () => ops.push('save'),
     restore: () => ops.push('restore'),
     setLineDash: () => ops.push('setLineDash'),
-    fillText: () => ops.push('fillText'),
+    measureText: (txt: string) => ({ width: txt.length * 5 }),
+    fillText: (txt: string) => {
+      ops.push('fillText');
+      texts.push(txt);
+    },
+    drawImage: (img: unknown) => {
+      ops.push('drawImage');
+      drawnImages.push(img);
+    },
+    putImageData: (data: unknown) => {
+      ops.push('putImageData');
+      putImageDataCalls.push(data);
+    },
     createLinearGradient: () => ({
       addColorStop: () => ops.push('addColorStop'),
     }),
@@ -156,6 +177,9 @@ function createMockCanvas() {
     width: 282,
     height: 132,
     ops,
+    drawnImages,
+    putImageDataCalls,
+    texts,
     getContext: () => ctx,
   };
 }
@@ -242,20 +266,30 @@ describe('Mode C Robot Camera PiP (Drag Clamping, Collapse, Colormaps & Provenan
     expect(ctrl.isCollapsed()).toBe(false);
   });
 
-  it('renders Wrist, 3rd Person, and Turbo/Viridis Depth colormaps and selects live frames accurately', () => {
-    const turboNear = sampleDepthColormap(0.95, 'turbo');
-    const turboFar = sampleDepthColormap(0.05, 'turbo');
+  it('renders Wrist, 3rd Person, and Turbo/Viridis Depth colormaps (standard metric polarity) and selects coexisting RGB+Depth channels', () => {
+    // P2-2: Precomputed 256-entry RGB LUTs
+    expect(getDepthColormapLut('turbo').length).toBe(256 * 3);
+    expect(getDepthColormapLut('viridis').length).toBe(256 * 3);
+
+    const turboNear = sampleDepthColormap(0.0, 'turbo');
+    const turboFar = sampleDepthColormap(1.0, 'turbo');
     expect(turboNear).not.toEqual(turboFar);
 
     const viridisMid = sampleDepthColormap(0.5, 'viridis');
     expect(viridisMid[1]).toBeGreaterThan(100);
 
-    const depthBuf = new Uint16Array([30, 750, 1500, 0]);
+    // P2-5: Standard metric Depth16 polarity (near=depth_min_m -> norm 0.0, far=depth_max_m -> norm 1.0)
+    const depthBuf = new Uint16Array([30, 765, 1500, 0]);
     const rgbaTurbo = colorizeDepth16Buffer(depthBuf, 2, 2, 'turbo', 0.03, 1.5);
     const rgbaViridis = colorizeDepth16Buffer(depthBuf, 2, 2, 'viridis', 0.03, 1.5);
     expect(rgbaTurbo.length).toBe(16);
     expect(rgbaTurbo[3]).toBe(255);
     expect(Array.from(rgbaTurbo)).not.toEqual(Array.from(rgbaViridis));
+
+    // Pixel 0 (30mm == depth_min_m) -> sampleDepthColormap(0, 'turbo')
+    expect([rgbaTurbo[0], rgbaTurbo[1], rgbaTurbo[2]]).toEqual(turboNear);
+    // Pixel 2 (1500mm == depth_max_m) -> sampleDepthColormap(1, 'turbo')
+    expect([rgbaTurbo[8], rgbaTurbo[9], rgbaTurbo[10]]).toEqual(turboFar);
 
     const engine = new OfflineReplayEngine();
     const frame = engine.sampleAt(SCENE_C_TABLETOP_GRASP, SCENE_C_TABLETOP_GRASP.initialBranches[1]!, 2.0);
@@ -272,54 +306,311 @@ describe('Mode C Robot Camera PiP (Drag Clamping, Collapse, Colormaps & Provenan
       'viridis'
     );
     expect(tagEl.textContent).toContain('VIRIDIS');
+    // P2-3: Legend renders min/max metric labels with pill framing
+    expect(canvas.texts).toContain('0.03m');
+    expect(canvas.texts).toContain('1.50m');
     expect(canvas.ops.length).toBeGreaterThan(20);
 
     expect(buildSafeCameraDataUrl('rgb8_png_b64', 'AAAA')).toBe('data:image/png;base64,AAAA');
     expect(buildSafeCameraDataUrl('jpeg_b64', 'AAAA')).toBe('data:image/jpeg;base64,AAAA');
 
-    const map = new Map([
-      [
-        'wrist',
-        {
-          type: 'camera_pip_frame' as const,
-          camera_id: 'wrist',
-          encoding: 'rgb8_png_b64' as const,
-          width: 224,
-          height: 224,
-          sim_step: 1,
-          sim_time_ns: 1000,
-          data_b64: 'AAAA',
-        },
-      ],
-      [
-        'third_person',
-        {
-          type: 'camera_pip_frame' as const,
-          camera_id: 'third_person',
-          encoding: 'jpeg_b64' as const,
-          width: 320,
-          height: 240,
-          sim_step: 1,
-          sim_time_ns: 1000,
-          data_b64: 'AAAA',
-        },
-      ],
+    // P1-1: Same camera ('wrist') coexisting color + depth channels via composite keys
+    const wristRgb: CameraPipFrameMsg = {
+      type: 'camera_pip_frame',
+      camera_id: 'wrist',
+      encoding: 'rgb8_png_b64',
+      width: 224,
+      height: 224,
+      sim_step: 1,
+      sim_time_ns: 1000,
+      data_b64: 'AAAA',
+    };
+    const wristDepth: CameraPipFrameMsg = {
+      type: 'camera_pip_frame',
+      camera_id: 'wrist',
+      encoding: 'depth16_png_b64',
+      width: 224,
+      height: 224,
+      sim_step: 1,
+      sim_time_ns: 1000,
+      data_b64: 'BBBB',
+      depth_min_m: 0.03,
+      depth_max_m: 1.5,
+    };
+    const thirdRgb: CameraPipFrameMsg = {
+      type: 'camera_pip_frame',
+      camera_id: 'third_person',
+      encoding: 'jpeg_b64',
+      width: 320,
+      height: 240,
+      sim_step: 1,
+      sim_time_ns: 1000,
+      data_b64: 'CCCC',
+    };
+    const map = new Map<string, CameraPipFrameMsg>([
+      [makeCameraPipChannelKey('wrist', 'color'), wristRgb],
+      [makeCameraPipChannelKey('wrist', 'depth'), wristDepth],
+      [makeCameraPipChannelKey('third_person', 'color'), thirdRgb],
     ]);
-    expect(selectLiveCameraFrame(map, 'wrist')?.camera_id).toBe('wrist');
+    expect(selectLiveCameraFrame(map, 'wrist')?.encoding).toBe('rgb8_png_b64');
+    expect(selectLiveCameraFrame(map, 'depth')?.encoding).toBe('depth16_png_b64');
+    expect(selectLiveCameraFrame(map, 'depth')?.camera_id).toBe('wrist');
     expect(selectLiveCameraFrame(map, 'third')?.camera_id).toBe('third_person');
-    expect(selectLiveCameraFrame(map, 'depth')).toBeNull();
+  });
+
+  it('P1-2 & P1-3 & P2-2: double-buffers async live frames without flicker, enforces honest PiP provenance, and caches colorized depth frames', () => {
+    const createdImages: Array<{
+      src: string;
+      onload: (() => void) | null;
+      onerror: (() => void) | null;
+    }> = [];
+    const origImage = (globalThis as Record<string, unknown>).Image;
+    const origDocument = (globalThis as Record<string, unknown>).document;
+
+    class MockAsyncImage {
+      src = '';
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor() {
+        createdImages.push(this);
+      }
+    }
+
+    let getImageDataCalls = 0;
+    const mockScratchCtx = {
+      drawImage: () => {},
+      getImageData: (_x: number, _y: number, w: number, h: number) => {
+        getImageDataCalls += 1;
+        const data = new Uint8ClampedArray(w * h * 4);
+        data[0] = 0; // near
+        data[4] = 255; // far
+        return { data, width: w, height: h };
+      },
+    };
+    const mockScratchCanvas = {
+      width: 0,
+      height: 0,
+      getContext: () => mockScratchCtx,
+    };
+
+    (globalThis as Record<string, unknown>).Image = MockAsyncImage;
+    (globalThis as Record<string, unknown>).document = {
+      createElement: () => mockScratchCanvas,
+    };
+
+    try {
+      const doc = new MockDoc();
+      const pipWindow = doc.createElement('div');
+      const dragHandle = doc.createElement('div');
+      const viewportWrap = doc.createElement('div');
+      const canvas = createMockCanvas();
+      canvas.width = 4;
+      canvas.height = 2;
+      const tagEl = doc.createElement('div');
+      const provenanceBadgeEl = doc.createElement('span');
+      const tabWrist = doc.createElement('button');
+      tabWrist.dataset.pipCam = 'wrist';
+      const tabDepth = doc.createElement('button');
+      tabDepth.dataset.pipCam = 'depth';
+
+      const ctrl = new RobotCameraPipController({
+        pipWindow: pipWindow as unknown as HTMLElement,
+        dragHandle: dragHandle as unknown as HTMLElement,
+        viewportWrap: viewportWrap as unknown as HTMLElement,
+        canvas: canvas as unknown as HTMLCanvasElement,
+        tagEl: tagEl as unknown as HTMLElement,
+        collapseBtn: doc.createElement('button') as unknown as HTMLButtonElement,
+        colormapBtn: doc.createElement('button') as unknown as HTMLButtonElement,
+        policyNameEl: doc.createElement('span') as unknown as HTMLElement,
+        policyMetricsEl: doc.createElement('span') as unknown as HTMLElement,
+        chunkBadgeEl: doc.createElement('span') as unknown as HTMLElement,
+        clockBadgeEl: doc.createElement('span') as unknown as HTMLElement,
+        stateBadgeEl: doc.createElement('span') as unknown as HTMLElement,
+        provenanceBadgeEl: provenanceBadgeEl as unknown as HTMLElement,
+        viewTabs: [tabWrist, tabDepth] as unknown as HTMLButtonElement[],
+      });
+
+      const engine = new OfflineReplayEngine();
+      const simFrame = engine.sampleAt(SCENE_C_TABLETOP_GRASP, SCENE_C_TABLETOP_GRASP.initialBranches[0]!, 1.0);
+      const makeRgb = (step: number, data_b64: string): CameraPipFrameMsg => ({
+        type: 'camera_pip_frame',
+        camera_id: 'wrist',
+        encoding: 'rgb8_png_b64',
+        width: 224,
+        height: 224,
+        sim_step: step,
+        sim_time_ns: step * 50_000_000,
+        data_b64,
+      });
+
+      // Step 1: pending decode -> falls back to procedural Canvas 2D -> MUST show Preview (P1-3)
+      const framesStep1 = new Map([[makeCameraPipChannelKey('wrist', 'color'), makeRgb(1, 'AAAA')]]);
+      ctrl.render({
+        frame: simFrame,
+        controlState: 'POLICY_AUTONOMOUS',
+        authority: 'native',
+        platformTag: 'linux-x86_64-mj4.2.0',
+        isLiveConnected: true,
+        liveFrames: framesStep1,
+      });
+      expect(createdImages.length).toBe(1);
+      expect(canvas.drawnImages.length).toBe(0);
+      expect(provenanceBadgeEl.textContent).toBe('Preview');
+      expect(provenanceBadgeEl.classList.contains('native')).toBe(false);
+
+      // Step 1 finishes decoding -> renders live ready image and shows Native provenance
+      createdImages[0]!.onload?.();
+      ctrl.render({
+        frame: simFrame,
+        controlState: 'POLICY_AUTONOMOUS',
+        authority: 'native',
+        platformTag: 'linux-x86_64-mj4.2.0',
+        isLiveConnected: true,
+        liveFrames: framesStep1,
+      });
+      expect(canvas.drawnImages.length).toBe(1);
+      expect(canvas.drawnImages[0]).toBe(createdImages[0]);
+      expect(tagEl.textContent).toContain('STEP 1');
+      expect(provenanceBadgeEl.textContent).toBe('Native · linux-x86_64-mj4.2.0');
+      expect(provenanceBadgeEl.classList.contains('native')).toBe(true);
+
+      // P1-2: Step 2 arrives while async decoding is still pending -> MUST keep drawing Step 1 ready image without flicker!
+      const framesStep2 = new Map([[makeCameraPipChannelKey('wrist', 'color'), makeRgb(2, 'BBBB')]]);
+      ctrl.render({
+        frame: simFrame,
+        controlState: 'POLICY_AUTONOMOUS',
+        authority: 'native',
+        platformTag: 'linux-x86_64-mj4.2.0',
+        isLiveConnected: true,
+        liveFrames: framesStep2,
+      });
+      expect(createdImages.length).toBe(2);
+      expect(canvas.drawnImages.length).toBe(2);
+      expect(canvas.drawnImages[1]).toBe(createdImages[0]);
+      expect(tagEl.textContent).toContain('STEP 1');
+      expect(provenanceBadgeEl.textContent).toBe('Native · linux-x86_64-mj4.2.0');
+
+      // Step 3 supersedes Step 2 before Step 2 finishes -> Step 2 handlers detached (no stale swap!)
+      const framesStep3 = new Map([[makeCameraPipChannelKey('wrist', 'color'), makeRgb(3, 'CCCC')]]);
+      ctrl.render({
+        frame: simFrame,
+        controlState: 'POLICY_AUTONOMOUS',
+        authority: 'native',
+        platformTag: 'linux-x86_64-mj4.2.0',
+        isLiveConnected: true,
+        liveFrames: framesStep3,
+      });
+      expect(createdImages.length).toBe(3);
+      expect(createdImages[1]!.onload).toBeNull();
+      expect(createdImages[1]!.onerror).toBeNull();
+
+      // Step 3 completes decode -> atomically swaps ready to Step 3
+      createdImages[2]!.onload?.();
+      ctrl.render({
+        frame: simFrame,
+        controlState: 'POLICY_AUTONOMOUS',
+        authority: 'native',
+        platformTag: 'linux-x86_64-mj4.2.0',
+        isLiveConnected: true,
+        liveFrames: framesStep3,
+      });
+      expect(canvas.drawnImages.at(-1)).toBe(createdImages[2]);
+      expect(tagEl.textContent).toContain('STEP 3');
+
+      // P1-3: Switch to Depth view while server only sends RGB -> falls back to procedural -> MUST show Preview!
+      ctrl.setView('depth');
+      ctrl.render({
+        frame: simFrame,
+        controlState: 'POLICY_AUTONOMOUS',
+        authority: 'native',
+        platformTag: 'linux-x86_64-mj4.2.0',
+        isLiveConnected: true,
+        liveFrames: framesStep3,
+      });
+      expect(provenanceBadgeEl.textContent).toBe('Preview');
+      expect(provenanceBadgeEl.classList.contains('native')).toBe(false);
+
+      // P2-2: Live depth frame rendered twice reuses colorized ImageData cache (getImageData called once)
+      const depthMsg: CameraPipFrameMsg = {
+        type: 'camera_pip_frame',
+        camera_id: 'wrist',
+        encoding: 'depth16_png_b64',
+        width: 224,
+        height: 224,
+        sim_step: 4,
+        sim_time_ns: 200_000_000,
+        data_b64: 'DDDD',
+        depth_min_m: 0.03,
+        depth_max_m: 1.5,
+      };
+      const framesWithDepth = new Map<string, CameraPipFrameMsg>([
+        [makeCameraPipChannelKey('wrist', 'color'), makeRgb(3, 'CCCC')],
+        [makeCameraPipChannelKey('wrist', 'depth'), depthMsg],
+      ]);
+      ctrl.render({
+        frame: simFrame,
+        controlState: 'POLICY_AUTONOMOUS',
+        authority: 'native',
+        platformTag: 'linux-x86_64-mj4.2.0',
+        isLiveConnected: true,
+        liveFrames: framesWithDepth,
+      });
+      createdImages.at(-1)!.onload?.();
+      ctrl.render({
+        frame: simFrame,
+        controlState: 'POLICY_AUTONOMOUS',
+        authority: 'native',
+        platformTag: 'linux-x86_64-mj4.2.0',
+        isLiveConnected: true,
+        liveFrames: framesWithDepth,
+      });
+      ctrl.render({
+        frame: simFrame,
+        controlState: 'POLICY_AUTONOMOUS',
+        authority: 'native',
+        platformTag: 'linux-x86_64-mj4.2.0',
+        isLiveConnected: true,
+        liveFrames: framesWithDepth,
+      });
+      expect(getImageDataCalls).toBe(1);
+      expect(canvas.putImageDataCalls.length).toBe(2);
+      expect(provenanceBadgeEl.textContent).toBe('Native · linux-x86_64-mj4.2.0');
+
+      // Queue Step 5 pending and dispose() -> pending Image handlers detached cleanly
+      const framesStep5 = new Map([[makeCameraPipChannelKey('wrist', 'color'), makeRgb(5, 'EEEE')]]);
+      ctrl.setView('wrist');
+      ctrl.render({
+        frame: simFrame,
+        controlState: 'POLICY_AUTONOMOUS',
+        authority: 'native',
+        platformTag: 'linux-x86_64-mj4.2.0',
+        isLiveConnected: true,
+        liveFrames: framesStep5,
+      });
+      const pendingStep5 = createdImages.at(-1)!;
+      ctrl.dispose();
+      expect(pendingStep5.onload).toBeNull();
+      expect(pendingStep5.onerror).toBeNull();
+    } finally {
+      (globalThis as Record<string, unknown>).Image = origImage;
+      (globalThis as Record<string, unknown>).document = origDocument;
+    }
   });
 
   it('enforces Risk R1 honest provenance and tabular-nums policy status formatting', () => {
-    expect(formatPipProvenance('native', 'linux-x86_64-mj4.2.0', false)).toEqual({
+    expect(formatPipProvenance('native', 'linux-x86_64-mj4.2.0', false, true)).toEqual({
       label: 'Preview',
       isNative: false,
     });
-    expect(formatPipProvenance('native', '', true)).toEqual({
+    expect(formatPipProvenance('native', 'linux-x86_64-mj4.2.0', true, false)).toEqual({
       label: 'Preview',
       isNative: false,
     });
-    expect(formatPipProvenance('native', 'linux-x86_64-mj4.2.0', true)).toEqual({
+    expect(formatPipProvenance('native', '', true, true)).toEqual({
+      label: 'Preview',
+      isNative: false,
+    });
+    expect(formatPipProvenance('native', 'linux-x86_64-mj4.2.0', true, true)).toEqual({
       label: 'Native · linux-x86_64-mj4.2.0',
       isNative: true,
     });
@@ -346,12 +637,21 @@ describe('Mode C Robot Camera PiP (Drag Clamping, Collapse, Colormaps & Provenan
 });
 
 describe('Mode C Joint & Grasp Telemetry Thresholds & In-Place DOM Panel', () => {
-  it('classifies torque saturation thresholds (<=85% normal, >85% Amber, >=100% Crimson) and EE mm error', () => {
-    expect(classifyTorqueSaturation(8.5, 10)).toMatchObject({
+  it('P2-4: classifies torque saturation thresholds (<85% normal, >=85% Amber, >=100% Crimson) and EE mm error', () => {
+    expect(classifyTorqueSaturation(8.49, 10)).toMatchObject({
       severity: 'normal',
       colorVar: '--sem-policy-ok',
     });
-    expect(classifyTorqueSaturation(-8.51, 10)).toMatchObject({
+    // Exact 85.0% boundary must classify as warn Amber (--sem-force)
+    expect(classifyTorqueSaturation(8.5, 10)).toMatchObject({
+      severity: 'warn',
+      colorVar: '--sem-force',
+    });
+    expect(classifyTorqueSaturation(-8.5, 10)).toMatchObject({
+      severity: 'warn',
+      colorVar: '--sem-force',
+    });
+    expect(classifyTorqueSaturation(9.99, 10)).toMatchObject({
       severity: 'warn',
       colorVar: '--sem-force',
     });
@@ -488,5 +788,8 @@ describe('P2-6: Light & Dark Theme CSS Token Compliance for Takeover Banner & Ca
     expect(studioCss).not.toContain('rgba(42, 12, 16, 0.92)');
     expect(studioCss).not.toContain('background: #090B0E');
     expect(studioCss).not.toContain('color: #061318');
+
+    // P2-6: Standalone Viewer mode lifts PiP above bottom scrubber to avoid 1280px overlap
+    expect(studioCss).toMatch(/\[data-view="export"\]\s+\.pip-window\s*\{[^}]*bottom:\s*84px;/);
   });
 });

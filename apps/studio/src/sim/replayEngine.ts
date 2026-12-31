@@ -836,21 +836,40 @@ export class OfflineReplayEngine {
       const mass = clamp(p.mass ?? 0.28, 0.08, 2.0);
       const fScale = clamp(0.65 / Math.max(0.12, mu), 0.35, 1.9);
 
-      // Accumulate only causal perturbations up to the current step
-      let cumDx = 0;
-      let cumDz = 0;
-      let perturbStartT = 99;
+      // P2-1 (M2): Independently evaluate & accumulate each causal perturbation using its own t_s
+      let totalDispX = 0;
+      let totalDispZ = 0;
+      let mugVx = 0;
+      let mugVz = 0;
+      let pushSpike = 0;
+      let latestPerturbDt = Number.POSITIVE_INFINITY;
+      let hasAnyPerturb = false;
+      const decayRate = 2.8 / Math.min(1.5, fScale);
+
       for (const op of branch.perturbations) {
         if (op.step > step) continue;
+        let dxOp = 0;
+        let dzOp = 0;
         if (op.delta_pos) {
-          cumDx += op.delta_pos[0];
-          cumDz += op.delta_pos[2];
-          perturbStartT = Math.min(perturbStartT, op.t_s);
+          dxOp = op.delta_pos[0];
+          dzOp = op.delta_pos[2];
         } else if (op.impulse_ns) {
-          cumDx += op.impulse_ns[0] * 0.22;
-          cumDz += op.impulse_ns[2] * 0.22;
-          perturbStartT = Math.min(perturbStartT, op.t_s);
+          dxOp = op.impulse_ns[0] * 0.22;
+          dzOp = op.impulse_ns[2] * 0.22;
         }
+        if (Math.abs(dxOp) <= 1e-4 && Math.abs(dzOp) <= 1e-4) continue;
+
+        const dtOp = Math.max(0, t - op.t_s);
+        const slideOp = 1 - Math.exp(-dtOp * decayRate);
+        totalDispX += dxOp * slideOp;
+        totalDispZ += dzOp * slideOp;
+        mugVx += dxOp * 2.1 * Math.exp(-dtOp * 2.5);
+        mugVz += dzOp * 2.1 * Math.exp(-dtOp * 2.5);
+        if (dtOp < 0.35) {
+          pushSpike += 8.5 * Math.exp(-dtOp * 8);
+        }
+        if (dtOp < latestPerturbDt) latestPerturbDt = dtOp;
+        hasAnyPerturb = true;
       }
 
       // P2-2: Evaluate recorded takeover_spans & post-takeover HANDOFF_BLENDING windows
@@ -878,17 +897,11 @@ export class OfflineReplayEngine {
       let mugX = 0.24;
       let mugY = tableTopY + 0.065;
       let mugZ = 0.02;
-      let mugVx = 0;
-      let mugVz = 0;
 
-      const isPerturbed = t >= perturbStartT && (Math.abs(cumDx) > 1e-4 || Math.abs(cumDz) > 1e-4);
+      const isPerturbed = hasAnyPerturb;
       if (isPerturbed) {
-        const dtP = t - perturbStartT;
-        const slide = 1 - Math.exp(-dtP * (2.8 / Math.min(1.5, fScale)));
-        mugX += clamp(cumDx, -0.35, 0.35) * slide;
-        mugZ += clamp(cumDz, -0.28, 0.28) * slide;
-        mugVx = cumDx * 2.1 * Math.exp(-dtP * 2.5);
-        mugVz = cumDz * 2.1 * Math.exp(-dtP * 2.5);
+        mugX += clamp(totalDispX, -0.35, 0.35);
+        mugZ += clamp(totalDispZ, -0.28, 0.28);
       }
 
       let eeX = -0.18;
@@ -940,10 +953,6 @@ export class OfflineReplayEngine {
         t > 1.8 && t < 2.95
           ? (isPerturbed && !inTakeover ? 11.4 : 6.8) * Math.sin(((t - 1.8) / 1.15) * Math.PI)
           : 0;
-      const pushSpike =
-        isPerturbed && Math.abs(t - perturbStartT) < 0.35
-          ? 8.5 * Math.exp(-Math.abs(t - perturbStartT) * 8)
-          : 0;
       const contactF = baseContact + graspSpike + pushSpike;
       const eeSpeed =
         0.14 +
@@ -962,7 +971,7 @@ export class OfflineReplayEngine {
         ? 'HUMAN_TAKEOVER'
         : inHandoffBlend
           ? 'HANDOFF_BLENDING'
-          : isPerturbed && Math.abs(t - perturbStartT) < 0.55
+          : isPerturbed && latestPerturbDt < 0.55
             ? 'POLICY_UNDER_PERTURBATION'
             : 'POLICY_AUTONOMOUS';
 
@@ -1048,7 +1057,7 @@ export class OfflineReplayEngine {
         ? 0.0042 + 0.0012 * Math.abs(Math.sin(t * 4))
         : slip
           ? 0.0365 + 0.008 * Math.abs(Math.sin(t * 6))
-          : isPerturbed && t > perturbStartT && t < 2.65
+          : isPerturbed && t < 2.65
             ? 0.022 + 0.005 * Math.abs(Math.sin(t * 3))
             : 0.0055 + 0.002 * Math.abs(Math.sin(t * 2.5));
 

@@ -21,8 +21,8 @@ export const TORQUE_OVERLOAD_RATIO = 1.0;
 
 /**
  * Classifies joint torque saturation against torque_limit_nm:
- * - <= 85%: normal (--sem-policy-ok)
- * - > 85% and < 100%: warn Amber (--sem-force)
+ * - < 85%: normal (--sem-policy-ok)
+ * - >= 85% and < 100%: warn Amber (--sem-force)
  * - >= 100%: overload Crimson (--sem-alert)
  */
 export function classifyTorqueSaturation(
@@ -42,7 +42,7 @@ export function classifyTorqueSaturation(
   if (ratio >= TORQUE_OVERLOAD_RATIO) {
     return { ratio, percent, severity: 'overload', colorVar: '--sem-alert' };
   }
-  if (ratio > TORQUE_WARN_RATIO) {
+  if (ratio >= TORQUE_WARN_RATIO) {
     return { ratio, percent, severity: 'warn', colorVar: '--sem-force' };
   }
   return { ratio, percent, severity: 'normal', colorVar: '--sem-policy-ok' };

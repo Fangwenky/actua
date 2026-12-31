@@ -4,6 +4,7 @@ import {
   CameraPipFrameMsg,
   ControlState,
   PolicyStatusMsg,
+  makeCameraPipChannelKey,
 } from '../protocol/types';
 import { SimFrame } from '../sim/types';
 import { formatProvenanceLabel } from '../ui/sanitize';
@@ -70,15 +71,18 @@ export function clampPipPosition(
 
 /**
  * Honest Risk R1 provenance badge for the PiP window.
- * Never reports 'Native' offline or without a non-empty platform_tag.
+ * Never reports 'Native' offline, without a non-empty platform_tag, or when the active
+ * PiP view fell back to procedural Canvas 2D rendering (hasLiveRenderedFrame === false).
  */
 export function formatPipProvenance(
   authority: AuthoritySource,
   platformTag?: string | null,
-  isLiveConnected = true
+  isLiveConnected = true,
+  hasLiveRenderedFrame = true
 ): PipProvenanceInfo {
-  const effectiveAuthority: AuthoritySource = isLiveConnected ? authority : 'preview';
-  const effectiveTag = isLiveConnected ? platformTag : null;
+  const isAuthoritativeLive = isLiveConnected && hasLiveRenderedFrame;
+  const effectiveAuthority: AuthoritySource = isAuthoritativeLive ? authority : 'preview';
+  const effectiveTag = isAuthoritativeLive ? platformTag : null;
   const label = formatProvenanceLabel(effectiveAuthority, effectiveTag);
   return {
     label,
@@ -154,7 +158,7 @@ const VIRIDIS_STOPS: ReadonlyArray<[number, number, number]> = [
   [253, 231, 37],
 ];
 
-export function sampleDepthColormap(tRaw: number, map: DepthColormap): [number, number, number] {
+function evaluateDepthColormapRaw(tRaw: number, map: DepthColormap): [number, number, number] {
   const t = clamp01(tRaw);
   if (map === 'viridis') {
     const scaled = t * (VIRIDIS_STOPS.length - 1);
@@ -187,8 +191,40 @@ export function sampleDepthColormap(tRaw: number, map: DepthColormap): [number, 
 }
 
 /**
- * Converts a 16-bit millimeter depth buffer into an RGBA Uint8ClampedArray using
- * the selected Turbo or Viridis pseudo-color map.
+ * P2-2: Precomputed 256-entry RGB LUTs (768 bytes each) for O(1) depth pseudo-color
+ * mapping without per-pixel polynomial evaluation at 60Hz.
+ */
+function buildDepthColormapLut(map: DepthColormap): Uint8Array {
+  const lut = new Uint8Array(256 * 3);
+  for (let i = 0; i < 256; i++) {
+    const [r, g, b] = evaluateDepthColormapRaw(i / 255, map);
+    const off = i * 3;
+    lut[off] = r;
+    lut[off + 1] = g;
+    lut[off + 2] = b;
+  }
+  return lut;
+}
+
+const TURBO_LUT_RGB = buildDepthColormapLut('turbo');
+const VIRIDIS_LUT_RGB = buildDepthColormapLut('viridis');
+
+export function getDepthColormapLut(map: DepthColormap): Uint8Array {
+  return map === 'viridis' ? VIRIDIS_LUT_RGB : TURBO_LUT_RGB;
+}
+
+export function sampleDepthColormap(tRaw: number, map: DepthColormap): [number, number, number] {
+  const idx = Math.round(clamp01(tRaw) * 255) * 3;
+  const lut = getDepthColormapLut(map);
+  return [lut[idx] ?? 0, lut[idx + 1] ?? 0, lut[idx + 2] ?? 0];
+}
+
+/**
+ * P2-5: Standard metric Depth16 polarity convention (aligned with SimCore actua-render):
+ *   - Near = smaller depth / darker raw value -> normalized 0.0
+ *   - Far  = larger depth / brighter raw value -> normalized 1.0
+ *   - Linearly maps [depthMinM, depthMaxM] (in millimeters) onto [0, 1] using the
+ *     precomputed 256-entry Turbo / Viridis LUT.
  */
 export function colorizeDepth16Buffer(
   depthU16: Uint16Array,
@@ -202,16 +238,18 @@ export function colorizeDepth16Buffer(
   const rgba = new Uint8ClampedArray(width * height * 4);
   const minMm = Math.max(0, depthMinM * 1000);
   const maxMm = Math.max(minMm + 1, depthMaxM * 1000);
-  const span = maxMm - minMm;
+  const invSpan = 1 / (maxMm - minMm);
+  const lut = getDepthColormapLut(map);
 
   for (let i = 0; i < pixelCount; i++) {
     const raw = depthU16[i] ?? 0;
-    const norm = raw === 0 ? 0 : 1 - clamp01((raw - minMm) / span);
-    const [r, g, b] = sampleDepthColormap(norm, map);
+    // Standard metric Depth16: depth_min_m -> 0 (near/dark), depth_max_m -> 255 (far/bright)
+    const norm = raw === 0 ? 0 : clamp01((raw - minMm) * invSpan);
+    const lutOff = Math.round(norm * 255) * 3;
     const off = i * 4;
-    rgba[off] = r;
-    rgba[off + 1] = g;
-    rgba[off + 2] = b;
+    rgba[off] = lut[lutOff] ?? 0;
+    rgba[off + 1] = lut[lutOff + 1] ?? 0;
+    rgba[off + 2] = lut[lutOff + 2] ?? 0;
     rgba[off + 3] = 255;
   }
   return rgba;
@@ -233,7 +271,9 @@ export function buildSafeCameraDataUrl(encoding: CameraPipEncoding, dataB64: str
 }
 
 /**
- * Resolves the best matching live WS camera_pip_frame for the active PiP view tab.
+ * P1-1: Resolves the best matching live WS camera_pip_frame for the active PiP view tab
+ * from a composite-keyed (`${camera_id}:${channel}`) or legacy map so RGB and Depth
+ * channels from the same camera coexist without overwriting each other.
  */
 export function selectLiveCameraFrame(
   frames: ReadonlyMap<string, CameraPipFrameMsg> | undefined,
@@ -242,8 +282,12 @@ export function selectLiveCameraFrame(
   if (!frames || frames.size === 0) return null;
 
   if (camView === 'depth') {
-    const wrist = frames.get('wrist');
-    if (wrist && wrist.encoding === 'depth16_png_b64') return wrist;
+    const directDepth =
+      frames.get(makeCameraPipChannelKey('wrist', 'depth')) ??
+      frames.get(makeCameraPipChannelKey('cam_wrist', 'depth')) ??
+      frames.get(makeCameraPipChannelKey('third_person', 'depth')) ??
+      frames.get(makeCameraPipChannelKey('cam_front', 'depth'));
+    if (directDepth && directDepth.encoding === 'depth16_png_b64') return directDepth;
     for (const f of frames.values()) {
       if (f.encoding === 'depth16_png_b64') return f;
     }
@@ -251,7 +295,11 @@ export function selectLiveCameraFrame(
   }
 
   if (camView === 'wrist') {
-    const direct = frames.get('wrist') ?? frames.get('cam_wrist');
+    const direct =
+      frames.get(makeCameraPipChannelKey('wrist', 'color')) ??
+      frames.get(makeCameraPipChannelKey('cam_wrist', 'color')) ??
+      frames.get('wrist') ??
+      frames.get('cam_wrist');
     if (direct && direct.encoding !== 'depth16_png_b64') return direct;
     for (const f of frames.values()) {
       if (f.camera_id.includes('wrist') && f.encoding !== 'depth16_png_b64') return f;
@@ -259,7 +307,13 @@ export function selectLiveCameraFrame(
     return null;
   }
 
-  const directThird = frames.get('third_person') ?? frames.get('cam_front') ?? frames.get('third');
+  const directThird =
+    frames.get(makeCameraPipChannelKey('third_person', 'color')) ??
+    frames.get(makeCameraPipChannelKey('cam_front', 'color')) ??
+    frames.get(makeCameraPipChannelKey('third', 'color')) ??
+    frames.get('third_person') ??
+    frames.get('cam_front') ??
+    frames.get('third');
   if (directThird && directThird.encoding !== 'depth16_png_b64') return directThird;
   for (const f of frames.values()) {
     if (
@@ -276,6 +330,35 @@ function rgbStr(rgb: [number, number, number]): string {
   return `rgb(${rgb[0]},${rgb[1]},${rgb[2]})`;
 }
 
+function drawLegendLabelPill(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  rightX: number,
+  topY: number
+): void {
+  const padX = 3;
+  const pillH = 11;
+  const measuredW =
+    typeof ctx.measureText === 'function' ? Math.ceil(ctx.measureText(text).width) : text.length * 5;
+  const pillW = Math.max(24, measuredW + padX * 2);
+  const pillX = rightX - pillW;
+
+  ctx.fillStyle = readCssToken('--pip-tag-bg', 'rgba(11, 13, 17, 0.74)');
+  ctx.fillRect(pillX, topY, pillW, pillH);
+  ctx.strokeStyle = readCssToken('--border-subtle', 'rgba(255, 255, 255, 0.12)');
+  ctx.lineWidth = 1;
+  ctx.strokeRect(pillX, topY, pillW, pillH);
+
+  ctx.fillStyle = readCssToken('--pip-tag-text', '#D4DBE6');
+  ctx.textAlign = 'right';
+  ctx.fillText(text, rightX - padX, topY + 8.5);
+}
+
+/**
+ * Draws the Turbo/Viridis depth colorbar legend with standard metric Depth16 polarity
+ * (top = depth_min_m near/norm=0, bottom = depth_max_m far/norm=1) and tokenized
+ * `--pip-tag-bg` label pills for crisp contrast in both Light and Dark themes (P2-3, P2-5).
+ */
 function drawDepthColorbarLegend(
   ctx: CanvasRenderingContext2D,
   w: number,
@@ -292,8 +375,8 @@ function drawDepthColorbarLegend(
   const grad = ctx.createLinearGradient(0, barY, 0, barY + barH);
   for (let i = 0; i <= 8; i++) {
     const frac = i / 8;
-    // Top = near (high warmth/bright), Bottom = far
-    grad.addColorStop(frac, rgbStr(sampleDepthColormap(1 - frac, colormap)));
+    // Standard metric Depth16: top = near (minM -> 0.0), bottom = far (maxM -> 1.0)
+    grad.addColorStop(frac, rgbStr(sampleDepthColormap(frac, colormap)));
   }
 
   ctx.save();
@@ -304,17 +387,16 @@ function drawDepthColorbarLegend(
   ctx.strokeRect(barX, barY, barW, barH);
 
   ctx.font = `600 8px ${readCssToken('--font-mono', 'ui-monospace, monospace')}`;
-  ctx.textAlign = 'right';
-  ctx.fillStyle = readCssToken('--pip-tag-text', '#D4DBE6');
-  ctx.fillText(`${minM.toFixed(2)}m`, barX - 3, barY + 7);
-  ctx.fillText(`${maxM.toFixed(2)}m`, barX - 3, barY + barH);
+  drawLegendLabelPill(ctx, `${minM.toFixed(2)}m`, barX - 3, barY - 1);
+  drawLegendLabelPill(ctx, `${maxM.toFixed(2)}m`, barX - 3, barY + barH - 10);
   ctx.restore();
 }
 
 /**
  * High-fidelity Canvas 2D procedural Robot Camera PiP renderer for Offline Demo mode
- * and safe fallback when live WS frame decoding fails.
+ * and safe fallback when live WS frame decoding is unavailable.
  * Strictly reads RGB-mode colors from CSS Design Tokens for full Dark & Light theme compliance.
+ * Depth mode follows standard metric Depth16 polarity (near=low/0.0, far=high/1.0).
  */
 export function renderRobotCameraPiP(
   canvas: HTMLCanvasElement,
@@ -335,9 +417,10 @@ export function renderRobotCameraPiP(
 
   const bg = ctx.createLinearGradient(0, 0, 0, h);
   if (isDepth) {
-    bg.addColorStop(0, rgbStr(sampleDepthColormap(0.08, colormap)));
-    bg.addColorStop(0.55, rgbStr(sampleDepthColormap(0.32, colormap)));
-    bg.addColorStop(1, rgbStr(sampleDepthColormap(0.58, colormap)));
+    // Far backdrop (high metric depth -> 0.90) to mid-tabletop (0.55)
+    bg.addColorStop(0, rgbStr(sampleDepthColormap(0.92, colormap)));
+    bg.addColorStop(0.55, rgbStr(sampleDepthColormap(0.72, colormap)));
+    bg.addColorStop(1, rgbStr(sampleDepthColormap(0.50, colormap)));
   } else {
     bg.addColorStop(0, readCssToken('--pip-canvas-bg-top', '#141923'));
     bg.addColorStop(1, readCssToken('--pip-canvas-bg-bot', '#0C0F14'));
@@ -389,8 +472,10 @@ export function renderRobotCameraPiP(
   const obsX = isThird ? w * 0.5 + (obsPos[0] - 0.12) * 165 : w * 0.5 + (obsPos[0] - eePos[0]) * 240;
   const obsY = isThird ? h * 0.54 + (0.32 - obsPos[1]) * 90 : h * 0.52 + (obsPos[2] - eePos[2]) * 200;
   if (obsX > -12 && obsX < w + 12 && obsY > -12 && obsY < h + 12) {
-    ctx.fillStyle = isDepth ? rgbStr(sampleDepthColormap(0.68, colormap)) : readCssToken('--sem-force-bg', 'rgba(245,158,11,0.2)');
-    ctx.strokeStyle = isDepth ? rgbStr(sampleDepthColormap(0.8, colormap)) : forceColor;
+    ctx.fillStyle = isDepth
+      ? rgbStr(sampleDepthColormap(0.38, colormap))
+      : readCssToken('--sem-force-bg', 'rgba(245,158,11,0.2)');
+    ctx.strokeStyle = isDepth ? rgbStr(sampleDepthColormap(0.26, colormap)) : forceColor;
     ctx.lineWidth = 1.2;
     ctx.fillRect(obsX - 10, obsY - 10, 20, 20);
     ctx.strokeRect(obsX - 10, obsY - 10, 20, 20);
@@ -401,7 +486,7 @@ export function renderRobotCameraPiP(
     const tzX = w * 0.5 + (-0.16 - 0.12) * 165;
     const tzY = h * 0.72;
     ctx.save();
-    ctx.strokeStyle = isDepth ? rgbStr(sampleDepthColormap(0.5, colormap)) : okColor;
+    ctx.strokeStyle = isDepth ? rgbStr(sampleDepthColormap(0.55, colormap)) : okColor;
     ctx.setLineDash([3, 2]);
     ctx.beginPath();
     ctx.ellipse(tzX, tzY, 16, 7, 0, 0, Math.PI * 2);
@@ -415,7 +500,7 @@ export function renderRobotCameraPiP(
     const eeScreenY = h * 0.52 + (0.34 - eePos[1]) * 95;
     const elbowX = (baseX + eeScreenX) * 0.5 - 12;
     const elbowY = Math.min(baseY, eeScreenY) - 24;
-    ctx.strokeStyle = isDepth ? rgbStr(sampleDepthColormap(0.84, colormap)) : gripperFill;
+    ctx.strokeStyle = isDepth ? rgbStr(sampleDepthColormap(0.18, colormap)) : gripperFill;
     ctx.lineWidth = 5;
     ctx.lineCap = 'round';
     ctx.beginPath();
@@ -425,15 +510,15 @@ export function renderRobotCameraPiP(
     ctx.stroke();
   }
 
-  // Ceramic mug body + handle
+  // Ceramic mug body + handle (closer metric depth -> lower norm ~0.22)
   ctx.beginPath();
   ctx.arc(cx, cy, rad, 0, Math.PI * 2);
   ctx.fillStyle = isDepth
-    ? rgbStr(sampleDepthColormap(0.82, colormap))
+    ? rgbStr(sampleDepthColormap(0.22, colormap))
     : readCssToken('--sem-human-bg', 'rgba(6, 182, 212, 0.24)');
   ctx.fill();
   ctx.strokeStyle = isDepth
-    ? rgbStr(sampleDepthColormap(0.95, colormap))
+    ? rgbStr(sampleDepthColormap(0.12, colormap))
     : slip
       ? alertColor
       : humanColor;
@@ -445,11 +530,13 @@ export function renderRobotCameraPiP(
   ctx.arc(cx + rad * 0.92, cy, Math.max(4, rad * 0.34), -Math.PI * 0.45, Math.PI * 0.45);
   ctx.stroke();
 
-  // Wrist gripper jaws
+  // Wrist gripper jaws (closest to wrist camera -> lowest metric depth ~0.06)
   if (!isThird) {
     const gap = 16 + gripperOpen * 38;
-    ctx.fillStyle = isDepth ? rgbStr(sampleDepthColormap(0.94, colormap)) : gripperFill;
-    ctx.strokeStyle = isDepth ? rgbStr(sampleDepthColormap(1.0, colormap)) : readCssToken('--border-strong', 'rgba(255,255,255,0.2)');
+    ctx.fillStyle = isDepth ? rgbStr(sampleDepthColormap(0.06, colormap)) : gripperFill;
+    ctx.strokeStyle = isDepth
+      ? rgbStr(sampleDepthColormap(0.02, colormap))
+      : readCssToken('--border-strong', 'rgba(255,255,255,0.2)');
     ctx.lineWidth = 1;
     ctx.fillRect(w / 2 - gap - 15, h - 34, 15, 34);
     ctx.strokeRect(w / 2 - gap - 15, h - 34, 15, 34);
@@ -510,11 +597,36 @@ export interface RobotCameraPipElements {
   viewTabs: NodeListOf<HTMLButtonElement> | HTMLButtonElement[];
 }
 
-interface CachedDecodedImage {
+interface DecodedFrameEntry {
   signature: string;
   img: HTMLImageElement;
-  loaded: boolean;
+  frame: CameraPipFrameMsg;
+}
+
+interface PendingFrameDecode {
+  signature: string;
+  img: HTMLImageElement;
+  frame: CameraPipFrameMsg;
   failed: boolean;
+}
+
+interface CameraChannelSlot {
+  ready: DecodedFrameEntry | null;
+  pending: PendingFrameDecode | null;
+}
+
+const MAX_DEPTH_COLOR_CACHE = 4;
+
+function detachImageHandlers(img: HTMLImageElement | null | undefined): void {
+  if (!img) return;
+  img.onload = null;
+  img.onerror = null;
+}
+
+function makeFrameSignature(channelKey: string, frame: CameraPipFrameMsg): string {
+  const head = frame.data_b64.slice(0, 16);
+  const tail = frame.data_b64.slice(-16);
+  return `${channelKey}:${frame.encoding}:${frame.sim_step}:${frame.sim_time_ns}:${frame.data_b64.length}:${head}:${tail}`;
 }
 
 /**
@@ -522,9 +634,12 @@ interface CachedDecodedImage {
  * - Pointer drag with viewport boundary clamping + resize re-clamping
  * - Collapse / expand toggle with position preservation & re-clamping
  * - Wrist RGB / 3rd Person RGB / Depth (Turbo & Viridis) view switching
- * - Live WS camera_pip_frame decoding (rgb8_png_b64, jpeg_b64, depth16_png_b64)
- *   with safe error fallback and zero URL leaks
- * - AbortController cleanup in dispose()
+ * - Composite `(camera_id, channel)` double-buffered `(ready, pending)` async decoding
+ *   so incoming WS frames never flicker back to offline Canvas 2D (P1-1, P1-2)
+ * - Strict Risk R1 honest provenance: shows 'Native · <platform_tag>' ONLY when the active
+ *   PiP view actually renders a live WS camera frame (P1-3)
+ * - Precomputed 256-entry depth LUT + per-frame colorized ImageData caching (P2-2, P2-5)
+ * - AbortController + Image callback cleanup in dispose()
  */
 export class RobotCameraPipController {
   private els: RobotCameraPipElements;
@@ -532,10 +647,12 @@ export class RobotCameraPipController {
   private camView: PipCameraView = 'wrist';
   private colormap: DepthColormap = 'turbo';
   private collapsed = false;
+  private disposed = false;
   private hasCustomPosition = false;
   private customX = 14;
   private customY = 14;
-  private decodedCache = new Map<string, CachedDecodedImage>();
+  private channelSlots = new Map<string, CameraChannelSlot>();
+  private depthColorCache = new Map<string, ImageData>();
   private depthScratchCanvas: HTMLCanvasElement | null = null;
   private resizeObserver: ResizeObserver | null = null;
 
@@ -577,7 +694,12 @@ export class RobotCameraPipController {
   }
 
   clearDecodedFrames(): void {
-    this.decodedCache.clear();
+    for (const slot of this.channelSlots.values()) {
+      detachImageHandlers(slot.pending?.img);
+      detachImageHandlers(slot.ready?.img);
+    }
+    this.channelSlots.clear();
+    this.depthColorCache.clear();
   }
 
   clampCurrentPositionToViewport(): void {
@@ -588,7 +710,7 @@ export class RobotCameraPipController {
     const clamped = clampPipPosition(
       this.customX,
       this.customY,
-      rect.width || 276,
+      rect.width || 282,
       rect.height || (this.collapsed ? 34 : 210),
       parent.width,
       parent.height,
@@ -598,139 +720,206 @@ export class RobotCameraPipController {
   }
 
   render(input: PipRenderInput): void {
-    const badges = formatPipPolicyBadges(input.policyStatus, input.controlState);
-    const provenance = formatPipProvenance(
-      input.authority,
-      input.platformTag,
-      input.isLiveConnected
-    );
+    if (this.disposed) return;
 
+    const badges = formatPipPolicyBadges(input.policyStatus, input.controlState);
     this.els.policyNameEl.textContent = badges.policyName;
     this.els.policyMetricsEl.textContent = `${badges.hzText} · ${badges.latencyText}`;
     this.els.chunkBadgeEl.textContent = badges.chunkText;
     this.els.clockBadgeEl.textContent = badges.clockMode;
     this.els.stateBadgeEl.textContent = badges.stateLabel;
-    this.els.provenanceBadgeEl.textContent = provenance.label;
-    this.els.provenanceBadgeEl.classList.toggle('native', provenance.isNative);
-
-    if (this.collapsed) return;
 
     const liveFrame = input.isLiveConnected
       ? selectLiveCameraFrame(input.liveFrames, this.camView)
       : null;
 
-    if (liveFrame && this.tryRenderLiveFrame(liveFrame)) {
-      return;
+    let hasLiveRenderedFrame = false;
+
+    if (this.collapsed) {
+      // Keep double-buffer decode current without drawing; provenance still requires a ready live frame
+      if (liveFrame) {
+        const slot = this.scheduleLiveDecode(liveFrame);
+        hasLiveRenderedFrame = Boolean(slot?.ready);
+      }
+    } else {
+      if (liveFrame) {
+        hasLiveRenderedFrame = this.tryRenderLiveFrame(liveFrame);
+      }
+      if (!hasLiveRenderedFrame) {
+        renderRobotCameraPiP(
+          this.els.canvas,
+          this.els.tagEl,
+          input.frame,
+          this.camView,
+          input.controlState,
+          this.colormap
+        );
+      }
     }
 
-    renderRobotCameraPiP(
-      this.els.canvas,
-      this.els.tagEl,
-      input.frame,
-      this.camView,
-      input.controlState,
-      this.colormap
+    // P1-3 (Risk R1): Show 'Native · <platform_tag>' ONLY when a live camera frame was rendered
+    const provenance = formatPipProvenance(
+      input.authority,
+      input.platformTag,
+      input.isLiveConnected,
+      hasLiveRenderedFrame
     );
+    this.els.provenanceBadgeEl.textContent = provenance.label;
+    this.els.provenanceBadgeEl.classList.toggle('native', provenance.isNative);
+  }
+
+  private scheduleLiveDecode(liveFrame: CameraPipFrameMsg): CameraChannelSlot | null {
+    if (this.disposed || typeof Image === 'undefined') return null;
+    const dataUrl = buildSafeCameraDataUrl(liveFrame.encoding, liveFrame.data_b64);
+    if (!dataUrl) return null;
+
+    const channelKey = makeCameraPipChannelKey(liveFrame.camera_id, liveFrame.encoding);
+    const sig = makeFrameSignature(channelKey, liveFrame);
+
+    let slot = this.channelSlots.get(channelKey);
+    if (!slot) {
+      slot = { ready: null, pending: null };
+      this.channelSlots.set(channelKey, slot);
+    }
+
+    // P1-2: Never evict slot.ready while decoding a newer frame in slot.pending
+    if (slot.ready?.signature !== sig && slot.pending?.signature !== sig) {
+      if (slot.pending) {
+        detachImageHandlers(slot.pending.img);
+      }
+
+      const img = new Image();
+      const pending: PendingFrameDecode = {
+        signature: sig,
+        img,
+        frame: liveFrame,
+        failed: false,
+      };
+      slot.pending = pending;
+
+      img.onload = () => {
+        if (this.disposed) return;
+        const currentSlot = this.channelSlots.get(channelKey);
+        if (!currentSlot || currentSlot.pending !== pending) return;
+        detachImageHandlers(img);
+        currentSlot.ready = {
+          signature: pending.signature,
+          img: pending.img,
+          frame: pending.frame,
+        };
+        currentSlot.pending = null;
+      };
+
+      img.onerror = () => {
+        if (this.disposed) return;
+        const currentSlot = this.channelSlots.get(channelKey);
+        if (!currentSlot || currentSlot.pending !== pending) return;
+        detachImageHandlers(img);
+        pending.failed = true;
+        currentSlot.pending = null;
+      };
+
+      img.src = dataUrl;
+    }
+
+    return slot;
   }
 
   private tryRenderLiveFrame(liveFrame: CameraPipFrameMsg): boolean {
-    if (typeof Image === 'undefined') return false;
-    const dataUrl = buildSafeCameraDataUrl(liveFrame.encoding, liveFrame.data_b64);
-    if (!dataUrl) return false;
-
-    const sig = `${liveFrame.camera_id}:${liveFrame.encoding}:${liveFrame.sim_step}:${liveFrame.data_b64.length}`;
-    let entry = this.decodedCache.get(liveFrame.camera_id);
-
-    if (!entry || entry.signature !== sig) {
-      const img = new Image();
-      const nextEntry: CachedDecodedImage = {
-        signature: sig,
-        img,
-        loaded: false,
-        failed: false,
-      };
-      img.onload = () => {
-        nextEntry.loaded = true;
-      };
-      img.onerror = () => {
-        nextEntry.failed = true;
-      };
-      img.src = dataUrl;
-      this.decodedCache.set(liveFrame.camera_id, nextEntry);
-      entry = nextEntry;
-    }
-
-    if (entry.failed || !entry.loaded) return false;
+    const slot = this.scheduleLiveDecode(liveFrame);
+    if (!slot || !slot.ready) return false;
 
     const ctx = this.els.canvas.getContext('2d');
     if (!ctx) return false;
     const w = this.els.canvas.width;
     const h = this.els.canvas.height;
+    const readyEntry = slot.ready;
+    const readyFrame = readyEntry.frame;
 
     try {
-      if (liveFrame.encoding === 'depth16_png_b64') {
-        this.renderDecodedDepthImage(ctx, entry.img, w, h, liveFrame);
+      if (readyFrame.encoding === 'depth16_png_b64') {
+        this.renderDecodedDepthImage(ctx, readyEntry, w, h);
       } else {
         ctx.clearRect(0, 0, w, h);
-        ctx.drawImage(entry.img, 0, 0, w, h);
+        ctx.drawImage(readyEntry.img, 0, 0, w, h);
       }
-      const depthMin = liveFrame.depth_min_m ?? 0.03;
-      const depthMax = liveFrame.depth_max_m ?? 1.5;
+      const depthMin = readyFrame.depth_min_m ?? 0.03;
+      const depthMax = readyFrame.depth_max_m ?? 1.5;
       this.els.tagEl.textContent =
-        liveFrame.encoding === 'depth16_png_b64'
-          ? `${liveFrame.camera_id.toUpperCase()} · ${this.colormap.toUpperCase()} · ${depthMin.toFixed(2)}–${depthMax.toFixed(2)}m`
-          : `${liveFrame.camera_id.toUpperCase()} · ${liveFrame.width}×${liveFrame.height} · STEP ${liveFrame.sim_step}`;
+        readyFrame.encoding === 'depth16_png_b64'
+          ? `${readyFrame.camera_id.toUpperCase()} · ${this.colormap.toUpperCase()} · ${depthMin.toFixed(2)}–${depthMax.toFixed(2)}m`
+          : `${readyFrame.camera_id.toUpperCase()} · ${readyFrame.width}×${readyFrame.height} · STEP ${readyFrame.sim_step}`;
       return true;
     } catch {
-      entry.failed = true;
+      detachImageHandlers(readyEntry.img);
+      slot.ready = null;
       return false;
     }
   }
 
+  /**
+   * P2-2 & P2-5: Renders a decoded depth16 PNG using precomputed 256-entry LUT and
+   * per-(signature, colormap, width, height) ImageData caching.
+   * Polarity: standard metric Depth16 (near = dark/0 -> LUT[0], far = bright/255 -> LUT[255]).
+   */
   private renderDecodedDepthImage(
     ctx: CanvasRenderingContext2D,
-    img: HTMLImageElement,
+    entry: DecodedFrameEntry,
     w: number,
-    h: number,
-    liveFrame: CameraPipFrameMsg
+    h: number
   ): void {
-    if (!this.depthScratchCanvas && typeof document !== 'undefined') {
-      this.depthScratchCanvas = document.createElement('canvas');
+    const cacheKey = `${entry.signature}:${this.colormap}:${w}x${h}`;
+    let colorized = this.depthColorCache.get(cacheKey);
+
+    if (!colorized) {
+      if (!this.depthScratchCanvas && typeof document !== 'undefined') {
+        this.depthScratchCanvas = document.createElement('canvas');
+      }
+      const scratch = this.depthScratchCanvas;
+      if (!scratch) {
+        ctx.drawImage(entry.img, 0, 0, w, h);
+        return;
+      }
+      if (scratch.width !== w || scratch.height !== h) {
+        scratch.width = w;
+        scratch.height = h;
+      }
+      const sctx = scratch.getContext('2d', { willReadFrequently: true });
+      if (!sctx) {
+        ctx.drawImage(entry.img, 0, 0, w, h);
+        return;
+      }
+      sctx.drawImage(entry.img, 0, 0, w, h);
+      const imgData = sctx.getImageData(0, 0, w, h);
+      const data = imgData.data;
+      const lut = getDepthColormapLut(this.colormap);
+
+      // Standard metric Depth16 polarity: raw 8-bit PNG intensity 0 (near/depth_min_m) -> LUT[0],
+      // 255 (far/depth_max_m) -> LUT[255].
+      for (let i = 0; i < data.length; i += 4) {
+        const lutOff = (data[i] ?? 0) * 3;
+        data[i] = lut[lutOff] ?? 0;
+        data[i + 1] = lut[lutOff + 1] ?? 0;
+        data[i + 2] = lut[lutOff + 2] ?? 0;
+        data[i + 3] = 255;
+      }
+
+      if (this.depthColorCache.size >= MAX_DEPTH_COLOR_CACHE) {
+        const oldestKey = this.depthColorCache.keys().next().value;
+        if (oldestKey !== undefined) this.depthColorCache.delete(oldestKey);
+      }
+      this.depthColorCache.set(cacheKey, imgData);
+      colorized = imgData;
     }
-    const scratch = this.depthScratchCanvas;
-    if (!scratch) {
-      ctx.drawImage(img, 0, 0, w, h);
-      return;
-    }
-    if (scratch.width !== w || scratch.height !== h) {
-      scratch.width = w;
-      scratch.height = h;
-    }
-    const sctx = scratch.getContext('2d', { willReadFrequently: true });
-    if (!sctx) {
-      ctx.drawImage(img, 0, 0, w, h);
-      return;
-    }
-    sctx.drawImage(img, 0, 0, w, h);
-    const imgData = sctx.getImageData(0, 0, w, h);
-    const data = imgData.data;
-    for (let i = 0; i < data.length; i += 4) {
-      // Grayscale intensity proxy from decoded PNG (near=bright or far=bright normalized 0..1)
-      const norm = (data[i] ?? 0) / 255;
-      const [r, g, b] = sampleDepthColormap(norm, this.colormap);
-      data[i] = r;
-      data[i + 1] = g;
-      data[i + 2] = b;
-      data[i + 3] = 255;
-    }
-    ctx.putImageData(imgData, 0, 0);
+
+    ctx.putImageData(colorized, 0, 0);
     drawDepthColorbarLegend(
       ctx,
       w,
       h,
       this.colormap,
-      liveFrame.depth_min_m ?? 0.03,
-      liveFrame.depth_max_m ?? 1.5
+      entry.frame.depth_min_m ?? 0.03,
+      entry.frame.depth_max_m ?? 1.5
     );
   }
 
@@ -848,10 +1037,11 @@ export class RobotCameraPipController {
   }
 
   dispose(): void {
+    this.disposed = true;
     this.abortController.abort();
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
-    this.decodedCache.clear();
+    this.clearDecodedFrames();
     this.depthScratchCanvas = null;
   }
 }

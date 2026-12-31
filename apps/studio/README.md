@@ -36,4 +36,4 @@ You can also click **Viewer** in the top bar to preview Zero-Chrome mode or **Ex
 - `200ms` (`100–500ms`) authority/takeover handoff blender: `apps/studio/src/protocol/handoff.ts`
 - Live WebSocket client with reconnect, strict runtime validation, & offline downgrade: `apps/studio/src/protocol/wsClient.ts`
 - Mode C Robot Camera PiP (Wrist / 3rd View / Turbo & Viridis Depth): `apps/studio/src/viewport/cameraPip.ts`
-- Mode C Joint & Grasp Telemetry (limits, torque saturation `>85%` Amber / `>=100%` Crimson, EE error mm, Grasp Slip): `apps/studio/src/telemetry/jointTelemetry.ts`
+- Mode C Joint & Grasp Telemetry (limits, torque saturation `>=85%` Amber / `>=100%` Crimson, EE error mm, Grasp Slip): `apps/studio/src/telemetry/jointTelemetry.ts`
