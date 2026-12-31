@@ -87,6 +87,13 @@ pub fn render_view(
     width: u32,
     height: u32,
 ) -> RenderedImage {
+    if width == 0 || height == 0 {
+        return RenderedImage {
+            width,
+            height,
+            rgb: Vec::new(),
+        };
+    }
     let tris = collect_scene_triangles(scene, bodies);
     let (center, radius) = compute_scene_bounds(&tris, contacts);
 
@@ -211,6 +218,13 @@ pub fn render_four_view_sheet(
     quad_width: u32,
     quad_height: u32,
 ) -> RenderedImage {
+    if quad_width == 0 || quad_height == 0 {
+        return RenderedImage {
+            width: 0,
+            height: 0,
+            rgb: Vec::new(),
+        };
+    }
     let views = render_four_views(scene, bodies, contacts, quad_width, quad_height);
     let qw = quad_width as usize;
     let qh = quad_height as usize;
@@ -245,26 +259,24 @@ pub fn render_four_view_sheet(
     }
 }
 
+fn safe_dquat_wxyz(quat: [f64; 4]) -> DQuat {
+    match actua_kernel::validate_and_normalize_quat(quat) {
+        Ok(q) => DQuat::from_xyzw(q[1], q[2], q[3], q[0]),
+        Err(_) => DQuat::IDENTITY,
+    }
+}
+
 fn collect_scene_triangles(scene: &SceneSpec, bodies: &[BodyState]) -> Vec<TriMesh3> {
     let live: HashMap<&str, &BodyState> = bodies.iter().map(|b| (b.name.as_str(), b)).collect();
     let mut tris = Vec::with_capacity(512);
 
     for entity in &scene.entities {
         let (pos, quat) = if let Some(b) = live.get(entity.name.as_str()) {
-            (
-                DVec3::from_array(b.pos),
-                DQuat::from_xyzw(b.quat[1], b.quat[2], b.quat[3], b.quat[0]).normalize(),
-            )
+            (DVec3::from_array(b.pos), safe_dquat_wxyz(b.quat))
         } else {
             (
                 DVec3::from_array(entity.pose.pos),
-                DQuat::from_xyzw(
-                    entity.pose.quat[1],
-                    entity.pose.quat[2],
-                    entity.pose.quat[3],
-                    entity.pose.quat[0],
-                )
-                .normalize(),
+                safe_dquat_wxyz(entity.pose.quat),
             )
         };
         let color = [
@@ -547,10 +559,13 @@ fn camera_for_view(view: DebugView, center: Vec3, radius: f32) -> (Vec3, Vec3) {
 
 fn project_point(vp: Mat4, p: Vec3, w: usize, h: usize) -> Option<(f32, f32, f32)> {
     let clip: Vec4 = vp * Vec4::new(p.x, p.y, p.z, 1.0);
-    if clip.w <= 1e-4 {
+    if !clip.w.is_finite() || clip.w <= 1e-4 {
         return None;
     }
     let ndc = clip.truncate() / clip.w;
+    if !ndc.is_finite() {
+        return None;
+    }
     let sx = (ndc.x * 0.5 + 0.5) * (w as f32);
     let sy = (1.0 - (ndc.y * 0.5 + 0.5)) * (h as f32);
     Some((sx, sy, ndc.z))
@@ -608,7 +623,7 @@ fn rasterize_triangle(
             let w2 = edge_fn(p0.0, p0.1, p1.0, p1.1, px, py) * sign;
             if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
                 let z = (w0 * p0.2 + w1 * p1.2 + w2 * p2.2) * (inv_area * sign);
-                if (-1.0..=1.0).contains(&z) {
+                if (0.0..=1.0).contains(&z) {
                     let pidx = (y as usize) * w + (x as usize);
                     if z < zbuf[pidx] {
                         zbuf[pidx] = z;
@@ -698,7 +713,7 @@ fn draw_line_3d(
         let x = (p0.0 + dx * t).round() as i32;
         let y = (p0.1 + dy * t).round() as i32;
         let z = p0.2 + (p1.2 - p0.2) * t;
-        if x >= 0 && x < w as i32 && y >= 0 && y < h as i32 && (-1.0..=1.0).contains(&z) {
+        if x >= 0 && x < w as i32 && y >= 0 && y < h as i32 && (0.0..=1.0).contains(&z) {
             let pidx = (y as usize) * w + (x as usize);
             if z <= zbuf[pidx] {
                 zbuf[pidx] = z;

@@ -197,3 +197,153 @@ fn cli_mcp_stdio_subcommand_full_workflow() {
 
     let _ = std::fs::remove_dir_all(&tmp_out);
 }
+
+#[test]
+fn cli_gate_contracts_lint_strict_eval_format_run_replay_and_invalid_args() {
+    let root = workspace_root();
+    let scen_a = root.join("examples/scenario_a_ramp.actua");
+
+    let tmp = std::env::temp_dir().join(format!("actua-cli-gates-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // P0-1: actua lint --strict --format json on valid scene
+    let lint_ok = Command::new(actua_bin())
+        .args([
+            "lint",
+            "--strict",
+            "--format",
+            "json",
+            scen_a.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        lint_ok.status.success(),
+        "lint --strict --format json failed"
+    );
+    let lint_ok_v: Value = serde_json::from_slice(&lint_ok.stdout).unwrap();
+    assert_eq!(lint_ok_v["committed"], true);
+    assert_eq!(lint_ok_v["rolled_back"], false);
+    assert_eq!(lint_ok_v["errors"], 0);
+
+    // P0-1: actua lint --strict --format json on bad scene -> committed=false, rolled_back=true
+    let bad_file = tmp.join("bad_mass.actua");
+    std::fs::write(
+        &bad_file,
+        "world { gravity: -9.81 m/s^2, dt: 2ms }\nfloor = plane() | mat(\"concrete\")\nb = box(0.2m, 0.2m, 0.2m) | mass(-2.0kg) | at(0, 0, 0.5m)\n",
+    )
+    .unwrap();
+    let lint_bad = Command::new(actua_bin())
+        .args([
+            "lint",
+            "--strict",
+            "--format",
+            "json",
+            bad_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!lint_bad.status.success());
+    let lint_bad_v: Value = serde_json::from_slice(&lint_bad.stdout).unwrap();
+    assert_eq!(lint_bad_v["committed"], false);
+    assert_eq!(lint_bad_v["rolled_back"], true);
+    assert!(lint_bad_v["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["code"] == "PHY-E002"));
+
+    // P0-1: actua eval --format json
+    let eval_ok = Command::new(actua_bin())
+        .args(["eval", "--format", "json", scen_a.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(eval_ok.status.success());
+    let eval_v: Value = serde_json::from_slice(&eval_ok.stdout).unwrap();
+    assert_eq!(eval_v["entities"].as_array().unwrap().len(), 4);
+
+    // P2-2: invalid flags and invalid numbers must return exit code 2
+    for bad_args in [
+        vec!["lint", "--unknown-flag", scen_a.to_str().unwrap()],
+        vec!["lint", "--format", "yaml", scen_a.to_str().unwrap()],
+        vec!["eval", "--bogus", scen_a.to_str().unwrap()],
+        vec![
+            "run",
+            "--scene",
+            scen_a.to_str().unwrap(),
+            "--steps",
+            "notanumber",
+        ],
+        vec![
+            "run",
+            "--scene",
+            scen_a.to_str().unwrap(),
+            "--duration-s",
+            "-1.0",
+        ],
+        vec!["run", "--scene", scen_a.to_str().unwrap(), "--seed", "xyz"],
+    ] {
+        let out = Command::new(actua_bin()).args(&bad_args).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit code 2 for args {:?}, got {:?}",
+            bad_args,
+            out.status.code()
+        );
+    }
+
+    // P1-1: actua run & actua replay deterministic JSON contract match bit-for-bit
+    let run_out = Command::new(actua_bin())
+        .args([
+            "run",
+            "--scene",
+            scen_a.to_str().unwrap(),
+            "--seed",
+            "42",
+            "--steps",
+            "50",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run_out.status.success(),
+        "run --format json failed: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let run_v: Value = serde_json::from_slice(&run_out.stdout).unwrap();
+
+    let replay_out = Command::new(actua_bin())
+        .args([
+            "replay",
+            "--scene",
+            scen_a.to_str().unwrap(),
+            "--seed",
+            "42",
+            "--steps",
+            "50",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        replay_out.status.success(),
+        "replay --format json failed: {}",
+        String::from_utf8_lossy(&replay_out.stderr)
+    );
+    let replay_v: Value = serde_json::from_slice(&replay_out.stdout).unwrap();
+
+    assert_eq!(run_v["steps"], 50);
+    assert_eq!(replay_v["steps"], 50);
+    assert!(run_v["provenance"].is_object());
+    assert!(run_v["state_sha256"].as_str().unwrap().len() == 64);
+    assert_eq!(run_v["state_sha256"], replay_v["state_sha256"]);
+    assert_eq!(run_v["qpos"], replay_v["qpos"]);
+    assert_eq!(run_v["qvel"], replay_v["qvel"]);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

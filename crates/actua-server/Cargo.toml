@@ -11,6 +11,7 @@ description = "Local HTTP + WebSocket simulation server aligned 1:1 with Actua W
 actua-dsl.workspace = true
 actua-kernel.workspace = true
 actua-mj.workspace = true
+actua-mujoco-sys.workspace = true
 actua-timeline.workspace = true
 futures-util.workspace = true
 serde.workspace = true

@@ -16,6 +16,7 @@ actua-dsl.workspace = true
 actua-kernel.workspace = true
 actua-mcp.workspace = true
 actua-mj.workspace = true
+actua-mujoco-sys.workspace = true
 actua-render.workspace = true
 actua-server.workspace = true
 actua-timeline.workspace = true

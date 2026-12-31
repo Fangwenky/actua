@@ -1,7 +1,7 @@
 // Copyright 2026 Actua Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! `actua` CLI binary exposing `eval`, `lint`, `run`, `serve`, and `mcp`.
+//! `actua` CLI binary exposing `eval`, `lint`, `run`, `replay`, `serve`, and `mcp`.
 
 use actua_dsl::{compile_dsl, CompileOptions};
 use actua_kernel::{
@@ -11,12 +11,18 @@ use actua_mcp::{run_stdio_server, Sandbox};
 use actua_mj::MuJoCoKernel;
 use actua_render::{render_four_view_sheet, render_four_views};
 use actua_server::{spawn_server, StudioSession};
-use actua_timeline::TimelineStore;
-use serde_json::json;
+use actua_timeline::{InterventionEvent, TimelineStore};
+use serde_json::{json, Value};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputFormat {
+    Text,
+    Json,
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -28,7 +34,8 @@ fn main() -> ExitCode {
     match args[0].as_str() {
         "eval" => cmd_eval(&args[1..]),
         "lint" => cmd_lint(&args[1..]),
-        "run" => cmd_run(&args[1..]),
+        "run" => cmd_run_or_replay("run", &args[1..]),
+        "replay" => cmd_run_or_replay("replay", &args[1..]),
         "serve" => cmd_serve(&args[1..]),
         "mcp" => cmd_mcp(&args[1..]),
         "--version" | "-V" => {
@@ -47,16 +54,30 @@ fn print_usage() {
     println!(
         "actua {} — Agent-native deterministic physics & embodied AI simulation CLI\n\n\
          USAGE:\n  \
-           actua eval <file.actua> [--json]\n  \
-           actua lint <file.actua> [--json]\n  \
-           actua run <file.actua> [--duration <sec>] [--summary] [--render <dir>] [--export <path>] [--determinism-runs <n>]\n  \
+           actua eval <file.actua> [--json] [--format <json|text>]\n  \
+           actua lint [--strict|--no-strict] [--json] [--format <json|text>] <file.actua>\n  \
+           actua run [<file.actua> | --scene <file.actua> | --bundle <file.actuabundle>] [--log <events.json>] [--seed <n>] [--steps <n>] [--duration <sec> | --duration-s <sec>] [--summary] [--json] [--format <json|text>] [--render <dir>] [--export <path>] [--determinism-runs <n>]\n  \
+           actua replay [<file.actua> | --scene <file.actua> | --bundle <file.actuabundle>] [--log <events.json>] [--seed <n>] [--steps <n>] [--duration-s <sec>] [--format <json|text>]\n  \
            actua serve <file.actua> [--host 127.0.0.1] [--port 7310]\n  \
            actua mcp [--root <dir>]...",
         env!("CARGO_PKG_VERSION")
     );
 }
 
-fn compile_from_file(path: &Path) -> Result<(String, SceneSpec), String> {
+fn parse_format(val: &str) -> Result<OutputFormat, String> {
+    match val.to_ascii_lowercase().as_str() {
+        "json" => Ok(OutputFormat::Json),
+        "text" => Ok(OutputFormat::Text),
+        other => Err(format!(
+            "invalid --format '{other}' (expected 'json' or 'text')"
+        )),
+    }
+}
+
+fn compile_from_file(
+    path: &Path,
+    seed_override: Option<u64>,
+) -> Result<(String, SceneSpec), String> {
     let src = fs::read_to_string(path)
         .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
     let base_dir = path.parent().map(Path::to_path_buf);
@@ -77,6 +98,7 @@ fn compile_from_file(path: &Path) -> Result<(String, SceneSpec), String> {
         .into_iter()
         .collect();
     let opts = CompileOptions {
+        seed_override,
         base_dir,
         cache_dir: Some(cache_dir),
         sandbox_roots,
@@ -88,12 +110,47 @@ fn compile_from_file(path: &Path) -> Result<(String, SceneSpec), String> {
 }
 
 fn cmd_eval(args: &[String]) -> ExitCode {
-    let Some(file) = args.iter().find(|a| !a.starts_with('-')) else {
-        eprintln!("usage: actua eval <file.actua> [--json]");
+    let mut file: Option<String> = None;
+    let mut format = OutputFormat::Text;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                format = OutputFormat::Json;
+                i += 1;
+            }
+            "--format" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --format requires a value ('json' or 'text')");
+                    return ExitCode::from(2);
+                }
+                match parse_format(&args[i + 1]) {
+                    Ok(f) => format = f,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            a if !a.starts_with('-') && file.is_none() => {
+                file = Some(a.to_string());
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unknown or unexpected argument '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let Some(file) = file else {
+        eprintln!("usage: actua eval <file.actua> [--json] [--format <json|text>]");
         return ExitCode::from(2);
     };
-    let as_json = args.iter().any(|a| a == "--json");
-    let (_, scene) = match compile_from_file(Path::new(file)) {
+
+    let (_, scene) = match compile_from_file(Path::new(&file), None) {
         Ok(x) => x,
         Err(e) => {
             eprintln!("eval error: {e}");
@@ -124,8 +181,14 @@ fn cmd_eval(args: &[String]) -> ExitCode {
         "anchors": scene.anchors.len(),
     });
 
-    if as_json {
-        println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+    if format == OutputFormat::Json {
+        match serde_json::to_string_pretty(&summary) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("serialization error: {e}");
+                return ExitCode::from(1);
+            }
+        }
     } else {
         println!(
             "actua eval OK: {} entities, {} joints, {} goals, {} anchors (dt={:.2}ms, seed={})",
@@ -147,25 +210,80 @@ fn cmd_eval(args: &[String]) -> ExitCode {
 }
 
 fn cmd_lint(args: &[String]) -> ExitCode {
-    let Some(file) = args.iter().find(|a| !a.starts_with('-')) else {
-        eprintln!("usage: actua lint <file.actua> [--json]");
+    let mut file: Option<String> = None;
+    let mut strict = true;
+    let mut format = OutputFormat::Text;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--strict" => {
+                strict = true;
+                i += 1;
+            }
+            "--no-strict" => {
+                strict = false;
+                i += 1;
+            }
+            "--json" => {
+                format = OutputFormat::Json;
+                i += 1;
+            }
+            "--format" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --format requires a value ('json' or 'text')");
+                    return ExitCode::from(2);
+                }
+                match parse_format(&args[i + 1]) {
+                    Ok(f) => format = f,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            a if !a.starts_with('-') && file.is_none() => {
+                file = Some(a.to_string());
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unknown or unexpected argument '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let Some(file) = file else {
+        eprintln!(
+            "usage: actua lint [--strict|--no-strict] [--json] [--format <json|text>] <file.actua>"
+        );
         return ExitCode::from(2);
     };
-    let as_json = args.iter().any(|a| a == "--json");
-    let (_, scene) = match compile_from_file(Path::new(file)) {
+
+    let (_, scene) = match compile_from_file(Path::new(&file), None) {
         Ok(x) => x,
         Err(e) => {
-            if as_json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "ok": false,
-                        "errors": 1,
-                        "warnings": 0,
-                        "diagnostics": [{ "code": "DSL-E001", "severity": "error", "message": e }]
-                    }))
-                    .unwrap()
-                );
+            if format == OutputFormat::Json {
+                let payload = json!({
+                    "ok": false,
+                    "committed": false,
+                    "rolled_back": true,
+                    "strict": strict,
+                    "errors": 1,
+                    "warnings": 0,
+                    "diagnostics": [{
+                        "code": "DSL-E001",
+                        "severity": "error",
+                        "category": "dsl_parse_compile",
+                        "entity": Value::Null,
+                        "message": e,
+                        "hint": "Fix Actua DSL v0.1 syntax or semantic declaration error."
+                    }]
+                });
+                if let Ok(s) = serde_json::to_string_pretty(&payload) {
+                    println!("{s}");
+                }
             } else {
                 eprintln!("[ERROR] DSL-E001: {e}");
             }
@@ -175,14 +293,14 @@ fn cmd_lint(args: &[String]) -> ExitCode {
 
     let cfg = LintConfig::default();
     let mut report = lint_scene_static(&scene, &cfg);
-    if !report.has_errors() {
+    if !report.has_errors() || !strict {
         match MuJoCoKernel::from_scene(&scene) {
             Ok(mut k) => lint_zero_step_kernel(&scene, &mut k, &cfg, &mut report),
             Err(err) => {
                 report.diagnostics.push(actua_kernel::Diagnostic {
                     code: "PHY-E004".to_string(),
                     severity: LintSeverity::Error,
-                    category: "kernel_compile_failed".to_string(),
+                    category: "degenerate_geometry".to_string(),
                     entity: None,
                     related_entity: None,
                     span: None,
@@ -205,18 +323,26 @@ fn cmd_lint(args: &[String]) -> ExitCode {
         .iter()
         .filter(|d| d.severity == LintSeverity::Warn)
         .count();
+    let committed = if strict { errors == 0 } else { true };
+    let rolled_back = !committed;
 
-    if as_json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "ok": errors == 0,
-                "errors": errors,
-                "warnings": warnings,
-                "diagnostics": report.diagnostics,
-            }))
-            .unwrap()
-        );
+    if format == OutputFormat::Json {
+        let payload = json!({
+            "ok": errors == 0,
+            "committed": committed,
+            "rolled_back": rolled_back,
+            "strict": strict,
+            "errors": errors,
+            "warnings": warnings,
+            "diagnostics": report.diagnostics,
+        });
+        match serde_json::to_string_pretty(&payload) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("serialization error: {e}");
+                return ExitCode::from(1);
+            }
+        }
     } else {
         for d in &report.diagnostics {
             let sev = match d.severity {
@@ -228,17 +354,22 @@ fn cmd_lint(args: &[String]) -> ExitCode {
         println!("lint result: {errors} error(s), {warnings} warning(s)");
     }
 
-    if errors > 0 {
+    if strict && errors > 0 {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
     }
 }
 
-fn cmd_run(args: &[String]) -> ExitCode {
-    let mut file: Option<String> = None;
-    let mut duration_s: f64 = 1.0;
+fn cmd_run_or_replay(mode: &str, args: &[String]) -> ExitCode {
+    let mut scene_file: Option<String> = None;
+    let mut bundle_file: Option<String> = None;
+    let mut log_file: Option<String> = None;
+    let mut seed_override: Option<u64> = None;
+    let mut steps_override: Option<u64> = None;
+    let mut duration_s: Option<f64> = None;
     let mut show_summary = false;
+    let mut format = OutputFormat::Text;
     let mut render_dir: Option<PathBuf> = None;
     let mut export_path: Option<PathBuf> = None;
     let mut det_runs: usize = 1;
@@ -246,62 +377,248 @@ fn cmd_run(args: &[String]) -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--duration" if i + 1 < args.len() => {
-                duration_s = args[i + 1].parse().unwrap_or(1.0);
+            "--scene" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --scene requires a path");
+                    return ExitCode::from(2);
+                }
+                scene_file = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--bundle" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --bundle requires a path");
+                    return ExitCode::from(2);
+                }
+                bundle_file = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--log" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --log requires a path");
+                    return ExitCode::from(2);
+                }
+                log_file = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--seed" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --seed requires an integer");
+                    return ExitCode::from(2);
+                }
+                match args[i + 1].parse::<u64>() {
+                    Ok(v) => seed_override = Some(v),
+                    Err(_) => {
+                        eprintln!("error: invalid --seed '{}'", args[i + 1]);
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            "--steps" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --steps requires a positive integer");
+                    return ExitCode::from(2);
+                }
+                match args[i + 1].parse::<u64>() {
+                    Ok(v) if v >= 1 => steps_override = Some(v),
+                    _ => {
+                        eprintln!("error: invalid --steps '{}' (must be >= 1)", args[i + 1]);
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            "--duration" | "--duration-s" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: {} requires a positive number", args[i]);
+                    return ExitCode::from(2);
+                }
+                match args[i + 1].parse::<f64>() {
+                    Ok(v) if v.is_finite() && v > 0.0 => duration_s = Some(v),
+                    _ => {
+                        eprintln!(
+                            "error: invalid {} '{}' (must be finite > 0)",
+                            args[i],
+                            args[i + 1]
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
                 i += 2;
             }
             "--summary" => {
                 show_summary = true;
                 i += 1;
             }
-            "--render" if i + 1 < args.len() => {
+            "--json" => {
+                format = OutputFormat::Json;
+                i += 1;
+            }
+            "--format" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --format requires a value ('json' or 'text')");
+                    return ExitCode::from(2);
+                }
+                match parse_format(&args[i + 1]) {
+                    Ok(f) => format = f,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            "--render" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --render requires a directory path");
+                    return ExitCode::from(2);
+                }
                 render_dir = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
-            "--export" if i + 1 < args.len() => {
+            "--export" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --export requires an output path");
+                    return ExitCode::from(2);
+                }
                 export_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
-            "--determinism-runs" if i + 1 < args.len() => {
-                det_runs = args[i + 1].parse().unwrap_or(1).max(1);
+            "--determinism-runs" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --determinism-runs requires a positive integer");
+                    return ExitCode::from(2);
+                }
+                match args[i + 1].parse::<usize>() {
+                    Ok(v) if v >= 1 => det_runs = v,
+                    _ => {
+                        eprintln!(
+                            "error: invalid --determinism-runs '{}' (must be >= 1)",
+                            args[i + 1]
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
                 i += 2;
             }
-            a if !a.starts_with('-') && file.is_none() => {
-                file = Some(a.to_string());
+            a if !a.starts_with('-') && scene_file.is_none() && bundle_file.is_none() => {
+                if a.ends_with(".actuabundle") {
+                    bundle_file = Some(a.to_string());
+                } else {
+                    scene_file = Some(a.to_string());
+                }
                 i += 1;
             }
             other => {
-                eprintln!("unknown option '{other}'");
+                eprintln!("error: unknown or unexpected argument '{other}'");
                 return ExitCode::from(2);
             }
         }
     }
 
-    let Some(file) = file else {
+    if scene_file.is_none() && bundle_file.is_none() {
         eprintln!(
-            "usage: actua run <file.actua> [--duration <sec>] [--summary] [--render <dir>] [--export <path>] [--determinism-runs <n>]"
+            "usage: actua {mode} [<file.actua> | --scene <file.actua> | --bundle <file.actuabundle>] [--seed <n>] [--steps <n>] [--duration-s <sec>] [--format json]"
         );
         return ExitCode::from(2);
-    };
+    }
 
-    let (src, scene) = match compile_from_file(Path::new(&file)) {
-        Ok(x) => x,
-        Err(e) => {
-            eprintln!("run compile error: {e}");
-            return ExitCode::from(1);
+    let mut interventions: Vec<InterventionEvent> = Vec::new();
+    let mut bundle_steps: Option<u64> = None;
+
+    let (src, scene) = if let Some(ref bpath) = bundle_file {
+        let raw = match fs::read_to_string(bpath) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("{mode} bundle read error: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        let bjson: Value = match serde_json::from_str(&raw) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("{mode} bundle parse error: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        let dsl = match bjson.get("dsl_source").and_then(Value::as_str) {
+            Some(s) => s.to_string(),
+            None => {
+                eprintln!("{mode} bundle missing 'dsl_source'");
+                return ExitCode::from(1);
+            }
+        };
+        let bseed = seed_override.or_else(|| bjson.get("seed").and_then(Value::as_u64));
+        bundle_steps = bjson.get("step").and_then(Value::as_u64);
+        if let Some(ev_val) = bjson.get("interventions") {
+            if let Ok(parsed_ev) = serde_json::from_value::<Vec<InterventionEvent>>(ev_val.clone())
+            {
+                interventions = parsed_ev;
+            }
+        }
+        let bdir = Path::new(bpath).parent().map(Path::to_path_buf);
+        let opts = CompileOptions {
+            seed_override: bseed,
+            base_dir: bdir.clone(),
+            cache_dir: bdir.map(|d| d.join(".actua-cache")),
+            load_meshes: true,
+            ..Default::default()
+        };
+        let compiled = match compile_dsl(&dsl, &opts) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("{mode} bundle compile error: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        (dsl, compiled)
+    } else {
+        let path = scene_file.as_deref().unwrap_or("");
+        match compile_from_file(Path::new(path), seed_override) {
+            Ok(x) => x,
+            Err(e) => {
+                eprintln!("{mode} compile error: {e}");
+                return ExitCode::from(1);
+            }
         }
     };
+
+    if let Some(ref lpath) = log_file {
+        let raw = match fs::read_to_string(lpath) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("{mode} log read error: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        match serde_json::from_str::<Vec<InterventionEvent>>(&raw) {
+            Ok(evs) => interventions.extend(evs),
+            Err(e) => {
+                eprintln!("{mode} log parse error: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
 
     let mut kernel = match MuJoCoKernel::from_scene(&scene) {
         Ok(k) => k,
         Err(e) => {
-            eprintln!("run kernel error: {e}");
+            eprintln!("{mode} kernel error: {e}");
             return ExitCode::from(1);
         }
     };
 
     let prov = kernel.provenance();
-    let steps = (duration_s / kernel.dt()).round().max(1.0) as u64;
+    let steps = if let Some(s) = steps_override {
+        s
+    } else if let Some(dur) = duration_s {
+        (dur / kernel.dt()).round().max(1.0) as u64
+    } else if let Some(bs) = bundle_steps {
+        bs.max(1)
+    } else {
+        (1.0 / kernel.dt()).round().max(1.0) as u64
+    };
 
     let mut store = TimelineStore::new(64, 250);
     let root = store.register_root(&src, scene.clone(), &prov);
@@ -309,7 +626,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
         eprintln!("timeline init error: {e}");
         return ExitCode::from(1);
     }
-    let head = match store.advance_branch("main", steps, Vec::new(), &mut kernel) {
+    let head = match store.advance_branch("main", steps, interventions, &mut kernel) {
         Ok(id) => id,
         Err(e) => {
             eprintln!("simulation error: {e}");
@@ -317,15 +634,27 @@ fn cmd_run(args: &[String]) -> ExitCode {
         }
     };
 
-    let state_hash = hex::encode(store.nodes[&head].state_hash);
-    if det_runs > 1 {
-        let base_replay = store
-            .replay_branch("main", MuJoCoKernel::from_scene)
-            .unwrap();
+    // For `replay` mode, always verify replay from CompiledRoot matches stored state bit-for-bit.
+    if mode == "replay" || det_runs > 1 {
+        let base_replay = match store.replay_branch("main", MuJoCoKernel::from_scene) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("replay error: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        if base_replay.state_hash != store.nodes[&head].state_hash {
+            eprintln!("determinism error: replay hash mismatch vs recorded execution");
+            return ExitCode::from(1);
+        }
         for run in 1..det_runs {
-            let r = store
-                .replay_branch("main", MuJoCoKernel::from_scene)
-                .unwrap();
+            let r = match store.replay_branch("main", MuJoCoKernel::from_scene) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("replay error at run {run}: {e}");
+                    return ExitCode::from(1);
+                }
+            };
             if r.state_hash != base_replay.state_hash
                 || r.final_state.bytes != base_replay.final_state.bytes
             {
@@ -333,12 +662,22 @@ fn cmd_run(args: &[String]) -> ExitCode {
                 return ExitCode::from(1);
             }
         }
-        eprintln!(
-            "determinism verified: {det_runs}/{det_runs} runs bit-exact (sha256={state_hash})"
-        );
+        if det_runs > 1 {
+            eprintln!(
+                "determinism verified: {det_runs}/{det_runs} runs bit-exact (sha256={})",
+                hex::encode(base_replay.state_hash)
+            );
+        }
     }
 
-    let summary = store.observe_summary("main", 25).unwrap();
+    let state_hash = hex::encode(store.nodes[&head].state_hash);
+    let summary = match store.observe_summary("main", 25) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("summary aggregation error: {e}");
+            return ExitCode::from(1);
+        }
+    };
 
     if let Some(dir) = render_dir {
         if let Err(e) = fs::create_dir_all(&dir) {
@@ -395,16 +734,35 @@ fn cmd_run(args: &[String]) -> ExitCode {
                 }
                 fs::write(&exp, csv).map_err(|e| e.to_string())
             }
+            "actuabundle" => {
+                let events = store.branch_events("main").unwrap_or_default();
+                let bundle = json!({
+                    "format": "actuabundle/v1",
+                    "branch": "main",
+                    "provenance": prov,
+                    "seed": scene.world.seed,
+                    "step": steps,
+                    "state_sha256": state_hash,
+                    "dsl_source": src,
+                    "interventions": events,
+                    "observe_summary": summary,
+                });
+                serde_json::to_vec_pretty(&bundle)
+                    .map_err(|e| e.to_string())
+                    .and_then(|b| fs::write(&exp, b).map_err(|e| e.to_string()))
+            }
             _ => {
                 let bundle = json!({
                     "provenance": prov,
+                    "seed": scene.world.seed,
                     "steps": steps,
                     "sim_time_s": kernel.sim_time(),
                     "state_sha256": state_hash,
                     "summary": summary,
                 });
-                fs::write(&exp, serde_json::to_vec_pretty(&bundle).unwrap())
+                serde_json::to_vec_pretty(&bundle)
                     .map_err(|e| e.to_string())
+                    .and_then(|b| fs::write(&exp, b).map_err(|e| e.to_string()))
             }
         };
         if let Err(e) = write_res {
@@ -413,11 +771,36 @@ fn cmd_run(args: &[String]) -> ExitCode {
         }
     }
 
-    if show_summary {
-        println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+    if format == OutputFormat::Json {
+        let payload = json!({
+            "mode": mode,
+            "provenance": prov,
+            "seed": scene.world.seed,
+            "steps": steps,
+            "sim_time_s": kernel.sim_time(),
+            "state_sha256": state_hash,
+            "qpos": kernel.qpos(),
+            "qvel": kernel.qvel(),
+            "summary": summary,
+        });
+        match serde_json::to_string_pretty(&payload) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("serialization error: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    } else if show_summary {
+        match serde_json::to_string_pretty(&summary) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("serialization error: {e}");
+                return ExitCode::from(1);
+            }
+        }
     } else {
         println!(
-            "actua run OK: steps={steps}, sim_time={:.3}s, platform={}, sha256={}",
+            "actua {mode} OK: steps={steps}, sim_time={:.3}s, platform={}, sha256={}",
             kernel.sim_time(),
             prov.platform_tag,
             &state_hash[..16]
@@ -434,12 +817,26 @@ fn cmd_serve(args: &[String]) -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--host" if i + 1 < args.len() => {
+            "--host" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --host requires an address");
+                    return ExitCode::from(2);
+                }
                 host = args[i + 1].clone();
                 i += 2;
             }
-            "--port" if i + 1 < args.len() => {
-                port = args[i + 1].parse().unwrap_or(7310);
+            "--port" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --port requires a port number");
+                    return ExitCode::from(2);
+                }
+                match args[i + 1].parse::<u16>() {
+                    Ok(p) => port = p,
+                    Err(_) => {
+                        eprintln!("error: invalid --port '{}'", args[i + 1]);
+                        return ExitCode::from(2);
+                    }
+                }
                 i += 2;
             }
             a if !a.starts_with('-') && file.is_none() => {
@@ -447,7 +844,7 @@ fn cmd_serve(args: &[String]) -> ExitCode {
                 i += 1;
             }
             other => {
-                eprintln!("unknown option '{other}'");
+                eprintln!("error: unknown or unexpected argument '{other}'");
                 return ExitCode::from(2);
             }
         }
@@ -458,7 +855,7 @@ fn cmd_serve(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
 
-    let (src, scene) = match compile_from_file(Path::new(&file)) {
+    let (src, scene) = match compile_from_file(Path::new(&file), None) {
         Ok(x) => x,
         Err(e) => {
             eprintln!("serve compile error: {e}");
@@ -480,7 +877,13 @@ fn cmd_serve(args: &[String]) -> ExitCode {
     };
 
     let bind = format!("{host}:{port}");
-    let rt = tokio::runtime::Runtime::new().expect("failed to start tokio runtime");
+    let rt = match tokio::runtime::Runtime::new() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("failed to start tokio runtime: {e}");
+            return ExitCode::from(1);
+        }
+    };
     rt.block_on(async move {
         match spawn_server(&bind, session).await {
             Ok(srv) => {
@@ -506,12 +909,16 @@ fn cmd_mcp(args: &[String]) -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--root" if i + 1 < args.len() => {
+            "--root" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --root requires a directory path");
+                    return ExitCode::from(2);
+                }
                 roots.push(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             other => {
-                eprintln!("unknown option '{other}'");
+                eprintln!("error: unknown argument '{other}'");
                 return ExitCode::from(2);
             }
         }

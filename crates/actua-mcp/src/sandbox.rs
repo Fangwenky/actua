@@ -4,7 +4,8 @@
 //! Strict `--root` filesystem sandbox for `actua-mcp`.
 //!
 //! Rejects path traversal (`..`), absolute paths outside configured roots,
-//! and symlinks whose canonical target escapes `--root`.
+//! symlinks whose canonical target escapes `--root`, and dangling intermediate
+//! directory symlinks pointing outside `--root`.
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -59,30 +60,45 @@ impl Sandbox {
     }
 
     /// Resolve and verify an existing path for reading (expands all symlinks).
+    ///
+    /// For relative paths, searches ALL configured `--root` directories in order,
+    /// returning the first existing canonical path that remains strictly inside a root.
     pub fn resolve_read(&self, raw: &str) -> Result<PathBuf, SandboxError> {
         if raw.trim().is_empty() {
             return Err(SandboxError::EmptyPath);
         }
-        let candidate = self.candidate_path(raw)?;
-        let canon = fs::canonicalize(&candidate)
-            .map_err(|_| SandboxError::EscapeAttempt(raw.to_string()))?;
-        if self.is_inside_any_root(&canon) {
-            Ok(canon)
-        } else {
-            Err(SandboxError::EscapeAttempt(raw.to_string()))
+        let p = Path::new(raw);
+        if p.is_absolute() {
+            let canon =
+                fs::canonicalize(p).map_err(|_| SandboxError::EscapeAttempt(raw.to_string()))?;
+            if self.is_inside_any_root(&canon) {
+                return Ok(canon);
+            }
+            return Err(SandboxError::EscapeAttempt(raw.to_string()));
         }
+
+        for root in &self.roots {
+            let candidate = root.join(p);
+            if let Ok(canon) = fs::canonicalize(&candidate) {
+                if self.is_inside_any_root(&canon) {
+                    return Ok(canon);
+                }
+                // Found a real/symlinked file under this root that escapes outside sandbox -> reject immediately!
+                return Err(SandboxError::EscapeAttempt(raw.to_string()));
+            }
+        }
+        Err(SandboxError::EscapeAttempt(raw.to_string()))
     }
 
     /// Resolve and verify a target path for writing (target file need not exist yet).
     ///
-    /// Canonicalizes the deepest existing ancestor (catching symlinked directories)
-    /// and if the target itself already exists (including as a symlink), canonicalizes
-    /// the target too so symlink overwrites outside `--root` are blocked.
+    /// Walks ancestors using `fs::symlink_metadata` (NOT `Path::exists`) so dangling
+    /// intermediate directory symlinks pointing outside `--root` are caught and rejected.
     pub fn resolve_write(&self, raw: &str) -> Result<PathBuf, SandboxError> {
         if raw.trim().is_empty() {
             return Err(SandboxError::EmptyPath);
         }
-        let candidate = self.candidate_path(raw)?;
+        let candidate = self.candidate_write_path(raw)?;
 
         // Reject lexical `..` escaping before touching filesystem
         let normalized = normalize_lexical(&candidate)
@@ -91,46 +107,46 @@ impl Sandbox {
             return Err(SandboxError::EscapeAttempt(raw.to_string()));
         }
 
-        // If target already exists (or is a symlink), verify its canonical target stays inside root
-        if fs::symlink_metadata(&normalized).is_ok() {
-            let canon = fs::canonicalize(&normalized)
-                .map_err(|_| SandboxError::EscapeAttempt(raw.to_string()))?;
-            if !self.is_inside_any_root(&canon) {
-                return Err(SandboxError::EscapeAttempt(raw.to_string()));
-            }
-            return Ok(canon);
-        }
-
-        // Walk up to deepest existing ancestor and canonicalize it
+        // Walk up using `symlink_metadata` (detects dangling symlinks!) until we hit
+        // the deepest existing filesystem entry (file, dir, or symlink).
         let mut cur = normalized.as_path();
         let mut tail: Vec<std::ffi::OsString> = Vec::new();
-        while !cur.exists() {
-            if let Some(name) = cur.file_name() {
-                tail.push(name.to_os_string());
-            } else {
-                return Err(SandboxError::EscapeAttempt(raw.to_string()));
+        loop {
+            match fs::symlink_metadata(cur) {
+                Ok(meta) => {
+                    // If the deepest existing entry is a symlink (including a dangling symlink!),
+                    // canonicalize MUST succeed AND stay inside root; dangling symlinks fail here!
+                    let canon = fs::canonicalize(cur)
+                        .map_err(|_| SandboxError::EscapeAttempt(raw.to_string()))?;
+                    if !self.is_inside_any_root(&canon) {
+                        return Err(SandboxError::EscapeAttempt(raw.to_string()));
+                    }
+                    // Also reject if any non-terminal ancestor is a symlink escaping root
+                    let _ = meta;
+                    let mut resolved = canon;
+                    for comp in tail.into_iter().rev() {
+                        resolved.push(comp);
+                    }
+                    if !self.is_inside_any_root(&resolved) {
+                        return Err(SandboxError::EscapeAttempt(raw.to_string()));
+                    }
+                    return Ok(resolved);
+                }
+                Err(_) => {
+                    if let Some(name) = cur.file_name() {
+                        tail.push(name.to_os_string());
+                    } else {
+                        return Err(SandboxError::EscapeAttempt(raw.to_string()));
+                    }
+                    cur = cur
+                        .parent()
+                        .ok_or_else(|| SandboxError::EscapeAttempt(raw.to_string()))?;
+                }
             }
-            cur = cur
-                .parent()
-                .ok_or_else(|| SandboxError::EscapeAttempt(raw.to_string()))?;
         }
-        let mut resolved = fs::canonicalize(cur).map_err(|source| SandboxError::Io {
-            path: raw.to_string(),
-            source,
-        })?;
-        if !self.is_inside_any_root(&resolved) {
-            return Err(SandboxError::EscapeAttempt(raw.to_string()));
-        }
-        for comp in tail.into_iter().rev() {
-            resolved.push(comp);
-        }
-        if !self.is_inside_any_root(&resolved) {
-            return Err(SandboxError::EscapeAttempt(raw.to_string()));
-        }
-        Ok(resolved)
     }
 
-    fn candidate_path(&self, raw: &str) -> Result<PathBuf, SandboxError> {
+    fn candidate_write_path(&self, raw: &str) -> Result<PathBuf, SandboxError> {
         let p = Path::new(raw);
         if p.is_absolute() {
             Ok(p.to_path_buf())
@@ -167,27 +183,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sandbox_blocks_traversal_absolute_and_symlink_escapes() {
+    fn sandbox_blocks_traversal_absolute_symlink_and_dangling_symlink_escapes() {
         let base = std::env::temp_dir().join(format!("actua-sandbox-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
-        let root = base.join("root");
+        let root1 = base.join("root1");
+        let root2 = base.join("root2");
         let outside = base.join("outside");
-        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&root1).unwrap();
+        fs::create_dir_all(&root2).unwrap();
         fs::create_dir_all(&outside).unwrap();
-        fs::write(root.join("ok.txt"), b"ok").unwrap();
+        fs::write(root1.join("ok1.txt"), b"ok1").unwrap();
+        fs::write(root2.join("ok2.txt"), b"ok2").unwrap();
         fs::write(outside.join("secret.txt"), b"secret").unwrap();
 
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("link_escape.txt"))
+            std::os::unix::fs::symlink(outside.join("secret.txt"), root1.join("link_escape.txt"))
                 .unwrap();
-            std::os::unix::fs::symlink(&outside, root.join("link_dir")).unwrap();
+            std::os::unix::fs::symlink(&outside, root1.join("link_dir")).unwrap();
+            // Dangling intermediate directory symlink pointing to a non-existent path outside root
+            std::os::unix::fs::symlink(outside.join("nonexistent_dir"), root1.join("dangling_dir"))
+                .unwrap();
+            std::os::unix::fs::symlink(
+                outside.join("nonexistent_file.txt"),
+                root1.join("dangling_file.txt"),
+            )
+            .unwrap();
         }
 
-        let sb = Sandbox::new(vec![root.clone()]).unwrap();
+        let sb = Sandbox::new(vec![root1.clone(), root2.clone()]).unwrap();
 
-        // Allowed read & write inside root
-        assert!(sb.resolve_read("ok.txt").is_ok());
+        // Allowed read across multi-root & write inside root
+        assert!(sb.resolve_read("ok1.txt").is_ok());
+        assert!(
+            sb.resolve_read("ok2.txt").is_ok(),
+            "relative read must resolve across all configured --root directories"
+        );
         assert!(sb.resolve_write("exports/report.json").is_ok());
 
         // Traversal escape blocked
@@ -203,12 +234,14 @@ mod tests {
             .is_err());
         assert!(sb.resolve_read("/etc/passwd").is_err());
 
-        // Symlink read & write escapes blocked
+        // Symlink AND dangling intermediate directory symlink escapes blocked
         #[cfg(unix)]
         {
             assert!(sb.resolve_read("link_escape.txt").is_err());
             assert!(sb.resolve_write("link_escape.txt").is_err());
             assert!(sb.resolve_write("link_dir/pwn.txt").is_err());
+            assert!(sb.resolve_write("dangling_dir/sub/pwn.txt").is_err());
+            assert!(sb.resolve_write("dangling_file.txt").is_err());
         }
 
         let _ = fs::remove_dir_all(&base);

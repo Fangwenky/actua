@@ -129,4 +129,250 @@ goal settled: speed(slider) < 0.01 m/s hold(0.5s)
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn simulate_until_stops_early_and_unknown_goal_is_false() {
+        let tmp = std::env::temp_dir().join(format!("actua-mcp-until-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let sb = Sandbox::new(vec![tmp.clone()]).unwrap();
+        let mut session = McpSession::new(sb);
+
+        let dsl = format!(
+            "{SCENARIO_A}\ngoal bogus_unknown: mysterious_metric(slider) < 1.0\ngoal wrong_pair: contact(slider, floor)\n"
+        );
+        let def = session
+            .dispatch_tool("define", &json!({ "code": dsl }))
+            .unwrap();
+        assert_eq!(def.json["committed"], true);
+
+        // Simulate up to 3.0s (1500 steps) but stop as soon as hit_bumper triggers
+        let sim = session
+            .dispatch_tool(
+                "simulate",
+                &json!({ "duration_s": 3.0, "until": ["hit_bumper"] }),
+            )
+            .unwrap();
+        let sim_v = &sim.json;
+        assert_eq!(sim_v["status"], "stopped_until");
+        let run0 = &sim_v["runs"][0];
+        assert!(
+            run0["stop_reason"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("until:"),
+            "expected until stop_reason, got {sim_v}"
+        );
+        let steps_exec = run0["steps_executed"].as_u64().unwrap();
+        assert!(
+            steps_exec < 1500,
+            "expected early stop before 1500 steps, executed {steps_exec}"
+        );
+        assert_eq!(run0["goals"]["hit_bumper"], true);
+        assert_eq!(
+            run0["goals"]["bogus_unknown"], false,
+            "unknown goal predicate must evaluate to false"
+        );
+        assert_eq!(
+            run0["goals"]["wrong_pair"], false,
+            "wrong contact pair must evaluate to false"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cherry_pick_fork_at_step_multi_root_and_invalid_quat() {
+        let base = std::env::temp_dir().join(format!("actua-mcp-reg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root1 = base.join("root1");
+        let root2 = base.join("root2");
+        std::fs::create_dir_all(&root1).unwrap();
+        std::fs::create_dir_all(&root2).unwrap();
+
+        // Write a tiny valid ASCII STL cube into root2 (second configured --root)
+        let stl_cube = r#"solid cube
+facet normal 0 0 -1
+ outer loop
+  vertex 0 0 0
+  vertex 0.1 0.1 0
+  vertex 0.1 0 0
+ endloop
+endfacet
+facet normal 0 0 -1
+ outer loop
+  vertex 0 0 0
+  vertex 0 0.1 0
+  vertex 0.1 0.1 0
+ endloop
+endfacet
+facet normal 0 0 1
+ outer loop
+  vertex 0 0 0.1
+  vertex 0.1 0 0.1
+  vertex 0.1 0.1 0.1
+ endloop
+endfacet
+facet normal 0 0 1
+ outer loop
+  vertex 0 0 0.1
+  vertex 0.1 0.1 0.1
+  vertex 0 0.1 0.1
+ endloop
+endfacet
+facet normal 0 -1 0
+ outer loop
+  vertex 0 0 0
+  vertex 0.1 0 0
+  vertex 0.1 0 0.1
+ endloop
+endfacet
+facet normal 0 -1 0
+ outer loop
+  vertex 0 0 0
+  vertex 0.1 0 0.1
+  vertex 0 0 0.1
+ endloop
+endfacet
+facet normal 0 1 0
+ outer loop
+  vertex 0 0.1 0
+  vertex 0.1 0.1 0.1
+  vertex 0.1 0.1 0
+ endloop
+endfacet
+facet normal 0 1 0
+ outer loop
+  vertex 0 0.1 0
+  vertex 0 0.1 0.1
+  vertex 0.1 0.1 0.1
+ endloop
+endfacet
+facet normal -1 0 0
+ outer loop
+  vertex 0 0 0
+  vertex 0 0 0.1
+  vertex 0 0.1 0.1
+ endloop
+endfacet
+facet normal -1 0 0
+ outer loop
+  vertex 0 0 0
+  vertex 0 0.1 0.1
+  vertex 0 0.1 0
+ endloop
+endfacet
+facet normal 1 0 0
+ outer loop
+  vertex 0.1 0 0
+  vertex 0.1 0.1 0.1
+  vertex 0.1 0 0.1
+ endloop
+endfacet
+facet normal 1 0 0
+ outer loop
+  vertex 0.1 0 0
+  vertex 0.1 0.1 0
+  vertex 0.1 0.1 0.1
+ endloop
+endfacet
+endsolid cube
+"#;
+        std::fs::write(root2.join("cube.stl"), stl_cube).unwrap();
+
+        let sb = Sandbox::new(vec![root1.clone(), root2.clone()]).unwrap();
+        let mut session = McpSession::new(sb);
+
+        // Multi-root: mesh("cube.stl") lives in root2, not root1
+        let mesh_dsl = r#"
+world { gravity: -9.81 m/s^2, dt: 2ms, seed: 7 }
+floor = plane() | mat("concrete")
+part = mesh("cube.stl") | mat("aluminum") | at(0, 0, 0.2m)
+"#;
+        let def_mesh = session
+            .dispatch_tool("define", &json!({ "code": mesh_dsl }))
+            .unwrap();
+        assert_eq!(
+            def_mesh.json["committed"], true,
+            "multi-root mesh define failed: {}",
+            def_mesh.json
+        );
+
+        // Now define Scenario A, run 50 steps, fork at intermediate step 20
+        session
+            .dispatch_tool("define", &json!({ "code": SCENARIO_A }))
+            .unwrap();
+        session
+            .dispatch_tool("simulate", &json!({ "duration_s": 0.1 }))
+            .unwrap();
+
+        let fork_out = session
+            .dispatch_tool(
+                "intervene",
+                &json!({ "action": "fork", "branch": "main", "target_branch": "mid_fork", "at_step": 20 }),
+            )
+            .unwrap();
+        assert_eq!(fork_out.json["at_step"], 20);
+
+        // Apply impulse on mid_fork so it has an event to cherry-pick
+        session
+            .dispatch_tool(
+                "intervene",
+                &json!({
+                    "action": "apply_impulse",
+                    "branch": "mid_fork",
+                    "entity": "slider",
+                    "params": { "force": [2.0, 0.0, 0.0] }
+                }),
+            )
+            .unwrap();
+
+        // Cherry-pick mid_fork onto main into new branch "picked", then simulate & observe on "picked"
+        let cp_out = session
+            .dispatch_tool(
+                "intervene",
+                &json!({
+                    "action": "cherry_pick",
+                    "branch": "mid_fork",
+                    "target_branch": "main",
+                    "params": { "new_branch": "picked" }
+                }),
+            )
+            .unwrap();
+        assert_eq!(cp_out.json["new_branch"], "picked");
+
+        let sim_picked = session
+            .dispatch_tool(
+                "simulate",
+                &json!({ "branch": "picked", "duration_s": 0.05 }),
+            )
+            .unwrap();
+        assert_eq!(sim_picked.json["runs"][0]["branch"], "picked");
+
+        let obs_picked = session
+            .dispatch_tool(
+                "observe",
+                &json!({ "branch": "picked", "detail": "summary" }),
+            )
+            .unwrap();
+        assert_eq!(obs_picked.json["branch"], "picked");
+
+        // Invalid zero-norm quaternion on set_pose must be rejected cleanly
+        let bad_quat = session.dispatch_tool(
+            "intervene",
+            &json!({
+                "action": "set_pose",
+                "branch": "picked",
+                "entity": "slider",
+                "params": {
+                    "pos": [0.0, 0.0, 0.5],
+                    "quat": [0.0, 0.0, 0.0, 0.0]
+                }
+            }),
+        );
+        assert!(bad_quat.is_err(), "zero-norm quaternion must be rejected");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

@@ -7,16 +7,18 @@
 use crate::sandbox::{Sandbox, SandboxError};
 use actua_dsl::{compile_dsl, patch_dsl, CompileOptions};
 use actua_kernel::{
-    lint_scene_static, lint_zero_step_kernel, Diagnostic, GeometryPrimitive, LintConfig,
+    canonical_pair, evaluate_goal_expression, lint_scene_static, lint_zero_step_kernel,
+    validate_and_normalize_quat, Diagnostic, GeometryPrimitive, GoalEvalContext, LintConfig,
     LintSeverity, SceneSpec, SimKernel,
 };
 use actua_mj::MuJoCoKernel;
 use actua_render::{render_four_view_sheet, render_view, DebugView};
 use actua_timeline::{
-    ActorKind, InterventionEvent, InterventionKind, InterventionPayload, NodeId, TimelineStore,
+    replay_from_root, ActorKind, InterventionEvent, InterventionKind, InterventionPayload, NodeId,
+    PhysicalEvent, TimelineStore,
 };
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::time::Instant;
 use thiserror::Error;
@@ -41,6 +43,14 @@ pub struct ToolOutput {
     pub is_error: bool,
 }
 
+#[derive(Debug, Clone, Default)]
+struct BranchGoalState {
+    hold_started_s: BTreeMap<String, f64>,
+    met_goals: BTreeMap<String, bool>,
+    prev_vel: BTreeMap<String, [f64; 3]>,
+    peak_accel_mps2: BTreeMap<String, f64>,
+}
+
 /// Stateful session backing `actua-mcp`.
 pub struct McpSession {
     sandbox: Sandbox,
@@ -48,6 +58,7 @@ pub struct McpSession {
     kernels: HashMap<String, MuJoCoKernel>,
     branch_dsl: HashMap<String, String>,
     branch_scene: HashMap<String, SceneSpec>,
+    branch_goals: HashMap<String, BranchGoalState>,
     lint_config: LintConfig,
 }
 
@@ -63,6 +74,7 @@ impl McpSession {
             kernels: HashMap::new(),
             branch_dsl: HashMap::new(),
             branch_scene: HashMap::new(),
+            branch_goals: HashMap::new(),
             lint_config,
         }
     }
@@ -104,14 +116,14 @@ impl McpSession {
 
         let opts = CompileOptions {
             seed_override,
-            base_dir: Some(self.sandbox.primary_root().to_path_buf()),
+            base_dir: None,
             cache_dir: Some(self.sandbox.primary_root().join(".actua-cache")),
             sandbox_roots: self.sandbox.roots().to_vec(),
-            load_meshes: true,
+            load_meshes: false,
             ..Default::default()
         };
 
-        // Compile with pre-load sandbox_roots enforced by actua-dsl (P1-2).
+        // Parse & lower first without touching disk so multi-root sandbox resolution runs on every mesh path.
         let mut scene = match if mode == "patch" {
             let base = self.branch_dsl.get(&branch).cloned().unwrap_or_default();
             patch_dsl(&base, code, &opts)
@@ -137,12 +149,12 @@ impl McpSession {
             }
         };
 
-        // Enforce --root sandbox on any mesh assets not already loaded inside sandbox_roots.
+        // Resolve every mesh asset across ALL configured --root directories via Sandbox::resolve_read!
         let mut sandbox_diags = Vec::new();
         let cache = actua_kernel::AssetCache::new(self.sandbox.primary_root().join(".actua-cache"));
         for entity in &mut scene.entities {
             if let GeometryPrimitive::Mesh {
-                ref path,
+                ref mut path,
                 unit_scale,
                 repair,
                 ref mut mesh,
@@ -152,33 +164,37 @@ impl McpSession {
                     continue;
                 }
                 match self.sandbox.resolve_read(path) {
-                    Ok(safe_path) => match actua_kernel::load_mesh_file(&safe_path, unit_scale) {
-                        Ok(loaded) => {
-                            let analysis = cache.analyze_and_decompose(
-                                &loaded,
-                                entity.material.density_kg_m3,
-                                entity.mass_override,
-                                &entity.collider,
-                                repair,
-                            );
-                            *mesh = Some(loaded);
-                            entity.mesh_analysis = Some(analysis);
+                    Ok(safe_path) => {
+                        *path = safe_path.to_string_lossy().into_owned();
+                        match actua_kernel::load_mesh_file(&safe_path, unit_scale) {
+                            Ok(loaded) => {
+                                let analysis = cache.analyze_and_decompose(
+                                    &loaded,
+                                    entity.material.density_kg_m3,
+                                    entity.mass_override,
+                                    &entity.collider,
+                                    repair,
+                                );
+                                *mesh = Some(loaded);
+                                entity.mesh_analysis = Some(analysis);
+                            }
+                            Err(err) => {
+                                sandbox_diags.push(Diagnostic {
+                                    code: "PHY-E006".to_string(),
+                                    severity: LintSeverity::Error,
+                                    category: "dangling_reference".to_string(),
+                                    entity: Some(entity.name.clone()),
+                                    related_entity: None,
+                                    span: entity.source_span,
+                                    measured: json!({ "asset_path": path, "error": err.to_string() }),
+                                    limit: json!({ "valid_mesh": true }),
+                                    message: format!("Failed to load mesh '{path}': {err}"),
+                                    hint: "Verify STL/OBJ/GLB format and file integrity."
+                                        .to_string(),
+                                });
+                            }
                         }
-                        Err(err) => {
-                            sandbox_diags.push(Diagnostic {
-                                code: "PHY-E006".to_string(),
-                                severity: LintSeverity::Error,
-                                category: "dangling_reference".to_string(),
-                                entity: Some(entity.name.clone()),
-                                related_entity: None,
-                                span: entity.source_span,
-                                measured: json!({ "asset_path": path, "error": err.to_string() }),
-                                limit: json!({ "valid_mesh": true }),
-                                message: format!("Failed to load mesh '{path}': {err}"),
-                                hint: "Verify STL/OBJ/GLB format and file integrity.".to_string(),
-                            });
-                        }
-                    },
+                    }
                     Err(err) => {
                         sandbox_diags.push(Diagnostic {
                             code: "PHY-E006".to_string(),
@@ -190,7 +206,8 @@ impl McpSession {
                             measured: json!({ "asset_path": path, "sandbox_error": err.to_string() }),
                             limit: json!({ "within_root_sandbox": true }),
                             message: format!("Asset '{path}' rejected by --root sandbox: {err}"),
-                            hint: "Place mesh files inside the configured `--root` directory.".to_string(),
+                            hint: "Place mesh files inside a configured `--root` directory."
+                                .to_string(),
                         });
                     }
                 }
@@ -211,7 +228,7 @@ impl McpSession {
                 report.diagnostics.push(Diagnostic {
                     code: "PHY-E004".to_string(),
                     severity: LintSeverity::Error,
-                    category: "kernel_compile_failed".to_string(),
+                    category: "degenerate_geometry".to_string(),
                     entity: None,
                     related_entity: None,
                     span: None,
@@ -258,6 +275,8 @@ impl McpSession {
         self.kernels.insert(branch.clone(), kernel);
         self.branch_dsl.insert(branch.clone(), effective_dsl);
         self.branch_scene.insert(branch.clone(), scene);
+        self.branch_goals
+            .insert(branch.clone(), BranchGoalState::default());
 
         Ok(ToolOutput {
             json: json!({
@@ -358,6 +377,8 @@ impl McpSession {
                 self.branch_dsl
                     .insert(sw_branch.to_string(), base_dsl.clone());
                 self.branch_scene.insert(sw_branch.to_string(), sw_scene);
+                self.branch_goals
+                    .insert(sw_branch.to_string(), BranchGoalState::default());
 
                 let run_val = self.run_single_branch(sw_branch, args)?;
                 runs.push(run_val);
@@ -379,6 +400,8 @@ impl McpSession {
             .map(|r| {
                 if r.starts_with("until:") {
                     "stopped_until"
+                } else if r == "diverged" {
+                    "diverged"
                 } else {
                     "completed"
                 }
@@ -397,7 +420,7 @@ impl McpSession {
 
     fn run_single_branch(&mut self, branch: &str, args: &Value) -> Result<Value, ToolError> {
         let dt = self.kernels.get(branch).ok_or(ToolError::NoScene)?.dt();
-        let steps = if let Some(s) = args.get("steps").and_then(Value::as_u64) {
+        let total_steps = if let Some(s) = args.get("steps").and_then(Value::as_u64) {
             s.max(1)
         } else if let Some(dur) = args.get("duration_s").and_then(Value::as_f64) {
             if dur <= 0.0 || !dur.is_finite() {
@@ -408,52 +431,193 @@ impl McpSession {
             (1.0 / dt).round().max(1.0) as u64
         };
 
-        let t0 = Instant::now();
-        let mut kernel = self.kernels.remove(branch).ok_or(ToolError::NoScene)?;
-        let res = self
-            .store
-            .advance_branch(branch, steps, Vec::new(), &mut kernel);
-        let sim_time = kernel.sim_time();
-        let diverged = kernel.has_non_finite_state();
-        self.kernels.insert(branch.to_string(), kernel);
-        let node_id = res.map_err(|e| ToolError::Runtime(e.to_string()))?;
-        let wall_ms = round4(t0.elapsed().as_secs_f64() * 1000.0);
+        let until_preds: Vec<String> = args
+            .get("until")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
 
-        let goals = self.evaluate_branch_goals(branch);
+        let t0 = Instant::now();
+        let mut steps_executed = 0u64;
+        let mut stop_reason = "duration_reached".to_string();
+        let mut last_node_id = *self.store.branches.get(branch).ok_or(ToolError::NoScene)?;
+
+        // When `until` predicates are specified, advance in small deterministic chunks so early-stop fires promptly.
+        let chunk_size: u64 = if until_preds.is_empty() {
+            total_steps
+        } else {
+            5
+        };
+
+        while steps_executed < total_steps {
+            let chunk = (total_steps - steps_executed).min(chunk_size);
+            let mut kernel = self.kernels.remove(branch).ok_or(ToolError::NoScene)?;
+            let res = self
+                .store
+                .advance_branch(branch, chunk, Vec::new(), &mut kernel);
+            let diverged = kernel.has_non_finite_state();
+            self.kernels.insert(branch.to_string(), kernel);
+
+            last_node_id = res.map_err(|e| ToolError::Runtime(e.to_string()))?;
+            steps_executed += chunk;
+
+            let goals_now = self.update_and_evaluate_branch_goals(branch, chunk as f64 * dt);
+
+            if diverged {
+                stop_reason = "diverged".to_string();
+                break;
+            }
+
+            if !until_preds.is_empty() {
+                if let Some(hit) = self.check_until_predicates(branch, &until_preds, &goals_now) {
+                    stop_reason = format!("until:{hit}");
+                    break;
+                }
+            }
+        }
+
+        let sim_time = self
+            .kernels
+            .get(branch)
+            .map(|k| k.sim_time())
+            .unwrap_or(0.0);
+        let diverged = self
+            .kernels
+            .get(branch)
+            .map(|k| k.has_non_finite_state())
+            .unwrap_or(false);
+        let wall_ms = round4(t0.elapsed().as_secs_f64() * 1000.0);
+        let goals = self.update_and_evaluate_branch_goals(branch, 0.0);
+
         Ok(json!({
             "branch": branch,
-            "node_id": format!("n_{node_id:04}"),
-            "steps_executed": steps,
+            "node_id": format!("n_{last_node_id:04}"),
+            "steps_executed": steps_executed,
             "sim_time_s": round4(sim_time),
             "wall_ms": wall_ms,
-            "stop_reason": if diverged { "diverged" } else { "duration_reached" },
+            "stop_reason": stop_reason,
             "goals": goals,
             "numeric_health": if diverged { "diverged" } else { "ok" },
         }))
     }
 
-    fn evaluate_branch_goals(&mut self, branch: &str) -> BTreeMap<String, bool> {
+    fn check_until_predicates(
+        &mut self,
+        branch: &str,
+        until_preds: &[String],
+        goals_now: &BTreeMap<String, bool>,
+    ) -> Option<String> {
+        let hist_pairs = self.historical_contact_pairs(branch);
+        let kernel = self.kernels.get(branch)?;
+        let bodies = kernel.body_states();
+        let contacts = kernel.contacts();
+        let peak_acc = self
+            .branch_goals
+            .get(branch)
+            .map(|g| g.peak_accel_mps2.clone())
+            .unwrap_or_default();
+        let ctx = GoalEvalContext {
+            bodies: &bodies,
+            contacts: &contacts,
+            historical_contact_pairs: &hist_pairs,
+            peak_accel_mps2: &peak_acc,
+        };
+
+        for pred in until_preds {
+            if let Some(&met) = goals_now.get(pred) {
+                if met {
+                    return Some(pred.clone());
+                }
+                continue;
+            }
+            if evaluate_goal_expression(pred, &ctx) {
+                return Some(pred.clone());
+            }
+        }
+        None
+    }
+
+    fn historical_contact_pairs(&mut self, branch: &str) -> BTreeSet<(String, String)> {
+        let mut pairs = BTreeSet::new();
+        if let Ok(summary) = self.store.observe_summary(branch, 200) {
+            for ev in &summary.event_timeline {
+                match ev {
+                    PhysicalEvent::ContactStart { pair, .. }
+                    | PhysicalEvent::ContactLost { pair, .. }
+                    | PhysicalEvent::Impact { pair, .. } => {
+                        pairs.insert(canonical_pair(&pair[0], &pair[1]));
+                    }
+                }
+            }
+            if let Some(ref peak) = summary.max_contact_force_n {
+                pairs.insert(canonical_pair(&peak.pair[0], &peak.pair[1]));
+            }
+        }
+        pairs
+    }
+
+    fn update_and_evaluate_branch_goals(
+        &mut self,
+        branch: &str,
+        chunk_dt_s: f64,
+    ) -> BTreeMap<String, bool> {
         let mut out = BTreeMap::new();
-        let Some(scene) = self.branch_scene.get(branch) else {
+        let Some(scene) = self.branch_scene.get(branch).cloned() else {
             return out;
         };
-        let summary = self.store.observe_summary(branch, 50).ok();
+        let hist_pairs = self.historical_contact_pairs(branch);
+        let Some(kernel) = self.kernels.get(branch) else {
+            return out;
+        };
+        let bodies = kernel.body_states();
+        let contacts = kernel.contacts();
+        let t_s = kernel.sim_time();
+
+        let state = self.branch_goals.entry(branch.to_string()).or_default();
+        if chunk_dt_s > 0.0 {
+            for b in &bodies {
+                if let Some(&pv) = state.prev_vel.get(&b.name) {
+                    let dv = [
+                        b.lin_vel[0] - pv[0],
+                        b.lin_vel[1] - pv[1],
+                        b.lin_vel[2] - pv[2],
+                    ];
+                    let acc = (dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]).sqrt() / chunk_dt_s;
+                    let entry = state.peak_accel_mps2.entry(b.name.clone()).or_insert(0.0);
+                    if acc > *entry {
+                        *entry = acc;
+                    }
+                }
+                state.prev_vel.insert(b.name.clone(), b.lin_vel);
+            }
+        }
+
+        let ctx = GoalEvalContext {
+            bodies: &bodies,
+            contacts: &contacts,
+            historical_contact_pairs: &hist_pairs,
+            peak_accel_mps2: &state.peak_accel_mps2,
+        };
+
         for g in &scene.goals {
-            let met = if let Some(ref s) = summary {
-                let expr = g.expression.as_str();
-                if expr.contains("contact(") {
-                    s.max_contact_force_n.is_some()
-                } else if expr.contains("speed(") {
-                    s.settling_time_s.is_some()
-                        || s.final_states.values().all(|st| st.speed_mps < 0.05)
-                } else if expr.contains("angle(") {
-                    s.final_states.values().all(|st| st.upright_deg < 20.0)
+            let instant_met = evaluate_goal_expression(&g.expression, &ctx);
+            let met = if let Some(hold_s) = g.hold_s {
+                if instant_met {
+                    let start = *state.hold_started_s.entry(g.name.clone()).or_insert(t_s);
+                    (t_s - start) >= hold_s
                 } else {
-                    true
+                    state.hold_started_s.remove(&g.name);
+                    false
                 }
             } else {
-                false
+                instant_met
             };
+            state.met_goals.insert(g.name.clone(), met);
             out.insert(g.name.clone(), met);
         }
         out
@@ -486,7 +650,7 @@ impl McpSession {
             .store
             .observe_summary(&branch, max_events)
             .map_err(|e| ToolError::Runtime(e.to_string()))?;
-        let goals = self.evaluate_branch_goals(&branch);
+        let goals = self.update_and_evaluate_branch_goals(&branch, 0.0);
 
         let ab_diff = if let Some(cmp_branch) = args.get("compare_branch").and_then(Value::as_str) {
             let cmp = self
@@ -504,7 +668,6 @@ impl McpSession {
             None
         };
 
-        // Build compact rounded `final_states` (excluding static planes/ramps if unfiltered? Keep dynamic & named bodies concise)
         let mut final_states = serde_json::Map::new();
         for (name, st) in &summary.final_states {
             if let Some(ref flt) = entity_filter {
@@ -531,13 +694,12 @@ impl McpSession {
             );
         }
 
-        // Compact rounded event timeline so `observe(detail="summary")` stays strictly 150-350 o200k tokens
         let events_compact: Vec<Value> = summary
             .event_timeline
             .iter()
             .take(max_events)
             .map(|ev| match ev {
-                actua_timeline::PhysicalEvent::ContactStart {
+                PhysicalEvent::ContactStart {
                     t_s,
                     pair,
                     normal_n,
@@ -547,12 +709,12 @@ impl McpSession {
                     "pair": pair,
                     "fn_N": round4(*normal_n),
                 }),
-                actua_timeline::PhysicalEvent::ContactLost { t_s, pair } => json!({
+                PhysicalEvent::ContactLost { t_s, pair } => json!({
                     "t": round4(*t_s),
                     "type": "contact_lost",
                     "pair": pair,
                 }),
-                actua_timeline::PhysicalEvent::Impact {
+                PhysicalEvent::Impact {
                     t_s,
                     pair,
                     peak_force_n,
@@ -641,7 +803,6 @@ impl McpSession {
             }
         };
 
-        // Optional 4-view CPU debug render via actua-render
         let mut images_base64 = Vec::new();
         if let Some(render_obj) = args.get("render").and_then(Value::as_object) {
             let scene = self.branch_scene.get(&branch).ok_or(ToolError::NoScene)?;
@@ -722,33 +883,111 @@ impl McpSession {
                     .ok_or_else(|| {
                         ToolError::InvalidArgs("fork requires `target_branch`".into())
                     })?;
-                let node_id = self
+                let src_head_id = *self.store.branches.get(&branch).ok_or(ToolError::NoScene)?;
+                let src_head_step = self.store.nodes[&src_head_id].step;
+                let requested_step = args
+                    .get("at_step")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(src_head_step)
+                    .min(src_head_step);
+
+                let scene = self
+                    .branch_scene
+                    .get(&branch)
+                    .cloned()
+                    .ok_or(ToolError::NoScene)?;
+                let dsl = self
+                    .branch_dsl
+                    .get(&branch)
+                    .cloned()
+                    .ok_or(ToolError::NoScene)?;
+
+                // Find exact node at requested_step or reconstruct deterministically from root!
+                let lineage = self
                     .store
-                    .fork_branch(&branch, None, target, None)
+                    .lineage(src_head_id)
                     .map_err(|e| ToolError::Runtime(e.to_string()))?;
-                // Clone scene & replay kernel to fork point
-                if let Some(scene) = self.branch_scene.get(&branch).cloned() {
-                    let mut new_kernel = MuJoCoKernel::from_scene(&scene)
+                let exact_node = lineage
+                    .iter()
+                    .find(|n| n.step == requested_step)
+                    .map(|n| n.id);
+
+                let (node_id, new_kernel) = if let Some(exact_id) = exact_node {
+                    let nid = self
+                        .store
+                        .fork_branch(&branch, Some(exact_id), target, None)
                         .map_err(|e| ToolError::Runtime(e.to_string()))?;
-                    let head_node = self.store.nodes[&node_id].clone();
-                    if let Some(snap) = self.store.keyframe_cache.get(&(node_id, head_node.step)) {
-                        new_kernel
-                            .restore_state(&actua_kernel::SimStateBlob {
-                                bytes: snap.kernel_state_blob.to_vec(),
-                            })
+                    let mut k = MuJoCoKernel::from_scene(&scene)
+                        .map_err(|e| ToolError::Runtime(e.to_string()))?;
+                    if let Some(snap) = self.store.keyframe_cache.get(&(nid, requested_step)) {
+                        k.restore_state(&actua_kernel::SimStateBlob {
+                            bytes: snap.kernel_state_blob.to_vec(),
+                        })
+                        .map_err(|e| ToolError::Runtime(e.to_string()))?;
+                    } else {
+                        // Cache miss: replay deterministically from CompiledRoot up to requested_step
+                        let root_hash = self.store.nodes[&nid].root_hash;
+                        let seed = self.store.nodes[&nid].seed;
+                        let root = self.store.roots[&root_hash].clone();
+                        let evs = self
+                            .store
+                            .branch_events(target)
+                            .map_err(|e| ToolError::Runtime(e.to_string()))?;
+                        let rep = replay_from_root(
+                            target,
+                            nid,
+                            &root,
+                            seed,
+                            requested_step,
+                            &evs,
+                            &mut k,
+                        )
+                        .map_err(|e| ToolError::Runtime(e.to_string()))?;
+                        k.restore_state(&rep.final_state)
                             .map_err(|e| ToolError::Runtime(e.to_string()))?;
                     }
-                    self.kernels.insert(target.to_string(), new_kernel);
-                    self.branch_scene.insert(target.to_string(), scene);
-                }
-                if let Some(dsl) = self.branch_dsl.get(&branch).cloned() {
-                    self.branch_dsl.insert(target.to_string(), dsl);
-                }
+                    (nid, k)
+                } else {
+                    // Fork at an intermediate step between stored nodes: replay deterministically from root
+                    let root_hash = self.store.nodes[&src_head_id].root_hash;
+                    let seed = self.store.nodes[&src_head_id].seed;
+                    let root = self.store.roots[&root_hash].clone();
+                    let evs: Vec<InterventionEvent> = self
+                        .store
+                        .branch_events(&branch)
+                        .map_err(|e| ToolError::Runtime(e.to_string()))?
+                        .into_iter()
+                        .filter(|e| e.step < requested_step)
+                        .collect();
+                    let mut k = MuJoCoKernel::from_scene(&scene)
+                        .map_err(|e| ToolError::Runtime(e.to_string()))?;
+                    let prev_active = self.store.active_branch.clone();
+                    self.store
+                        .init_branch(target, root, seed, &mut k)
+                        .map_err(|e| ToolError::Runtime(e.to_string()))?;
+                    let nid = if requested_step > 0 {
+                        self.store
+                            .advance_branch(target, requested_step, evs, &mut k)
+                            .map_err(|e| ToolError::Runtime(e.to_string()))?
+                    } else {
+                        self.store.branches[target]
+                    };
+                    let _ = self.store.checkout_branch(&prev_active);
+                    (nid, k)
+                };
+
+                self.kernels.insert(target.to_string(), new_kernel);
+                self.branch_scene.insert(target.to_string(), scene);
+                self.branch_dsl.insert(target.to_string(), dsl);
+                self.branch_goals
+                    .insert(target.to_string(), BranchGoalState::default());
+
                 Ok(ToolOutput {
                     json: json!({
                         "action": "fork",
                         "source_branch": branch,
                         "target_branch": target,
+                        "at_step": requested_step,
                         "node_id": format!("n_{node_id:04}"),
                     }),
                     images_base64: Vec::new(),
@@ -806,19 +1045,36 @@ impl McpSession {
                     "set_pose" => {
                         let pos = parse_vec3_opt(params.and_then(|m| m.get("pos")))
                             .unwrap_or([0.0, 0.0, 0.5]);
-                        let quat = params
-                            .and_then(|m| m.get("quat"))
-                            .and_then(Value::as_array)
-                            .filter(|a| a.len() == 4)
-                            .map(|a| {
-                                [
-                                    a[0].as_f64().unwrap_or(1.0),
-                                    a[1].as_f64().unwrap_or(0.0),
-                                    a[2].as_f64().unwrap_or(0.0),
-                                    a[3].as_f64().unwrap_or(0.0),
-                                ]
-                            })
-                            .unwrap_or([1.0, 0.0, 0.0, 0.0]);
+                        if !pos.iter().all(|c| c.is_finite()) {
+                            return Err(ToolError::InvalidArgs(
+                                "set_pose `pos` contains non-finite values".into(),
+                            ));
+                        }
+                        let raw_quat = if let Some(qval) = params.and_then(|m| m.get("quat")) {
+                            let arr = qval.as_array().ok_or_else(|| {
+                                ToolError::InvalidArgs(
+                                    "set_pose `quat` must be a 4-element numeric array".into(),
+                                )
+                            })?;
+                            if arr.len() != 4 {
+                                return Err(ToolError::InvalidArgs(
+                                    "set_pose `quat` must have exactly 4 elements".into(),
+                                ));
+                            }
+                            let mut q = [0.0f64; 4];
+                            for (idx, item) in arr.iter().enumerate() {
+                                q[idx] = item.as_f64().ok_or_else(|| {
+                                    ToolError::InvalidArgs(
+                                        "set_pose `quat` elements must be finite numbers".into(),
+                                    )
+                                })?;
+                            }
+                            q
+                        } else {
+                            [1.0, 0.0, 0.0, 0.0]
+                        };
+                        let quat = validate_and_normalize_quat(raw_quat)
+                            .map_err(ToolError::InvalidArgs)?;
                         (
                             InterventionKind::SetPose,
                             InterventionPayload::SetPose { pos, quat },
@@ -924,7 +1180,13 @@ impl McpSession {
                     .and_then(|p| p.get("end_step"))
                     .and_then(Value::as_u64)
                     .unwrap_or(u64::MAX);
-                let new_branch = format!("{target}_cp");
+                let new_branch = args
+                    .get("params")
+                    .and_then(|p| p.get("new_branch"))
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| format!("{target}_cp"));
+
                 let node_id = self
                     .store
                     .cherry_pick(
@@ -935,6 +1197,34 @@ impl McpSession {
                         MuJoCoKernel::from_scene,
                     )
                     .map_err(|e| ToolError::Runtime(e.to_string()))?;
+
+                // Register live kernel, scene, and DSL for `new_branch` so subsequent simulate/observe/export work!
+                let scene = self
+                    .branch_scene
+                    .get(target)
+                    .cloned()
+                    .ok_or(ToolError::NoScene)?;
+                let dsl = self
+                    .branch_dsl
+                    .get(target)
+                    .cloned()
+                    .ok_or(ToolError::NoScene)?;
+                let mut cp_kernel = MuJoCoKernel::from_scene(&scene)
+                    .map_err(|e| ToolError::Runtime(e.to_string()))?;
+                let replay = self
+                    .store
+                    .replay_branch(&new_branch, MuJoCoKernel::from_scene)
+                    .map_err(|e| ToolError::Runtime(e.to_string()))?;
+                cp_kernel
+                    .restore_state(&replay.final_state)
+                    .map_err(|e| ToolError::Runtime(e.to_string()))?;
+
+                self.kernels.insert(new_branch.clone(), cp_kernel);
+                self.branch_scene.insert(new_branch.clone(), scene);
+                self.branch_dsl.insert(new_branch.clone(), dsl);
+                self.branch_goals
+                    .insert(new_branch.clone(), BranchGoalState::default());
+
                 Ok(ToolOutput {
                     json: json!({
                         "action": "cherry_pick",

@@ -5,6 +5,7 @@
 //! CoW transactional commit/rollback, and STL/OBJ/GLB asset + convex decomposition pipeline.
 
 pub mod assets;
+pub mod goals;
 pub mod kernel;
 pub mod lint;
 pub mod types;
@@ -13,6 +14,9 @@ pub use assets::{
     analyze_manifold, compute_convex_hull, compute_mass_properties, compute_mesh_cache_key,
     decompose_convex, load_mesh_bytes, load_mesh_file, repair_mesh, AssetCache, AssetError,
     MeshFormat, MAX_MESH_TRIANGLES, MAX_MESH_VERTICES,
+};
+pub use goals::{
+    canonical_pair, evaluate_goal_expression, validate_and_normalize_quat, GoalEvalContext,
 };
 pub use kernel::{
     BodyState, ContactRecord, EnergySnapshot, EntityHandle, KernelError, KernelProvenance,

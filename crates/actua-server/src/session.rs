@@ -10,14 +10,17 @@ use crate::protocol::{
     TakeoverSpan, TelemetrySnapshot, TimelineBranch, TimelineMarker, DEFAULT_HANDOFF_BLEND_MS,
     STUDIO_PROTOCOL_VERSION,
 };
-use actua_kernel::{Perturbation, SceneSpec, SimKernel, SimStateBlob};
+use actua_kernel::{
+    canonical_pair, evaluate_goal_expression, validate_and_normalize_quat, GoalEvalContext,
+    SceneSpec, SimKernel, SimStateBlob,
+};
 use actua_mj::MuJoCoKernel;
 use actua_timeline::{
-    ActorKind, ArbiterState, InterventionEvent, InterventionKind, InterventionPayload,
-    TimelineStore,
+    replay_from_root, ActorKind, ArbiterState, InterventionEvent, InterventionKind,
+    InterventionPayload, TimelineStore,
 };
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Live simulation & timeline session backing WebSocket studio connections.
@@ -40,6 +43,12 @@ pub struct StudioSession {
     scene: SceneSpec,
     store: TimelineStore,
     kernels: HashMap<String, MuJoCoKernel>,
+    /// Exact per-branch playback cursor matching the live kernel step (including after Seek/StepBack).
+    branch_step_cursor: HashMap<String, u64>,
+    /// Latched first-achievement timestamps keyed by `(branch_id, goal_name)`.
+    goal_first_met_s: HashMap<(String, String), f64>,
+    /// Historical contact pairs observed per branch for accurate `contact(a, b)` goals.
+    branch_contact_pairs: HashMap<String, BTreeSet<(String, String)>>,
     branch_meta: BTreeMap<String, TimelineBranch>,
     events_log: Vec<SimEventRecord>,
     next_evt_seq: u64,
@@ -87,6 +96,8 @@ impl StudioSession {
 
         let mut kernels = HashMap::new();
         kernels.insert("main".to_string(), kernel);
+        let mut branch_step_cursor = HashMap::new();
+        branch_step_cursor.insert("main".to_string(), 0);
         let mut branch_meta = BTreeMap::new();
         branch_meta.insert("main".to_string(), main_branch);
 
@@ -108,6 +119,9 @@ impl StudioSession {
             scene,
             store,
             kernels,
+            branch_step_cursor,
+            goal_first_met_s: HashMap::new(),
+            branch_contact_pairs: HashMap::new(),
             branch_meta,
             events_log: Vec::new(),
             next_evt_seq: 1,
@@ -115,19 +129,23 @@ impl StudioSession {
     }
 
     pub fn current_step(&self) -> u64 {
+        self.branch_step_cursor
+            .get(&self.active_branch_id)
+            .copied()
+            .unwrap_or_else(|| self.branch_head_step(&self.active_branch_id))
+    }
+
+    fn branch_head_step(&self, branch: &str) -> u64 {
         self.store
             .branches
-            .get(&self.active_branch_id)
+            .get(branch)
             .and_then(|nid| self.store.nodes.get(nid))
             .map(|n| n.step)
             .unwrap_or(0)
     }
 
     pub fn current_time_s(&self) -> f64 {
-        self.kernels
-            .get(&self.active_branch_id)
-            .map(|k| k.sim_time())
-            .unwrap_or(0.0)
+        (self.current_step() * self.dt_ns) as f64 * 1e-9
     }
 
     pub fn build_session_hello(&self) -> ServerToClientMessage {
@@ -166,11 +184,11 @@ impl StudioSession {
         }
     }
 
-    pub fn build_pose_frame(&self) -> ServerToClientMessage {
+    pub fn build_pose_frame(&mut self) -> ServerToClientMessage {
         let step = self.current_step();
         let bodies = self.collect_rigid_body_poses();
         let (contacts, telemetry) = self.collect_contacts_and_telemetry();
-        let goals = self.collect_goals(&bodies, &contacts);
+        let goals = self.collect_goals();
 
         ServerToClientMessage::PoseFrame {
             sim_step: step,
@@ -228,44 +246,125 @@ impl StudioSession {
         None
     }
 
-    /// Advance active simulation by `steps` when playing and return a fresh `PoseFrame`.
+    /// Deterministically position `branch`'s live kernel & playback cursor at `target_step`.
+    fn replay_branch_kernel_to(&mut self, branch: &str, target_step: u64) -> Result<(), String> {
+        let head_id = *self
+            .store
+            .branches
+            .get(branch)
+            .ok_or_else(|| format!("unknown branch '{branch}'"))?;
+        let head = self.store.nodes[&head_id].clone();
+        let root = self
+            .store
+            .roots
+            .get(&head.root_hash)
+            .ok_or_else(|| "missing CompiledRoot".to_string())?
+            .clone();
+        let events = self
+            .store
+            .branch_events(branch)
+            .map_err(|e| e.to_string())?;
+        let mut k = MuJoCoKernel::from_scene(&self.scene).map_err(|e| e.to_string())?;
+        let rep = replay_from_root(
+            branch,
+            head_id,
+            &root,
+            head.seed,
+            target_step,
+            &events,
+            &mut k,
+        )
+        .map_err(|e| e.to_string())?;
+        k.restore_state(&rep.final_state)
+            .map_err(|e| e.to_string())?;
+        self.kernels.insert(branch.to_string(), k);
+        self.branch_step_cursor
+            .insert(branch.to_string(), target_step);
+        self.record_active_contacts(branch);
+        Ok(())
+    }
+
+    fn ensure_kernel_at_head(&mut self, branch: &str) -> Result<u64, String> {
+        let head_step = self.branch_head_step(branch);
+        let cursor = self
+            .branch_step_cursor
+            .get(branch)
+            .copied()
+            .unwrap_or(head_step);
+        if cursor != head_step {
+            self.replay_branch_kernel_to(branch, head_step)?;
+        }
+        Ok(head_step)
+    }
+
+    /// Advance active simulation by `steps` from the current playback cursor.
+    ///
+    /// - If cursor is behind the branch head (after `Seek`/`StepBack`), deterministically
+    ///   advances along recorded history up to head, then extends head via `TimelineStore`.
     pub fn step_active(&mut self, steps: u64) -> Result<ServerToClientMessage, String> {
+        let steps = steps.max(1);
         let branch = self.active_branch_id.clone();
+        let cursor = self.current_step();
+        let head_step = self.branch_head_step(&branch);
+        let target_step = cursor + steps;
+
+        if target_step <= head_step {
+            self.replay_branch_kernel_to(&branch, target_step)?;
+            return Ok(self.build_pose_frame());
+        }
+
+        // If cursor was behind head, fast-forward cleanly to head first, then extend head.
+        if cursor < head_step {
+            self.replay_branch_kernel_to(&branch, head_step)?;
+        }
+        let extra_steps = target_step - head_step;
         let mut kernel = self
             .kernels
             .remove(&branch)
             .ok_or_else(|| format!("missing kernel for branch '{branch}'"))?;
         let res = self
             .store
-            .advance_branch(&branch, steps.max(1), Vec::new(), &mut kernel);
-        self.kernels.insert(branch, kernel);
+            .advance_branch(&branch, extra_steps, Vec::new(), &mut kernel);
+        self.kernels.insert(branch.clone(), kernel);
         res.map_err(|e| e.to_string())?;
+        self.branch_step_cursor.insert(branch.clone(), target_step);
+        self.record_active_contacts(&branch);
         Ok(self.build_pose_frame())
     }
 
-    /// Handle an incoming `ClientToServerMessage` and return zero or more `ServerToClientMessage`s.
-    pub fn handle_message(&mut self, msg: ClientToServerMessage) -> Vec<ServerToClientMessage> {
+    /// Handle an incoming `ClientToServerMessage` and return `(direct_replies, broadcast_replies)`.
+    pub fn handle_message(
+        &mut self,
+        msg: ClientToServerMessage,
+    ) -> (Vec<ServerToClientMessage>, Vec<ServerToClientMessage>) {
         match msg {
             ClientToServerMessage::ClientHello { capabilities, .. } => {
                 let blend_ms = clamp_handoff_blend_ms(Some(capabilities.default_handoff_blend_ms));
-                vec![
+                let direct = vec![
                     self.build_session_hello(),
                     self.build_authority_handoff(blend_ms),
                     self.build_timeline_sync(),
                     self.build_pose_frame(),
-                ]
+                ];
+                (direct, Vec::new())
             }
-            ClientToServerMessage::Ping { client_ts_ms } => vec![ServerToClientMessage::Pong {
-                client_ts_ms,
-                server_ts_ms: now_unix_ms(),
-            }],
+            ClientToServerMessage::Ping { client_ts_ms } => (
+                vec![ServerToClientMessage::Pong {
+                    client_ts_ms,
+                    server_ts_ms: now_unix_ms(),
+                }],
+                Vec::new(),
+            ),
             ClientToServerMessage::PlaybackCmd {
                 action,
                 branch_id,
                 step,
                 time_s,
                 speed,
-            } => self.handle_playback(action, &branch_id, step, time_s, speed),
+            } => (
+                Vec::new(),
+                self.handle_playback(action, &branch_id, step, time_s, speed),
+            ),
             ClientToServerMessage::InterveneCmd {
                 action,
                 branch,
@@ -274,14 +373,17 @@ impl StudioSession {
                 entity,
                 actor,
                 payload,
-            } => self.handle_intervene(
-                action,
-                &branch,
-                target_branch,
-                at_step,
-                entity,
-                actor,
-                payload,
+            } => (
+                Vec::new(),
+                self.handle_intervene(
+                    action,
+                    &branch,
+                    target_branch,
+                    at_step,
+                    entity,
+                    actor,
+                    payload,
+                ),
             ),
         }
     }
@@ -300,6 +402,11 @@ impl StudioSession {
         }
         match action {
             PlaybackAction::Play => {
+                // P2-3: While in HumanTakeover, Play must NOT start autonomous policy playback.
+                if self.arbiter == ArbiterState::HumanTakeover {
+                    self.playing = false;
+                    return vec![self.build_pose_frame()];
+                }
                 self.playing = true;
                 if matches!(
                     self.arbiter,
@@ -358,34 +465,16 @@ impl StudioSession {
                 } else {
                     self.current_step().saturating_sub(1)
                 };
-                // Deterministically replay branch from root up to `target_step`
-                if let Ok(events) = self.store.branch_events(&self.active_branch_id) {
-                    let branch = self.active_branch_id.clone();
-                    if let Ok(mut k) = MuJoCoKernel::from_scene(&self.scene) {
-                        let root_hash = self.store.nodes[&self.store.branches[&branch]].root_hash;
-                        let seed = self.store.nodes[&self.store.branches[&branch]].seed;
-                        if let Some(root) = self.store.roots.get(&root_hash).cloned() {
-                            if let Ok(res) = actua_timeline::replay_from_root(
-                                &branch,
-                                0,
-                                &root,
-                                seed,
-                                target_step,
-                                &events,
-                                &mut k,
-                            ) {
-                                let _ = k.restore_state(&res.final_state);
-                                self.kernels.insert(branch, k);
-                                return vec![self.build_pose_frame()];
-                            }
-                        }
-                    }
-                }
+                let branch = self.active_branch_id.clone();
+                let clamped_target = target_step.min(self.branch_head_step(&branch));
+                let _ = self.replay_branch_kernel_to(&branch, clamped_target);
                 vec![self.build_pose_frame()]
             }
             PlaybackAction::SetSpeed => {
                 if let Some(sp) = speed {
-                    self.speed = sp.clamp(0.1, 10.0);
+                    if sp.is_finite() {
+                        self.speed = sp.clamp(0.1, 10.0);
+                    }
                 }
                 vec![]
             }
@@ -414,17 +503,97 @@ impl StudioSession {
             ClientInterveneAction::Fork => {
                 let new_name =
                     target_branch.unwrap_or_else(|| format!("{active}_fork_{}", self.next_evt_seq));
-                if let Ok(node_id) = self.store.fork_branch(&active, None, &new_name, None) {
-                    if let Ok(mut k) = MuJoCoKernel::from_scene(&self.scene) {
-                        let step = self.store.nodes[&node_id].step;
-                        if let Some(snap) = self.store.keyframe_cache.get(&(node_id, step)) {
-                            let _ = k.restore_state(&SimStateBlob {
-                                bytes: snap.kernel_state_blob.to_vec(),
-                            });
+                let src_head_id = match self.store.branches.get(&active).copied() {
+                    Some(id) => id,
+                    None => return out,
+                };
+                let src_head_step = self.store.nodes[&src_head_id].step;
+                let fork_step = at_step.min(src_head_step);
+
+                let lineage = match self.store.lineage(src_head_id) {
+                    Ok(l) => l,
+                    Err(_) => return out,
+                };
+                let exact_node = lineage.iter().find(|n| n.step == fork_step).map(|n| n.id);
+
+                let created_ok = if let Some(exact_id) = exact_node {
+                    if let Ok(node_id) =
+                        self.store
+                            .fork_branch(&active, Some(exact_id), &new_name, None)
+                    {
+                        if let Ok(mut k) = MuJoCoKernel::from_scene(&self.scene) {
+                            if let Some(snap) = self.store.keyframe_cache.get(&(node_id, fork_step))
+                            {
+                                let _ = k.restore_state(&SimStateBlob {
+                                    bytes: snap.kernel_state_blob.to_vec(),
+                                });
+                            } else {
+                                // Cache miss: replay deterministically from CompiledRoot up to fork_step
+                                let head = &self.store.nodes[&node_id];
+                                if let Some(root) = self.store.roots.get(&head.root_hash).cloned() {
+                                    if let Ok(evs) = self.store.branch_events(&new_name) {
+                                        if let Ok(rep) = replay_from_root(
+                                            &new_name, node_id, &root, head.seed, fork_step, &evs,
+                                            &mut k,
+                                        ) {
+                                            let _ = k.restore_state(&rep.final_state);
+                                        }
+                                    }
+                                }
+                            }
+                            self.kernels.insert(new_name.clone(), k);
+                            true
+                        } else {
+                            false
                         }
-                        self.kernels.insert(new_name.clone(), k);
+                    } else {
+                        false
                     }
-                    let fork_step = self.store.nodes[&node_id].step;
+                } else {
+                    // Intermediate `at_step` between stored nodes: deterministically replay from CompiledRoot
+                    let head = &self.store.nodes[&src_head_id];
+                    let root_hash = head.root_hash;
+                    let seed = head.seed;
+                    if let Some(root) = self.store.roots.get(&root_hash).cloned() {
+                        let evs: Vec<InterventionEvent> = self
+                            .store
+                            .branch_events(&active)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|e| e.step < fork_step)
+                            .collect();
+                        if let Ok(mut k) = MuJoCoKernel::from_scene(&self.scene) {
+                            if self
+                                .store
+                                .init_branch(&new_name, root, seed, &mut k)
+                                .is_ok()
+                            {
+                                let adv_ok = if fork_step > 0 {
+                                    self.store
+                                        .advance_branch(&new_name, fork_step, evs, &mut k)
+                                        .is_ok()
+                                } else {
+                                    true
+                                };
+                                if adv_ok {
+                                    self.kernels.insert(new_name.clone(), k);
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+
+                if created_ok {
+                    self.branch_step_cursor.insert(new_name.clone(), fork_step);
                     let fork_t = (fork_step * self.dt_ns) as f64 * 1e-9;
                     let params = self
                         .branch_meta
@@ -477,7 +646,13 @@ impl StudioSession {
             ClientInterveneAction::Checkout => {
                 let target = target_branch.unwrap_or(active);
                 if self.store.checkout_branch(&target).is_ok() {
-                    self.active_branch_id = target;
+                    self.active_branch_id = target.clone();
+                    let target_step = self
+                        .branch_step_cursor
+                        .get(&target)
+                        .copied()
+                        .unwrap_or_else(|| self.branch_head_step(&target));
+                    self.branch_step_cursor.insert(target, target_step);
                     out.push(self.build_timeline_sync());
                     out.push(self.build_pose_frame());
                 }
@@ -509,7 +684,10 @@ impl StudioSession {
                     }
                 }
 
-                let cur_step = self.current_step();
+                let head_step = match self.ensure_kernel_at_head(&active) {
+                    Ok(s) => s,
+                    Err(_) => return out,
+                };
                 let ev_payload = InterventionPayload::ApplyWrench {
                     force,
                     torque: [0.0; 3],
@@ -517,7 +695,7 @@ impl StudioSession {
                 };
                 let tl_ev = InterventionEvent {
                     event_id: 0,
-                    step: cur_step,
+                    step: head_step,
                     actor: map_actor(&actor),
                     kind: if action == ClientInterveneAction::DragPerturb {
                         InterventionKind::DragForce
@@ -528,8 +706,16 @@ impl StudioSession {
                     payload: ev_payload,
                 };
                 if let Some(mut k) = self.kernels.remove(&active) {
-                    let _ = self.store.advance_branch(&active, 1, vec![tl_ev], &mut k);
+                    if self
+                        .store
+                        .advance_branch(&active, 1, vec![tl_ev], &mut k)
+                        .is_ok()
+                    {
+                        self.branch_step_cursor
+                            .insert(active.clone(), head_step + 1);
+                    }
                     self.kernels.insert(active.clone(), k);
+                    self.record_active_contacts(&active);
                 }
                 let t_s = self.current_time_s();
                 let op_id = format!("op_{:04}", self.next_evt_seq);
@@ -541,7 +727,7 @@ impl StudioSession {
                         } else {
                             "apply_impulse".to_string()
                         },
-                        step: cur_step,
+                        step: head_step,
                         t_s,
                         entity: Some(ent.clone()),
                         actor: actor.clone(),
@@ -553,7 +739,7 @@ impl StudioSession {
                     });
                 }
                 let ev = self.push_event(
-                    cur_step,
+                    head_step,
                     &active,
                     &actor,
                     "force",
@@ -565,7 +751,7 @@ impl StudioSession {
                     Some(ent.clone()),
                     format!("Applied force to '{ent}'"),
                     format!(
-                        "Wrench [{:.2}, {:.2}, {:.2}] N applied at step {cur_step}.",
+                        "Wrench [{:.2}, {:.2}, {:.2}] N applied at step {head_step}.",
                         force[0], force[1], force[2]
                     ),
                     payload,
@@ -577,62 +763,135 @@ impl StudioSession {
             ClientInterveneAction::SetPose => {
                 if let Some(ent) = entity {
                     let pos = extract_vec3(payload.as_ref(), "pos").unwrap_or([0.0, 0.0, 0.5]);
-                    let quat_studio = payload
-                        .as_ref()
-                        .and_then(|v| v.get("quat"))
-                        .and_then(Value::as_array)
-                        .filter(|a| a.len() == 4)
-                        .map(|a| {
-                            [
-                                a[0].as_f64().unwrap_or(0.0),
-                                a[1].as_f64().unwrap_or(0.0),
-                                a[2].as_f64().unwrap_or(0.0),
-                                a[3].as_f64().unwrap_or(1.0),
-                            ]
-                        })
-                        .unwrap_or([0.0, 0.0, 0.0, 1.0]);
-                    let quat_mj = studio_quat_to_mujoco(quat_studio);
-                    if let Some(k) = self.kernels.get_mut(&active) {
-                        if let Some(body) = k.resolve_body(&ent) {
-                            let _ = k.apply_perturbation(&Perturbation::SetBodyPose {
-                                body,
-                                pos,
-                                quat: quat_mj,
-                            });
-                            let _ = k.forward();
-                        }
+                    if !pos.iter().all(|c| c.is_finite()) {
+                        return out;
                     }
+                    let quat_studio =
+                        if let Some(qval) = payload.as_ref().and_then(|v| v.get("quat")) {
+                            let Some(arr) = qval.as_array().filter(|a| a.len() == 4) else {
+                                return out;
+                            };
+                            let (Some(x), Some(y), Some(z), Some(w)) = (
+                                arr[0].as_f64(),
+                                arr[1].as_f64(),
+                                arr[2].as_f64(),
+                                arr[3].as_f64(),
+                            ) else {
+                                return out;
+                            };
+                            match validate_and_normalize_quat([x, y, z, w]) {
+                                Ok(norm) => norm,
+                                Err(_) => return out,
+                            }
+                        } else {
+                            [0.0, 0.0, 0.0, 1.0]
+                        };
+                    let quat_mj = studio_quat_to_mujoco(quat_studio);
+
+                    // Route SetPose through TimelineStore so it persists across seeks & replays!
+                    let head_step = match self.ensure_kernel_at_head(&active) {
+                        Ok(s) => s,
+                        Err(_) => return out,
+                    };
+                    let tl_ev = InterventionEvent {
+                        event_id: 0,
+                        step: head_step,
+                        actor: map_actor(&actor),
+                        kind: InterventionKind::SetPose,
+                        entity: Some(ent.clone()),
+                        payload: InterventionPayload::SetPose { pos, quat: quat_mj },
+                    };
+                    if let Some(mut k) = self.kernels.remove(&active) {
+                        if self
+                            .store
+                            .advance_branch(&active, 1, vec![tl_ev], &mut k)
+                            .is_ok()
+                        {
+                            self.branch_step_cursor
+                                .insert(active.clone(), head_step + 1);
+                        }
+                        self.kernels.insert(active.clone(), k);
+                        self.record_active_contacts(&active);
+                    }
+                    let ev = self.push_event(
+                        head_step,
+                        &active,
+                        &actor,
+                        "human",
+                        "set_pose",
+                        Some(ent.clone()),
+                        format!("Set pose on '{ent}'"),
+                        format!(
+                            "Set pose to [{:.3}, {:.3}, {:.3}] at step {head_step}.",
+                            pos[0], pos[1], pos[2]
+                        ),
+                        payload,
+                    );
+                    out.push(ServerToClientMessage::EventAppended { event: ev });
+                    out.push(self.build_timeline_sync());
                     out.push(self.build_pose_frame());
                 }
             }
             ClientInterveneAction::SetParam => {
                 let ent = entity.unwrap_or_default();
-                if let Some(k) = self.kernels.get_mut(&active) {
-                    if let Some(mu) = payload
+                let ev_payload = if let Some(mu) = payload
+                    .as_ref()
+                    .and_then(|v| v.get("mu"))
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                {
+                    Some(InterventionPayload::SetFriction {
+                        friction: [mu, 0.005, 0.0001],
+                    })
+                } else {
+                    payload
                         .as_ref()
-                        .and_then(|v| v.get("mu"))
+                        .and_then(|v| v.get("mass"))
                         .and_then(Value::as_f64)
-                    {
-                        if let Some(geom) = k.resolve_geom(&ent) {
-                            let _ = k.apply_perturbation(&Perturbation::SetGeomFriction {
-                                geom,
-                                friction: [mu, 0.005, 0.0001],
-                            });
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .map(|mass_kg| InterventionPayload::SetMass { mass_kg })
+                };
+
+                // Route SetParam through TimelineStore so parameter edits persist across seeks & replays!
+                let head_step = match self.ensure_kernel_at_head(&active) {
+                    Ok(s) => s,
+                    Err(_) => return out,
+                };
+                if let Some(ip) = ev_payload {
+                    let tl_ev = InterventionEvent {
+                        event_id: 0,
+                        step: head_step,
+                        actor: map_actor(&actor),
+                        kind: InterventionKind::SetParam,
+                        entity: Some(ent.clone()),
+                        payload: ip,
+                    };
+                    if let Some(mut k) = self.kernels.remove(&active) {
+                        if self
+                            .store
+                            .advance_branch(&active, 1, vec![tl_ev], &mut k)
+                            .is_ok()
+                        {
+                            self.branch_step_cursor
+                                .insert(active.clone(), head_step + 1);
                         }
+                        self.kernels.insert(active.clone(), k);
+                        self.record_active_contacts(&active);
                     }
                 }
                 let ev = self.push_event(
-                    at_step,
+                    head_step,
                     &active,
                     &actor,
                     "human",
                     "set_param",
                     Some(ent.clone()),
                     format!("Updated param on '{ent}'"),
-                    "Applied in-place parameter update.".to_string(),
+                    "Applied in-place parameter update recorded to TimelineStore.".to_string(),
                     payload,
                 );
                 out.push(ServerToClientMessage::EventAppended { event: ev });
+                out.push(self.build_timeline_sync());
                 out.push(self.build_pose_frame());
             }
             ClientInterveneAction::TakeoverStart => {
@@ -640,6 +899,7 @@ impl StudioSession {
                 if let Ok((prev, new_state)) =
                     self.transition_arbiter(ArbiterState::HumanTakeover, true)
                 {
+                    self.playing = false;
                     self.last_handoff_tick = None;
                     self.takeover_started = Some((step, self.current_time_s()));
                     out.push(ServerToClientMessage::ControlStateChange {
@@ -732,6 +992,18 @@ impl StudioSession {
         }
 
         out
+    }
+
+    fn record_active_contacts(&mut self, branch: &str) {
+        if let Some(k) = self.kernels.get(branch) {
+            let entry = self
+                .branch_contact_pairs
+                .entry(branch.to_string())
+                .or_default();
+            for c in k.contacts() {
+                entry.insert(canonical_pair(&c.body_a, &c.body_b));
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -848,32 +1120,42 @@ impl StudioSession {
         (contacts, telemetry)
     }
 
-    fn collect_goals(
-        &self,
-        bodies: &[RigidBodyPose],
-        contacts: &[ContactForceSample],
-    ) -> BTreeMap<String, GoalStatus> {
+    fn collect_goals(&mut self) -> BTreeMap<String, GoalStatus> {
         let mut out = BTreeMap::new();
+        let branch = self.active_branch_id.clone();
+        let Some(k) = self.kernels.get(&branch) else {
+            return out;
+        };
+        let bodies = k.body_states();
+        let contacts = k.contacts();
+        let hist = self
+            .branch_contact_pairs
+            .get(&branch)
+            .cloned()
+            .unwrap_or_default();
+        let peak_acc = BTreeMap::new();
+        let ctx = GoalEvalContext {
+            bodies: &bodies,
+            contacts: &contacts,
+            historical_contact_pairs: &hist,
+            peak_accel_mps2: &peak_acc,
+        };
+        let cur_t = self.current_time_s();
+
         for g in &self.scene.goals {
-            let met = if g.expression.contains("contact(") {
-                !contacts.is_empty()
-            } else if g.expression.contains("speed(") {
-                bodies.iter().all(|b| {
-                    (b.lin_vel[0].powi(2) + b.lin_vel[1].powi(2) + b.lin_vel[2].powi(2)).sqrt()
-                        < 0.02
-                })
+            let met = evaluate_goal_expression(&g.expression, &ctx);
+            let key = (branch.clone(), g.name.clone());
+            // P2-3: Latch the FIRST achievement timestamp instead of overwriting every frame.
+            let first_s = if met {
+                Some(*self.goal_first_met_s.entry(key).or_insert(cur_t))
             } else {
-                false
+                self.goal_first_met_s.get(&key).copied()
             };
             out.insert(
                 g.name.clone(),
                 GoalStatus {
                     met,
-                    first_s: if met {
-                        Some(self.current_time_s())
-                    } else {
-                        None
-                    },
+                    first_s,
                     progress: Some(if met { 1.0 } else { 0.0 }),
                     reason: None,
                 },

@@ -140,4 +140,53 @@ mod tests {
         assert_eq!(sheet.height, 360);
         assert_eq!(&sheet_png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
     }
+
+    #[test]
+    fn zero_dimensions_and_degenerate_quats_do_not_panic() {
+        let mut scene = sample_ramp_scene();
+        // Put a degenerate zero quaternion and NaN quaternion on scene entities/body states
+        scene.entities[2].pose.quat = [0.0, 0.0, 0.0, 0.0];
+        let degenerate_bodies = vec![
+            actua_kernel::BodyState {
+                name: "slider".into(),
+                pos: [0.0, 0.0, 0.45],
+                quat: [0.0, 0.0, 0.0, 0.0],
+                lin_vel: [0.0; 3],
+                ang_vel: [0.0; 3],
+                mass_kg: 0.5,
+                com: [0.0, 0.0, 0.45],
+                up_world: [0.0, 0.0, 1.0],
+            },
+            actua_kernel::BodyState {
+                name: "ramp".into(),
+                pos: [0.0, 0.0, 0.0],
+                quat: [f64::NAN, 0.0, 0.0, 0.0],
+                lin_vel: [0.0; 3],
+                ang_vel: [0.0; 3],
+                mass_kg: 0.0,
+                com: [0.0, 0.0, 0.0],
+                up_world: [0.0, 0.0, 1.0],
+            },
+        ];
+
+        // 0x0, 0xN, Nx0 renders must return empty images without panicking
+        let img0 = render_view(&scene, &degenerate_bodies, &[], DebugView::Iso, 0, 0);
+        assert_eq!(img0.width, 0);
+        assert_eq!(img0.height, 0);
+        assert!(img0.rgb.is_empty());
+
+        let img0w = render_view(&scene, &degenerate_bodies, &[], DebugView::Top, 0, 64);
+        assert_eq!(img0w.width, 0);
+        assert!(img0w.rgb.is_empty());
+
+        let sheet0 = render_four_view_sheet(&scene, &degenerate_bodies, &[], 64, 0);
+        assert_eq!(sheet0.height, 0);
+        assert!(sheet0.rgb.is_empty());
+
+        // Normal render with degenerate quats must succeed cleanly with finite pixels
+        let ok = render_view(&scene, &degenerate_bodies, &[], DebugView::Iso, 120, 90);
+        assert_eq!(ok.width, 120);
+        assert_eq!(ok.height, 90);
+        assert_eq!(ok.rgb.len(), 120 * 90 * 3);
+    }
 }

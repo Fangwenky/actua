@@ -11,6 +11,7 @@ description = "Minimal 5-primitive stdio MCP server (define, simulate, observe, 
 actua-dsl.workspace = true
 actua-kernel.workspace = true
 actua-mj.workspace = true
+actua-mujoco-sys.workspace = true
 actua-render.workspace = true
 actua-timeline.workspace = true
 hex.workspace = true
