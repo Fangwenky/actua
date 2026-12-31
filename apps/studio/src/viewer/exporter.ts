@@ -1,4 +1,4 @@
-import { AuthoritySource } from '../protocol/types';
+import { AuthoritySource, DatasetExportFormat, ExportResultMsg, TimelineBranch } from '../protocol/types';
 import { BranchDiffSummary, SceneDefinition, SimFrame } from '../sim/types';
 import { escapeHtml, formatProvenanceLabel } from '../ui/sanitize';
 import { StudioTheme } from '../ui/theme';
@@ -209,6 +209,116 @@ requestAnimationFrame(loop);
 
 export function downloadHtmlSnapshot(filename: string, html: string): void {
   const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/**
+ * Deterministic non-cryptographic hex digest fallback for offline Preview manifest files.
+ * Strictly tagged as Preview so it is never confused with authoritative Native Rust SHA-256.
+ */
+function computeDeterministicHexDigest(input: string): string {
+  let h1 = 0xdeadbeef ^ input.length;
+  let h2 = 0x41c6ce57 ^ input.length;
+  let h3 = 0x9e3779b9 ^ input.length;
+  let h4 = 0x85ebca6b ^ input.length;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+    h3 = Math.imul(h3 ^ ch, 2246822519);
+    h4 = Math.imul(h4 ^ ch, 3266489917);
+  }
+  const part = (n: number) => (n >>> 0).toString(16).padStart(8, '0');
+  const half = `${part(h1)}${part(h2)}${part(h3)}${part(h4)}`;
+  return `${half}${part(h1 ^ h3)}${part(h2 ^ h4)}${part(h1 + h2)}${part(h3 + h4)}`;
+}
+
+/**
+ * Generates an honest offline Preview dataset bundle / manifest for LeRobot, RLDS, or ActuaBundle.
+ * Never spoofs 'native' authority or a Native server filesystem path.
+ */
+export function buildOfflineDatasetPreviewExport(options: {
+  format: DatasetExportFormat;
+  scene: SceneDefinition;
+  branch: TimelineBranch;
+  frames: SimFrame[];
+  diff: BranchDiffSummary;
+  includeCameras: boolean;
+}): { filename: string; jsonText: string; result: ExportResultMsg } {
+  const episodeSteps = options.frames.length;
+  let humanSteps = 0;
+  for (const span of options.branch.takeover_spans) {
+    humanSteps += Math.max(0, Math.round(span.end_step - span.start_step));
+  }
+  if (humanSteps === 0 && options.branch.perturbations.length > 0) {
+    humanSteps = Math.min(episodeSteps, options.branch.perturbations.length * 12);
+  }
+  humanSteps = Math.min(episodeSteps, humanSteps);
+
+  const safeBranchSlug = options.branch.id.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const ext =
+    options.format === 'actuabundle'
+      ? 'actuabundle.json'
+      : options.format === 'lerobot'
+        ? 'lerobot.preview.json'
+        : 'rlds.preview.json';
+  const filename = `${options.scene.id}-${safeBranchSlug}.${ext}`;
+
+  const manifest = {
+    schema: 'actua.dataset.preview/0.3.0',
+    provenance: 'preview',
+    authority: 'preview',
+    note: 'Browser offline preview export (connect to actua-server for authoritative Native Parquet/MP4/RLDS/ActuaBundle export).',
+    format: options.format,
+    include_cameras: options.includeCameras,
+    scene_id: options.scene.id,
+    branch_id: options.branch.id,
+    branch_name: options.branch.name,
+    episode_steps: episodeSteps,
+    human_intervention_steps: humanSteps,
+    takeover_spans: options.branch.takeover_spans,
+    perturbations: options.branch.perturbations,
+    diff: options.diff,
+    sampled_frames: downsampleFrames(options.frames, 60).map((f) => ({
+      step: f.step,
+      t_s: Number(safeFinite(f.t_s).toFixed(4)),
+      is_human_intervention:
+        f.replayControlState === 'HUMAN_TAKEOVER' || f.replayControlState === 'POLICY_UNDER_PERTURBATION',
+      ee_pos: f.eePos ?? null,
+      gripper_open: f.gripperOpen ?? null,
+    })),
+  };
+
+  const jsonText = JSON.stringify(manifest, null, 2);
+  const sha256 = computeDeterministicHexDigest(jsonText);
+
+  return {
+    filename,
+    jsonText,
+    result: {
+      type: 'export_result',
+      format: options.format,
+      ok: true,
+      output_path: `preview://local-download/${filename}`,
+      episode_steps: episodeSteps,
+      human_intervention_steps: humanSteps,
+      sha256,
+    },
+  };
+}
+
+export function downloadJsonSnapshot(filename: string, jsonText: string): void {
+  if (typeof document === 'undefined' || typeof Blob === 'undefined' || typeof URL === 'undefined') {
+    return;
+  }
+  const blob = new Blob([jsonText], { type: 'application/json;charset=utf-8' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;

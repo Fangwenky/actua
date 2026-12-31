@@ -1,14 +1,21 @@
 import {
   ControlState,
   DEFAULT_HANDOFF_BLEND_MS,
+  DatasetExportFormat,
+  DragIkTargetCmd,
+  ExportResultMsg,
+  HumanDiffReadyMsg,
+  MAX_HANDOFF_BLEND_MS,
+  MIN_HANDOFF_BLEND_MS,
   PoseFrameMsg,
   RigidBodyPose,
   SceneId,
   StudioMode,
   Vec3,
+  clampHandoffBlendMs,
   mapControlStateToVisualCue,
 } from '../protocol/types';
-import { ActuaWsClient, WsClientSnapshot } from '../protocol/wsClient';
+import { ActuaWsClient, WsClientSnapshot, WsConnectionStatus } from '../protocol/wsClient';
 import { OfflineReplayEngine } from '../sim/replayEngine';
 import { SCENE_LIST, getSceneById, getSceneForMode } from '../sim/scenes';
 import { EntityGroupName, SceneDefinition, SimFrame } from '../sim/types';
@@ -16,22 +23,32 @@ import { JointTelemetryPanel } from '../telemetry/jointTelemetry';
 import { renderSparkline } from '../telemetry/sparklines';
 import { TimelineDAGStore } from '../timeline/dagStore';
 import { clientXToTimelineTime, renderTimelineDAGCanvas } from '../timeline/timelineCanvas';
-import { downloadHtmlSnapshot, generateStandaloneHtmlSnapshot } from '../viewer/exporter';
+import {
+  buildOfflineDatasetPreviewExport,
+  downloadHtmlSnapshot,
+  downloadJsonSnapshot,
+  generateStandaloneHtmlSnapshot,
+} from '../viewer/exporter';
 import { ParsedViewerConfig, buildViewerShareUrl } from '../viewer/viewerMode';
 import { RobotCameraPipController } from '../viewport/cameraPip';
+import { DragIkController } from '../viewport/dragIk';
 import {
   CameraPreset,
   PhysicsOverlayFlags,
   ThreeViewport,
   ViewportTool,
 } from '../viewport/threeViewport';
+import { buildInterventionDiffExportCard } from './diffExportPanel';
 import { computeResponsiveWorkspaceLayout } from './layout';
-import { ParamSliderPanel } from './paramSliders';
+import { DEFAULT_PARAM_COMMIT_DEBOUNCE_MS, ParamSliderPanel } from './paramSliders';
 import {
+  canExecuteDragIkShortcut,
   canExecuteShortcut,
+  canExecuteWriteAction,
   escapeHtml,
   formatProvenanceLabel,
   formatSafeTime,
+  hasSystemShortcutModifier,
   sanitizeEventCategory,
   sanitizeOrigin,
 } from './sanitize';
@@ -55,6 +72,49 @@ function formatClock(t_s: number): string {
   const secs = Math.floor(safe % 60);
   const ms = Math.floor((safe - Math.floor(safe)) * 1000);
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${String(ms).padStart(3, '0')}`;
+}
+
+/**
+ * P1-3: Returns true when WS status transitions out of a live/connecting/reconnecting
+ * session into `offline_demo`, signaling that live-only UI state (pending export,
+ * server diff/export result, pose frame, PiP cache) must be cleared immediately.
+ */
+export function shouldResetLiveSessionOnWsStatus(
+  prevStatus: WsConnectionStatus,
+  nextStatus: WsConnectionStatus
+): boolean {
+  return prevStatus !== 'offline_demo' && nextStatus === 'offline_demo';
+}
+
+/**
+ * P2-2: Synchronizes DragIkController with server-initiated HUMAN_TAKEOVER control
+ * state transitions while strictly enforcing Standalone Viewer read-only mode.
+ */
+export function syncDragIkForControlState(
+  dragIk: DragIkController,
+  controlState: ControlState,
+  viewMode: 'workspace' | 'export',
+  initialEePos: Vec3,
+  initialGripperOpen: number
+): 'activated' | 'deactivated' | 'unchanged' {
+  if (viewMode === 'export') {
+    if (dragIk.isActive()) {
+      dragIk.deactivate();
+      return 'deactivated';
+    }
+    return 'unchanged';
+  }
+  if (controlState === 'HUMAN_TAKEOVER') {
+    if (!dragIk.isActive()) {
+      return dragIk.activate(initialEePos, initialGripperOpen) ? 'activated' : 'unchanged';
+    }
+    return 'unchanged';
+  }
+  if (dragIk.isActive()) {
+    dragIk.deactivate();
+    return 'deactivated';
+  }
+  return 'unchanged';
 }
 
 /**
@@ -88,6 +148,17 @@ export class StudioController {
   private takeoverElapsedS = 0;
   private hoverSparkTimeS: number | null = null;
   private livePoseFrame: PoseFrameMsg | null = null;
+  private dragIk = new DragIkController();
+  private handoffBlendMs = DEFAULT_HANDOFF_BLEND_MS;
+  private wasTakeoverHandoffPending = false;
+  private liveHumanDiff: HumanDiffReadyMsg | null = null;
+  private latestExportResult: ExportResultMsg | null = null;
+  private exportPendingFormat: DatasetExportFormat | null = null;
+  private includeCameras = true;
+  private diffSentConfirmed = false;
+  private focusDiffCardOnNextRender = false;
+  private diffHighlightTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastWsStatus: WsConnectionStatus = 'offline_demo';
 
   private rafId: number | null = null;
   private lastLoopMs = 0;
@@ -129,6 +200,7 @@ export class StudioController {
     this.wsClient = new ActuaWsClient({
       url: config.wsUrl ?? 'ws://127.0.0.1:7310/ws/studio',
     });
+    this.dragIk.setReadOnly(this.viewMode === 'export');
 
     this.boundKeyDown = (e: KeyboardEvent) => this.handleKeyDown(e);
 
@@ -273,6 +345,10 @@ export class StudioController {
               <span class="takeover-dot"></span>
               <span style="font-weight:600;font-size:11px;" id="takeoverBannerTitle">HUMAN TAKEOVER ACTIVE</span>
               <span class="mono" style="font-size:11px;opacity:0.88;" id="takeoverBannerTimer">0.00s</span>
+              <span class="takeover-ik-hint" id="takeoverIkHint">WASDQE · Space Grip: 65%</span>
+              <div class="handoff-progress-track" id="handoffProgressTrack" aria-label="Handoff blending progress">
+                <div class="handoff-progress-fill" id="handoffProgressFill"></div>
+              </div>
               <button class="handback-btn" id="btnHandBack">Hand Back (Shift+T · 200ms)</button>
             </div>
 
@@ -514,6 +590,19 @@ export class StudioController {
           <button class="btn-accent" style="flex:1;justify-content:center;" id="btnWsConnect">Connect Live WS</button>
           <button class="btn-subtle" style="flex:1;justify-content:center;" id="btnWsOffline">Offline Demo</button>
         </div>
+        <div class="ws-blend-row">
+          <span>Handoff Blend</span>
+          <input
+            type="range"
+            id="wsBlendSlider"
+            min="${MIN_HANDOFF_BLEND_MS}"
+            max="${MAX_HANDOFF_BLEND_MS}"
+            step="25"
+            value="${DEFAULT_HANDOFF_BLEND_MS}"
+            aria-label="Handoff blend duration in milliseconds"
+          />
+          <span class="mono" id="wsBlendLabel">${DEFAULT_HANDOFF_BLEND_MS}ms</span>
+        </div>
         <button class="btn-subtle" style="width:100%;justify-content:center;" id="btnSimulateHandoff">
           ⇄ Demo 200ms Blend (Preview)
         </button>
@@ -582,36 +671,43 @@ export class StudioController {
   }
 
   private initParamPanel(): void {
-    this.paramPanel = new ParamSliderPanel(this.q('#paramList'), {
-      onPreview: (key, nextVal) => {
-        this.dagStore.updateParamPreview(key, nextVal);
-        if (key === 'slope_deg') {
-          this.viewport.updateRampSlope(nextVal);
-        }
+    this.paramPanel = new ParamSliderPanel(
+      this.q('#paramList'),
+      {
+        onPreview: (key, nextVal) => {
+          if (!canExecuteWriteAction(this.viewMode)) return;
+          this.dagStore.updateParamPreview(key, nextVal);
+          if (key === 'slope_deg') {
+            this.viewport.updateRampSlope(nextVal);
+          }
+        },
+        onCommit: (key, fromVal, toVal) => {
+          if (!canExecuteWriteAction(this.viewMode)) return;
+          const spec = this.currentScene.params.find((p) => p.key === key);
+          const br = this.dagStore.commitParamChange(key, fromVal, toVal);
+          this.wsClient.sendIntervention({
+            action: 'set_param',
+            branch: br.id,
+            at_step: this.dagStore.getCurrentStep(),
+            payload: { key, from: fromVal, to: toVal },
+          });
+          const precision = spec?.precision ?? 2;
+          this.showToast(`Param ${key} = ${toVal.toFixed(precision)} · Committed ◆ on ${br.name}`);
+        },
+        onReset: (key, curVal, defaultVal) => {
+          if (!canExecuteWriteAction(this.viewMode)) return;
+          const br = this.dagStore.commitParamChange(key, curVal, defaultVal);
+          this.wsClient.sendIntervention({
+            action: 'set_param',
+            branch: br.id,
+            at_step: this.dagStore.getCurrentStep(),
+            payload: { key, value: defaultVal },
+          });
+          this.showToast(`Reset ${key} to baseline ${defaultVal}`);
+        },
       },
-      onCommit: (key, fromVal, toVal) => {
-        const spec = this.currentScene.params.find((p) => p.key === key);
-        const br = this.dagStore.commitParamChange(key, fromVal, toVal);
-        this.wsClient.sendIntervention({
-          action: 'set_param',
-          branch: br.id,
-          at_step: this.dagStore.getCurrentStep(),
-          payload: { key, from: fromVal, to: toVal },
-        });
-        const precision = spec?.precision ?? 2;
-        this.showToast(`Param ${key} = ${toVal.toFixed(precision)} · Committed ◆ on ${br.name}`);
-      },
-      onReset: (key, curVal, defaultVal) => {
-        const br = this.dagStore.commitParamChange(key, curVal, defaultVal);
-        this.wsClient.sendIntervention({
-          action: 'set_param',
-          branch: br.id,
-          at_step: this.dagStore.getCurrentStep(),
-          payload: { key, value: defaultVal },
-        });
-        this.showToast(`Reset ${key} to baseline ${defaultVal}`);
-      },
-    });
+      { debounceMs: DEFAULT_PARAM_COMMIT_DEBOUNCE_MS }
+    );
   }
 
   private initViewport(): void {
@@ -623,33 +719,53 @@ export class StudioController {
         this.renderSceneTree();
         this.updateProbeHint();
       },
-      onDragPerturb: (entityId, deltaPos) => {
-        if (this.viewMode === 'export') return;
-        const distCm = (Math.hypot(deltaPos[0], deltaPos[1], deltaPos[2]) * 100).toFixed(1);
+      onDragPerturbMove: (entityId, targetPos, deltaPos, meta) => {
+        const isRelease = Boolean(meta?.released);
+        // P1-2: Always allow spring release frames to reach WS so backend never stays stuck in drag state
+        if (!isRelease && !canExecuteWriteAction(this.viewMode)) return;
+        this.wsClient.sendIntervention({
+          action: 'drag_perturb',
+          branch: this.dagStore.getActiveBranch().id,
+          at_step: this.dagStore.getCurrentStep(),
+          entity: entityId,
+          payload: {
+            target_pos: targetPos,
+            delta_pos: deltaPos,
+            streaming: meta?.streaming ?? true,
+            released: isRelease,
+          },
+        });
+      },
+      onDragPerturb: (entityId, deltaPos, alreadyReleased = false) => {
+        if (!canExecuteWriteAction(this.viewMode)) return;
+        const distMm = (Math.hypot(deltaPos[0], deltaPos[1], deltaPos[2]) * 1000).toFixed(1);
         const branch = this.dagStore.recordPerturbation({
           kind: 'drag_perturb',
           entity: entityId,
           deltaPos,
-          title: `Displaced ${entityId} (Δd = ${distCm} cm)`,
+          title: `Displaced ${entityId} (Δd = ${distMm} mm)`,
           description: `Virtual spring-damper perturbation committed to branch.`,
         });
-        this.wsClient.sendIntervention({
-          action: 'drag_perturb',
-          branch: branch.id,
-          at_step: this.dagStore.getCurrentStep(),
-          entity: entityId,
-          payload: { delta_pos: deltaPos },
-        });
-        this.showToast(`Perturbed ${entityId} (Δd=${distCm}cm) · Updated ${branch.name}`, '--sem-human');
+        if (!alreadyReleased) {
+          this.wsClient.sendIntervention({
+            action: 'drag_perturb',
+            branch: branch.id,
+            at_step: this.dagStore.getCurrentStep(),
+            entity: entityId,
+            payload: { delta_pos: deltaPos, streaming: false, released: true },
+          });
+        }
+        this.diffSentConfirmed = false;
+        this.showToast(`Perturbed ${entityId} (Δd=${distMm}mm) · Updated ${branch.name}`, '--sem-human');
       },
       onImpulsePerturb: (entityId, impulseNs) => {
-        if (this.viewMode === 'export') return;
+        if (!canExecuteWriteAction(this.viewMode)) return;
         const mag = Math.hypot(impulseNs[0], impulseNs[1], impulseNs[2]).toFixed(2);
         const branch = this.dagStore.recordPerturbation({
           kind: 'apply_impulse',
           entity: entityId,
           impulseNs,
-          title: `Applied Impulse J = ${mag} N·s → ${entityId}`,
+          title: `⚡ Applied Impulse J = ${mag} N·s → ${entityId}`,
           description: `Step-aligned impulse vector (${impulseNs.map((v) => v.toFixed(2)).join(', ')}) N·s.`,
           category: 'force',
         });
@@ -660,10 +776,19 @@ export class StudioController {
           entity: entityId,
           payload: { impulse_ns: impulseNs },
         });
-        this.showToast(`Applied impulse J=${mag} N·s on ${entityId}`, '--sem-force');
+        this.diffSentConfirmed = false;
+        this.showToast(`⚡ Applied impulse J=${mag} N·s on ${entityId}`, '--sem-force');
       },
-      onInteractionStateChange: (dragging) => {
-        if (this.viewMode === 'export') return;
+      onDragIkGizmoTarget: (targetPos, deltaEuler) => {
+        if (!canExecuteWriteAction(this.viewMode) || !this.dragIk.isActive()) return;
+        const cmd = deltaEuler
+          ? this.dragIk.applyGizmoDelta([0, 0, 0], deltaEuler)
+          : this.dragIk.setGizmoTarget(targetPos);
+        if (cmd) this.handleDragIkTarget(cmd);
+      },
+      onInteractionStateChange: (dragging, mode) => {
+        if (!canExecuteWriteAction(this.viewMode)) return;
+        if (mode === 'drag_ik') return;
         const curState = this.wsClient.getSnapshot().controlState;
         if (curState !== 'HUMAN_TAKEOVER' && curState !== 'FAULT_ESTOP') {
           this.wsClient.setLocalControlState(
@@ -682,11 +807,50 @@ export class StudioController {
   private setupSubscriptions(): void {
     this.wsClient.setListeners({
       onStatusChange: (snap) => {
+        const prevStatus = this.lastWsStatus;
+        this.lastWsStatus = snap.status;
+
+        // P1-3: Clear stale pending export & live WS session state on unplanned downgrade to offline_demo
+        if (shouldResetLiveSessionOnWsStatus(prevStatus, snap.status)) {
+          this.resetLiveSessionUiState();
+        }
+
         this.renderAuthorityBadge(snap);
         this.q<HTMLElement>('#viewportWrap').dataset.controlState = snap.controlState;
+
+        // P2-2: Sync Drag-IK lifecycle with server-initiated HUMAN_TAKEOVER transitions
+        const curFrame = this.getCurrentActiveFrame();
+        const ikSync = syncDragIkForControlState(
+          this.dragIk,
+          snap.controlState,
+          this.viewMode,
+          curFrame.eePos ?? [0.22, 0.28, 0.02],
+          curFrame.gripperOpen ?? 0.65
+        );
+        if (ikSync === 'activated') {
+          const btnPip = this.q<HTMLButtonElement>('#btnPipTakeover');
+          btnPip.classList.add('active');
+          btnPip.textContent = 'Hand Back';
+          this.q('#takeoverBannerTitle').textContent = 'HUMAN TAKEOVER ACTIVE';
+          const handBackBtn = this.q<HTMLButtonElement>('#btnHandBack');
+          handBackBtn.textContent = `Hand Back (Shift+T · ${this.handoffBlendMs}ms)`;
+          handBackBtn.style.display = 'inline-flex';
+          this.q('#takeoverIkHint').textContent = `WASDQE · Space Grip: ${Math.round((curFrame.gripperOpen ?? 0.65) * 100)}%`;
+          this.q<HTMLElement>('#pipPolicyHz').textContent = 'SHADOW · HUMAN';
+        } else if (ikSync === 'deactivated') {
+          const btnPip = this.q<HTMLButtonElement>('#btnPipTakeover');
+          btnPip.classList.remove('active');
+          btnPip.textContent = 'Takeover';
+        }
+
         if (snap.controlState === 'FAULT_ESTOP') {
+          this.dragIk.deactivate();
+          this.wasTakeoverHandoffPending = false;
           this.q('#takeoverBannerTitle').textContent = 'FAULT_ESTOP · Safe Hold Active';
           this.q<HTMLButtonElement>('#btnHandBack').style.display = 'none';
+        }
+        if (this.wasTakeoverHandoffPending && !snap.handoff.active && snap.controlState !== 'HANDOFF_BLENDING') {
+          this.handleTakeoverHandoffCompleted();
         }
       },
       onPoseFrame: (frame) => {
@@ -703,8 +867,28 @@ export class StudioController {
           this.q('#jointSourceTag').textContent = `${jointFrame.joints.length}-DoF · LIVE WS`;
         }
       },
+      onHumanDiffReady: (diffMsg) => {
+        this.liveHumanDiff = diffMsg;
+        this.diffSentConfirmed = false;
+        this.focusDiffCardOnNextRender = true;
+        this.renderEventsAndDiff();
+        this.showToast(`Intervention Diff ready (${diffMsg.diff_id} · ~${diffMsg.token_estimate} tok)`, '--sem-human');
+      },
+      onExportResult: (resultMsg) => {
+        this.exportPendingFormat = null;
+        this.latestExportResult = resultMsg;
+        this.renderEventsAndDiff();
+        this.showToast(
+          resultMsg.ok
+            ? `Exported ${resultMsg.format.toUpperCase()} (${resultMsg.episode_steps} steps)`
+            : `Export ${resultMsg.format.toUpperCase()} failed: ${resultMsg.error ?? 'error'}`,
+          resultMsg.ok ? '--sem-policy-ok' : '--sem-alert'
+        );
+      },
       onMessage: (msg) => {
         if (msg.type === 'timeline_sync') {
+          // P1-1: Cancel pending 600ms slider debounce before syncing server timeline
+          this.cancelPendingParamsAndResync();
           this.dagStore.syncFromServer(msg);
         } else if (msg.type === 'event_appended') {
           this.dagStore.appendExternalEvent(msg.event);
@@ -745,20 +929,112 @@ export class StudioController {
     });
   }
 
+  /**
+   * P1-1: Cancels pending 600ms slider debounce timers and resyncs slider DOM & startVal
+   * to the currently active branch before/after branch navigation or server timeline sync.
+   */
+  private cancelPendingParamsAndResync(): void {
+    this.paramPanel.cancelPendingCommits();
+    this.paramPanel.sync(
+      this.currentScene.params,
+      this.dagStore.getActiveBranch().params,
+      false
+    );
+  }
+
+  /**
+   * P1-3: Unified live WS session UI cleanup called on unplanned disconnect downgrade
+   * to `offline_demo`, manual offline switch, or before connecting to a new WS URL.
+   */
+  private resetLiveSessionUiState(): void {
+    this.exportPendingFormat = null;
+    this.liveHumanDiff = null;
+    this.latestExportResult = null;
+    this.livePoseFrame = null;
+    this.diffSentConfirmed = false;
+    this.pipController.clearDecodedFrames();
+    this.renderEventsAndDiff();
+  }
+
   private resetTakeoverUiState(): void {
     const snap = this.wsClient.getSnapshot();
     if (snap.controlState === 'HUMAN_TAKEOVER' || snap.controlState === 'HANDOFF_BLENDING') {
       this.wsClient.setLocalControlState('POLICY_AUTONOMOUS');
     }
+    this.dragIk.deactivate();
+    this.wasTakeoverHandoffPending = false;
     this.takeoverStartS = null;
     this.takeoverElapsedS = 0;
     const btnPip = this.q<HTMLButtonElement>('#btnPipTakeover');
     btnPip.classList.remove('active');
     btnPip.textContent = 'Takeover';
     this.q('#pipPolicyHz').textContent = '20 Hz · 18.0 ms';
+    this.q('#handoffProgressFill').style.width = '0%';
+  }
+
+  private handleDragIkTarget(cmd: DragIkTargetCmd): void {
+    if (!canExecuteWriteAction(this.viewMode)) return;
+    this.wsClient.sendDragIkTarget(cmd);
+    const gripPct = Math.round(cmd.gripper_open * 100);
+    const srcLabel = cmd.source === 'mouse_gizmo' ? 'GIZMO' : cmd.source === 'gamepad' ? 'GAMEPAD' : 'KB';
+    this.q('#takeoverIkHint').textContent = `WASDQE · Space Grip: ${gripPct}% · ${srcLabel}`;
+  }
+
+  private handleTakeoverHandoffCompleted(): void {
+    this.wasTakeoverHandoffPending = false;
+    this.q('#handoffProgressFill').style.width = '100%';
+    if (this.viewMode !== 'workspace') return;
+
+    this.setRailCollapsed('right', false, true);
+    this.focusDiffCardOnNextRender = true;
+    this.renderEventsAndDiff();
+  }
+
+  private handleExportDataset(format: DatasetExportFormat, includeCameras: boolean): void {
+    if (!canExecuteWriteAction(this.viewMode)) return;
+    const active = this.dagStore.getActiveBranch();
+
+    if (this.wsClient.isLiveConnected()) {
+      const ok = this.wsClient.sendExportDataset({
+        format,
+        branch_id: active.id,
+        include_cameras: includeCameras,
+      });
+      if (!ok) {
+        this.showToast(`Invalid export parameters for ${format}`, '--sem-alert');
+        return;
+      }
+      this.exportPendingFormat = format;
+      this.renderEventsAndDiff();
+      this.showToast(`Requested ${format.toUpperCase()} export for ${active.name}...`, '--sem-agent');
+      return;
+    }
+
+    // Offline Demo Mode: honest Preview export (never spoofing Native server path)
+    const dag = this.dagStore.getState();
+    const baseline = this.dagStore.getBaselineBranch();
+    const frames = this.replayEngine.getTrajectory(this.currentScene, active, dag.branches);
+    const diff = this.replayEngine.computeBranchDiff(this.currentScene, active, baseline, dag.branches);
+    const preview = buildOfflineDatasetPreviewExport({
+      format,
+      scene: this.currentScene,
+      branch: active,
+      frames,
+      diff,
+      includeCameras,
+    });
+    downloadJsonSnapshot(preview.filename, preview.jsonText);
+    this.latestExportResult = preview.result;
+    this.exportPendingFormat = null;
+    this.renderEventsAndDiff();
+    this.showToast(
+      `Preview Export (${format.toUpperCase()}): downloaded ${preview.filename}`,
+      '--sem-human'
+    );
   }
 
   private switchScene(sceneId: SceneId, syncMode = true): void {
+    this.paramPanel.cancelPendingCommits();
     this.resetTakeoverUiState();
     this.currentScene = getSceneById(sceneId);
     if (syncMode) {
@@ -770,6 +1046,10 @@ export class StudioController {
     this.hiddenEntities.clear();
     this.selectedEntityId = this.currentScene.defaultSelectedEntity;
     this.livePoseFrame = null;
+    this.liveHumanDiff = null;
+    this.latestExportResult = null;
+    this.exportPendingFormat = null;
+    this.diffSentConfirmed = false;
     this.pipController.clearDecodedFrames();
     this.dagStore.loadScene(this.currentScene);
     const active = this.dagStore.getActiveBranch();
@@ -820,8 +1100,13 @@ export class StudioController {
     const handBackBtn = this.q<HTMLButtonElement>('#btnHandBack');
 
     if (next) {
+      const currentFrame = this.getCurrentActiveFrame();
+      const initEe: Vec3 = currentFrame.eePos ?? [0.22, 0.28, 0.02];
+      const initGrip = currentFrame.gripperOpen ?? 0.65;
+      this.dragIk.activate(initEe, initGrip);
       this.takeoverStartS = this.dagStore.getState().current_time_s;
       this.takeoverElapsedS = 0;
+      this.diffSentConfirmed = false;
       this.playing = false;
       this.syncPlayButtons();
       this.wsClient.setLocalControlState('HUMAN_TAKEOVER');
@@ -835,54 +1120,89 @@ export class StudioController {
       btnPip.classList.add('active');
       btnPip.textContent = 'Hand Back';
       bannerTitle.textContent = 'HUMAN TAKEOVER ACTIVE';
+      handBackBtn.textContent = `Hand Back (Shift+T · ${this.handoffBlendMs}ms)`;
       handBackBtn.style.display = 'inline-flex';
+      this.q('#takeoverIkHint').textContent = `WASDQE · Space Grip: ${Math.round(initGrip * 100)}%`;
       this.q<HTMLElement>('#pipPolicyHz').textContent = 'SHADOW · HUMAN';
-      this.showToast('Entered HUMAN_TAKEOVER (2px Cyan frame · Policy shadowed)', '--sem-human');
+      this.showToast('Entered HUMAN_TAKEOVER (2px Cyan frame · 6-DoF Drag-IK active · Policy shadowed)', '--sem-human');
     } else {
+      const blendMs = clampHandoffBlendMs(this.handoffBlendMs);
       const startS = this.takeoverStartS ?? this.dagStore.getState().current_time_s;
       const endS = Math.min(
         this.currentScene.duration_s,
         startS + Math.max(0.55, this.takeoverElapsedS)
       );
+      const ikStats = this.dragIk.getSessionStats();
+      this.dragIk.deactivate();
+
       const currentFrame = this.getCurrentActiveFrame();
+      const isLive = this.wsClient.isLiveConnected();
       this.wsClient.beginHandoff({
         fromBodies: currentFrame.bodies,
         fromAuthority: snap.authority,
         toAuthority: snap.authority,
         platformTag: snap.platformTag,
-        durationMs: DEFAULT_HANDOFF_BLEND_MS,
+        durationMs: blendMs,
         resetActionChunk: true,
-        simulated: !this.wsClient.isLiveConnected(),
+        simulated: !isLive,
       });
-      const branch = this.dagStore.recordTakeoverSpan(startS, endS, DEFAULT_HANDOFF_BLEND_MS);
+      const branch = this.dagStore.recordTakeoverSpan(startS, endS, blendMs);
       this.wsClient.sendIntervention({
         action: 'takeover_handoff',
         branch: branch.id,
         at_step: this.dagStore.getCurrentStep(),
         actor: 'human:teleop_ik',
         entity: 'robot_arm',
-        payload: { blend_duration_ms: DEFAULT_HANDOFF_BLEND_MS, reset_action_chunk: true },
+        payload: { blend_duration_ms: blendMs, reset_action_chunk: true },
       });
+
+      if (!isLive) {
+        const startStep = Math.round(startS / this.currentScene.dt_s);
+        const endStep = Math.max(startStep, Math.round(endS / this.currentScene.dt_s));
+        this.liveHumanDiff = {
+          type: 'human_diff_ready',
+          diff_id: `preview_takeover_${endStep}`,
+          intervention_kind: 'human_takeover',
+          entity: 'robot_arm',
+          step_range: [startStep, endStep],
+          delta_summary: `Takeover ΔEE ${(ikStats.maxDisplacementM * 1000).toFixed(1)}mm · ${ikStats.gripperToggles} gripper toggle(s) · ${blendMs}ms handoff (reset_action_chunk=true).`,
+          metric_deltas: {
+            ee_disp_mm: Number((ikStats.maxDisplacementM * 1000).toFixed(1)),
+            ik_cmds: ikStats.commandCount,
+            blend_ms: blendMs,
+          },
+          token_estimate: 148,
+          cause_summary:
+            'Preview synthesized takeover diff: human teleop re-aligned EE before smooth handoff to policy.',
+        };
+      }
+
+      this.wasTakeoverHandoffPending = true;
+      this.diffSentConfirmed = false;
       btnPip.classList.remove('active');
       btnPip.textContent = 'Takeover';
-      bannerTitle.textContent = 'HANDOFF_BLENDING · 200ms (reset_action_chunk=true)';
+      bannerTitle.textContent = `${isLive ? 'HANDOFF_BLENDING' : 'PREVIEW · HANDOFF_BLENDING'} · ${blendMs}ms (reset_action_chunk=true)`;
       handBackBtn.style.display = 'none';
+      this.q('#handoffProgressFill').style.width = '0%';
       this.takeoverStartS = null;
       this.takeoverElapsedS = 0;
       this.playing = true;
       this.syncPlayButtons();
-      this.showToast('200ms HANDOFF_BLENDING active · Action chunk reset & Diff generated', '--sem-agent');
+      this.showToast(`${blendMs}ms HANDOFF_BLENDING active · Action chunk reset & Diff queued`, '--sem-agent');
     }
   }
 
   private setViewMode(mode: 'workspace' | 'export'): void {
     this.viewMode = mode;
     document.documentElement.dataset.view = mode;
+    this.dragIk.setReadOnly(mode === 'export');
     if (mode === 'export') {
+      this.paramPanel.cancelPendingCommits();
       this.resetTakeoverUiState();
     }
     this.viewport.resize();
     this.syncExportBranchButtons();
+    this.renderEventsAndDiff();
     this.renderAuthorityBadge(this.wsClient.getSnapshot());
     this.showToast(
       mode === 'export'
@@ -920,8 +1240,27 @@ export class StudioController {
     const tag = (e.target as HTMLElement | null)?.tagName ?? '';
     if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
 
+    // P2-3: Never hijack OS/browser modifier combos (Ctrl+S, Cmd+W, Ctrl+C, Alt+...)
+    if (hasSystemShortcutModifier(e)) return;
+
+    const wsSnap = this.wsClient.getSnapshot();
+    const isManualTakeover = wsSnap.controlState === 'HUMAN_TAKEOVER' && this.dragIk.isActive();
+
+    // Phase 3: 6-DoF Drag-IK keyboard control (WASDQE + Shift rotate + Space gripper) strictly in workspace takeover
+    if (canExecuteDragIkShortcut(this.viewMode, isManualTakeover, e.key, e.code, e)) {
+      e.preventDefault();
+      const cmd = this.dragIk.applyKeyboardInput({
+        key: e.key,
+        code: e.code,
+        shiftKey: e.shiftKey,
+        repeat: e.repeat,
+      });
+      if (cmd) this.handleDragIkTarget(cmd);
+      return;
+    }
+
     // P1-5: Strictly guard all write/edit shortcuts in Standalone Viewer Mode
-    if (!canExecuteShortcut(this.viewMode, e.key, e.code)) return;
+    if (!canExecuteShortcut(this.viewMode, e.key, e.code, e)) return;
 
     const key = e.key.toLowerCase();
     if (e.code === 'Space') {
@@ -1020,15 +1359,19 @@ export class StudioController {
 
     // Export branch comparison dock (respects URL ?branch=)
     this.q('#expBranchMain').addEventListener('click', () => {
+      this.paramPanel.cancelPendingCommits();
       this.dagStore.selectBranch('main');
+      this.cancelPendingParamsAndResync();
     });
     this.q('#expBranchPerturb').addEventListener('click', () => {
+      this.paramPanel.cancelPendingCommits();
       const branches = this.dagStore.getState().branches;
       const preferred = this.preferredPerturbBranchId
         ? branches.find((b) => b.id === this.preferredPerturbBranchId)
         : undefined;
       const fallback = branches.find((b) => b.id !== 'main') ?? branches[0]!;
       this.dagStore.selectBranch((preferred ?? fallback).id);
+      this.cancelPendingParamsAndResync();
     });
     this.q('#expToggleGhost').addEventListener('click', () => this.toggleOverlay('ghost'));
 
@@ -1111,12 +1454,15 @@ export class StudioController {
     });
 
     this.q('#btnForkNow').addEventListener('click', () => {
+      // P1-1: Cancel pending 600ms slider debounce before manual fork
+      this.paramPanel.cancelPendingCommits();
       const forked = this.dagStore.forkBranch({
         prefix: 'fork',
         origin: 'human',
         markerKind: 'param',
         markerLabel: 'Manual Fork',
       });
+      this.cancelPendingParamsAndResync();
       this.wsClient.sendIntervention({
         action: 'fork',
         branch: forked.parent_id ?? 'main',
@@ -1127,7 +1473,10 @@ export class StudioController {
     });
 
     this.q('#btnRevertMain').addEventListener('click', () => {
+      // P1-1: Cancel pending 600ms slider debounce & resync before reverting to main
+      this.paramPanel.cancelPendingCommits();
       this.dagStore.revertToMain();
+      this.cancelPendingParamsAndResync();
       this.wsClient.sendIntervention({
         action: 'checkout',
         branch: 'main',
@@ -1137,6 +1486,8 @@ export class StudioController {
     });
 
     this.q('#btnResetAllParams').addEventListener('click', () => {
+      if (!canExecuteWriteAction(this.viewMode)) return;
+      this.paramPanel.cancelPendingCommits();
       const active = this.dagStore.getActiveBranch();
       for (const spec of this.currentScene.params) {
         const curVal = active.params[spec.key] ?? spec.defaultValue;
@@ -1225,22 +1576,33 @@ export class StudioController {
     this.q('#btnWsConnect').addEventListener('click', () => {
       const url = this.q<HTMLInputElement>('#wsUrlInput').value.trim();
       if (!url) return;
+      // P1-3: Clear stale exportPendingFormat / old server Diff & Export state before connecting
+      this.resetLiveSessionUiState();
       this.wsClient.connect(url);
       this.showToast(`Connecting to ${url}...`);
     });
     this.q('#btnWsOffline').addEventListener('click', () => {
-      this.livePoseFrame = null;
-      this.pipController.clearDecodedFrames();
+      this.resetLiveSessionUiState();
       this.wsClient.disconnectToOfflineDemo();
       this.showToast('Switched to Offline Demo Replay (Preview)');
     });
+    this.q<HTMLInputElement>('#wsBlendSlider').addEventListener('input', (e) => {
+      const raw = parseFloat((e.target as HTMLInputElement).value);
+      this.handoffBlendMs = clampHandoffBlendMs(raw);
+      this.q('#wsBlendLabel').textContent = `${this.handoffBlendMs}ms`;
+      this.q('#btnHandBack').textContent = `Hand Back (Shift+T · ${this.handoffBlendMs}ms)`;
+      // P2-4: Keep simulated handoff demo button text synchronized with blend ms slider
+      this.q('#btnSimulateHandoff').textContent = `⇄ Demo ${this.handoffBlendMs}ms Blend (Preview)`;
+    });
     this.q('#btnSimulateHandoff').addEventListener('click', () => {
-      // P1-3: Never spoof 'native' offline; explicitly run a simulated 200ms preview blend
+      // P1-3: Never spoof 'native' offline; explicitly run a simulated preview blend
+      const blendMs = clampHandoffBlendMs(this.handoffBlendMs);
       const curFrame = this.getCurrentActiveFrame();
-      this.wsClient.beginSimulatedBlend(curFrame.bodies, DEFAULT_HANDOFF_BLEND_MS);
-      this.q('#takeoverBannerTitle').textContent = 'PREVIEW · Simulated 200ms Blend';
+      this.wsClient.beginSimulatedBlend(curFrame.bodies, blendMs);
+      this.q('#takeoverBannerTitle').textContent = `PREVIEW · Simulated ${blendMs}ms Blend (reset_action_chunk=true)`;
       this.q<HTMLButtonElement>('#btnHandBack').style.display = 'none';
-      this.showToast('Preview (Simulated Blend): 200ms smoothstep transition demo', '--sem-agent');
+      this.q('#handoffProgressFill').style.width = '0%';
+      this.showToast(`Preview (Simulated Blend): ${blendMs}ms smoothstep transition demo`, '--sem-agent');
     });
 
     window.addEventListener('keydown', this.boundKeyDown);
@@ -1542,8 +1904,11 @@ export class StudioController {
         diffBtn.textContent = 'Diff';
         diffBtn.addEventListener('click', (e) => {
           e.stopPropagation();
+          // P1-1: Cancel pending 600ms slider debounce before switching branch
+          this.paramPanel.cancelPendingCommits();
           this.dagStore.selectBranch(br.id);
           this.dagStore.setCompareBranch('main');
+          this.cancelPendingParamsAndResync();
           this.overlays.ghost = true;
           this.viewport.setOverlays(this.overlays);
           this.syncOverlayButtons();
@@ -1554,7 +1919,10 @@ export class StudioController {
       }
 
       row.addEventListener('click', () => {
+        // P1-1: Cancel pending 600ms slider debounce before switching branch
+        this.paramPanel.cancelPendingCommits();
         this.dagStore.selectBranch(br.id);
+        this.cancelPendingParamsAndResync();
         this.wsClient.sendIntervention({
           action: 'checkout',
           branch: br.id,
@@ -1578,7 +1946,7 @@ export class StudioController {
     const listEl = this.q('#eventList');
     listEl.textContent = '';
 
-    if (active.id !== baseline.id) {
+    if (active.id !== baseline.id || this.liveHumanDiff !== null) {
       const diff = this.replayEngine.computeBranchDiff(
         this.currentScene,
         active,
@@ -1587,84 +1955,73 @@ export class StudioController {
       );
       this.q('#expDrift').textContent = `+${diff.maxDisplacementCm.toFixed(1)} cm`;
       this.q('#expForce').textContent = `${diff.peakContactBranchN.toFixed(1)} N`;
-      this.q('#expDiffSummary').textContent = diff.summary;
+      this.q('#expDiffSummary').textContent = this.liveHumanDiff
+        ? this.liveHumanDiff.delta_summary
+        : diff.summary;
 
-      const origin = sanitizeOrigin(active.origin);
-      const card = document.createElement('div');
-      card.className = origin === 'agent' ? 'diff-card agent-branch' : 'diff-card';
+      const wsSnap = this.wsClient.getSnapshot();
+      const shouldFocus = this.focusDiffCardOnNextRender;
+      this.focusDiffCardOnNextRender = false;
 
-      const head = document.createElement('div');
-      head.className = 'diff-head';
-      const headLabel = document.createElement('span');
-      headLabel.className = 'micro-label';
-      headLabel.style.color = `var(${origin === 'agent' ? '--sem-agent' : '--sem-human'})`;
-      headLabel.textContent = 'Intervention Diff · vs main';
-      const outcome = document.createElement('span');
-      outcome.className = 'mono';
-      outcome.style.fontSize = '10px';
-      outcome.style.color = 'var(--text-muted)';
-      outcome.textContent = diff.outcomeLabel;
-      head.append(headLabel, outcome);
+      const card = buildInterventionDiffExportCard(
+        document,
+        {
+          viewMode: this.viewMode,
+          branchId: active.id,
+          branchName: active.name,
+          origin: active.origin,
+          localDiff: diff,
+          liveHumanDiff: this.liveHumanDiff,
+          exportResult: this.latestExportResult,
+          exportPendingFormat: this.exportPendingFormat,
+          includeCameras: this.includeCameras,
+          isLiveConnected: this.wsClient.isLiveConnected(),
+          authority: wsSnap.authority,
+          platformTag: wsSnap.platformTag,
+          diffSentConfirmed: this.diffSentConfirmed,
+          highlightFocus: shouldFocus,
+        },
+        {
+          onSendDiff: () => {
+            if (!canExecuteWriteAction(this.viewMode)) return;
+            const payload = this.liveHumanDiff
+              ? ({ ...this.liveHumanDiff, local_diff: diff } as unknown as Record<string, unknown>)
+              : (diff as unknown as Record<string, unknown>);
+            this.wsClient.sendIntervention({
+              action: 'send_diff',
+              branch: active.id,
+              at_step: this.dagStore.getCurrentStep(),
+              payload,
+            });
+            this.diffSentConfirmed = true;
+            this.renderEventsAndDiff();
+            this.showToast('Sent structured Intervention Diff to Agent (intervene/diff_human)', '--sem-agent');
+          },
+          onCopyJson: () => {
+            const copyPayload = this.liveHumanDiff ?? diff;
+            navigator.clipboard?.writeText(JSON.stringify(copyPayload, null, 2)).catch(() => {});
+            this.showToast('Copied structured Diff JSON to clipboard');
+          },
+          onToggleIncludeCameras: (nextInclude) => {
+            this.includeCameras = nextInclude;
+          },
+          onExportDataset: (format, includeCameras) => {
+            this.handleExportDataset(format, includeCameras);
+          },
+        }
+      );
 
-      const grid = document.createElement('div');
-      grid.className = 'diff-grid';
-
-      const stat1 = document.createElement('div');
-      stat1.className = 'diff-stat';
-      const s1Label = document.createElement('div');
-      s1Label.className = 'diff-stat-label';
-      s1Label.textContent = 'Max ΔPos';
-      const s1Val = document.createElement('div');
-      s1Val.className = 'diff-stat-val';
-      s1Val.style.color = 'var(--sem-human)';
-      s1Val.textContent = `+${diff.maxDisplacementCm.toFixed(1)} cm`;
-      stat1.append(s1Label, s1Val);
-
-      const stat2 = document.createElement('div');
-      stat2.className = 'diff-stat';
-      const s2Label = document.createElement('div');
-      s2Label.className = 'diff-stat-label';
-      s2Label.textContent = 'Peak Force Δ';
-      const s2Val = document.createElement('div');
-      s2Val.className = 'diff-stat-val';
-      s2Val.style.color = 'var(--sem-force)';
-      s2Val.textContent = `${diff.peakContactDeltaN >= 0 ? '+' : ''}${diff.peakContactDeltaN.toFixed(1)} N`;
-      stat2.append(s2Label, s2Val);
-      grid.append(stat1, stat2);
-
-      const summary = document.createElement('div');
-      summary.className = 'diff-summary';
-      summary.textContent = diff.summary;
-
-      const actions = document.createElement('div');
-      actions.className = 'diff-actions';
-
-      const btnSend = document.createElement('button');
-      btnSend.className = 'diff-btn primary';
-      btnSend.type = 'button';
-      btnSend.textContent = '✦ Send Diff to Agent';
-      btnSend.addEventListener('click', () => {
-        this.wsClient.sendIntervention({
-          action: 'send_diff',
-          branch: active.id,
-          at_step: this.dagStore.getCurrentStep(),
-          payload: diff as unknown as Record<string, unknown>,
-        });
-        this.showToast('Sent structured Intervention Diff to Agent (intervene/diff_human)', '--sem-agent');
-      });
-
-      const btnCopy = document.createElement('button');
-      btnCopy.className = 'diff-btn secondary';
-      btnCopy.type = 'button';
-      btnCopy.textContent = 'Copy JSON';
-      btnCopy.addEventListener('click', () => {
-        navigator.clipboard?.writeText(JSON.stringify(diff, null, 2)).catch(() => {});
-        this.showToast('Copied structured Diff JSON to clipboard');
-      });
-
-      actions.append(btnSend, btnCopy);
-      card.append(head, grid, summary, actions);
       listEl.appendChild(card);
+
+      if (shouldFocus) {
+        card.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+        card.focus?.({ preventScroll: true });
+        if (this.diffHighlightTimer !== null) clearTimeout(this.diffHighlightTimer);
+        this.diffHighlightTimer = setTimeout(() => {
+          this.diffHighlightTimer = null;
+          card.classList.remove('diff-focus-pulse');
+        }, 1800);
+      }
     } else {
       this.q('#expDrift').textContent = '0.0 cm';
       this.q('#expDiffSummary').textContent =
@@ -1884,9 +2241,17 @@ export class StudioController {
       if (isTakeover) {
         this.takeoverElapsedS += dtWall;
         this.q('#takeoverBannerTimer').textContent = `${this.takeoverElapsedS.toFixed(2)}s`;
+        if (this.viewMode === 'workspace' && this.dragIk.isActive()) {
+          const gpCmd = this.dragIk.pollGamepad(dtWall);
+          if (gpCmd) this.handleDragIkTarget(gpCmd);
+        }
       } else if (wsSnap.handoff.active) {
         this.q('#takeoverBannerTimer').textContent = `${wsSnap.handoff.remainingMs}ms`;
+        const pct = Math.max(0, Math.min(100, Math.round(wsSnap.handoff.progress * 100)));
+        this.q('#handoffProgressFill').style.width = `${pct}%`;
         this.renderAuthorityBadge(wsSnap);
+      } else if (this.wasTakeoverHandoffPending) {
+        this.handleTakeoverHandoffCompleted();
       }
 
       const activeBranch = this.dagStore.getActiveBranch();
@@ -1930,6 +2295,13 @@ export class StudioController {
       const blendedBodies: RigidBodyPose[] = this.wsClient.blendBodies(activeFrame.bodies);
       this.wsClient.setPreviewBodies(blendedBodies);
 
+      const manualTakeover = isTakeover && this.dragIk.isActive();
+      const ikState = manualTakeover ? this.dragIk.getState() : null;
+      const shadowEePos: Vec3 | null =
+        effectiveControlState === 'HUMAN_TAKEOVER'
+          ? (baselineFrame.eePos ?? activeFrame.eePos ?? null)
+          : null;
+
       this.viewport.renderFrame({
         activeFrame,
         baselineFrame,
@@ -1938,6 +2310,11 @@ export class StudioController {
         activeTrail: this.getTrailPoints(activeBranch.id),
         baselineTrail: this.getTrailPoints(baselineBranch.id),
         takeoverActive: effectiveControlState === 'HUMAN_TAKEOVER',
+        eePosOverride: ikState?.pos ?? null,
+        eeQuatOverride: ikState?.quat ?? null,
+        gripperOpenOverride: ikState?.gripperOpen ?? null,
+        shadowEePos,
+        isReadOnly: this.viewMode === 'export',
         nowMs,
       });
 
@@ -2010,7 +2387,13 @@ export class StudioController {
       clearTimeout(this.resizeTimer);
       this.resizeTimer = null;
     }
+    if (this.diffHighlightTimer !== null) {
+      clearTimeout(this.diffHighlightTimer);
+      this.diffHighlightTimer = null;
+    }
     window.removeEventListener('keydown', this.boundKeyDown);
+    this.paramPanel.dispose();
+    this.dragIk.deactivate();
     this.unsubscribeDag?.();
     this.unsubscribeDag = null;
     this.unsubscribeTheme?.();

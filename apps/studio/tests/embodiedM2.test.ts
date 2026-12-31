@@ -597,6 +597,138 @@ describe('Mode C Robot Camera PiP (Drag Clamping, Collapse, Colormaps & Provenan
     }
   });
 
+  it('P2-R2-1: deduplicates failed corrupt frame decode via lastFailedSignature at 60Hz and recovers on new frame or clearDecodedFrames()', () => {
+    const createdImages: Array<{
+      src: string;
+      onload: (() => void) | null;
+      onerror: (() => void) | null;
+    }> = [];
+    const origImage = (globalThis as Record<string, unknown>).Image;
+
+    class MockAsyncImage {
+      src = '';
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor() {
+        createdImages.push(this);
+      }
+    }
+
+    (globalThis as Record<string, unknown>).Image = MockAsyncImage;
+
+    try {
+      const doc = new MockDoc();
+      const canvas = createMockCanvas();
+      const tagEl = doc.createElement('div');
+      const provenanceBadgeEl = doc.createElement('span');
+      const tabWrist = doc.createElement('button');
+      tabWrist.dataset.pipCam = 'wrist';
+
+      const ctrl = new RobotCameraPipController({
+        pipWindow: doc.createElement('div') as unknown as HTMLElement,
+        dragHandle: doc.createElement('div') as unknown as HTMLElement,
+        viewportWrap: doc.createElement('div') as unknown as HTMLElement,
+        canvas: canvas as unknown as HTMLCanvasElement,
+        tagEl: tagEl as unknown as HTMLElement,
+        collapseBtn: doc.createElement('button') as unknown as HTMLButtonElement,
+        colormapBtn: doc.createElement('button') as unknown as HTMLButtonElement,
+        policyNameEl: doc.createElement('span') as unknown as HTMLElement,
+        policyMetricsEl: doc.createElement('span') as unknown as HTMLElement,
+        chunkBadgeEl: doc.createElement('span') as unknown as HTMLElement,
+        clockBadgeEl: doc.createElement('span') as unknown as HTMLElement,
+        stateBadgeEl: doc.createElement('span') as unknown as HTMLElement,
+        provenanceBadgeEl: provenanceBadgeEl as unknown as HTMLElement,
+        viewTabs: [tabWrist] as unknown as HTMLButtonElement[],
+      });
+
+      const engine = new OfflineReplayEngine();
+      const simFrame = engine.sampleAt(SCENE_C_TABLETOP_GRASP, SCENE_C_TABLETOP_GRASP.initialBranches[0]!, 1.0);
+      const corruptFrame: CameraPipFrameMsg = {
+        type: 'camera_pip_frame',
+        camera_id: 'wrist',
+        encoding: 'rgb8_png_b64',
+        width: 224,
+        height: 224,
+        sim_step: 10,
+        sim_time_ns: 200_000_000,
+        data_b64: 'CORRUPTPAYLOAD==',
+      };
+      const corruptMap = new Map([[makeCameraPipChannelKey('wrist', 'color'), corruptFrame]]);
+
+      // First render schedules 1 Image decode, which fails with onerror
+      ctrl.render({
+        frame: simFrame,
+        controlState: 'POLICY_AUTONOMOUS',
+        authority: 'native',
+        platformTag: 'linux-x86_64-mj4.2.0',
+        isLiveConnected: true,
+        liveFrames: corruptMap,
+      });
+      expect(createdImages.length).toBe(1);
+      createdImages[0]!.onerror?.();
+
+      // 15 subsequent 60Hz RAF renders with the SAME corrupt signature MUST NOT create any new Image!
+      for (let i = 0; i < 15; i++) {
+        ctrl.render({
+          frame: simFrame,
+          controlState: 'POLICY_AUTONOMOUS',
+          authority: 'native',
+          platformTag: 'linux-x86_64-mj4.2.0',
+          isLiveConnected: true,
+          liveFrames: corruptMap,
+        });
+      }
+      expect(createdImages.length).toBe(1);
+      expect(provenanceBadgeEl.textContent).toBe('Preview');
+
+      // When a new frame with a new sim_step / data_b64 arrives, decoding resumes cleanly
+      const recoveredFrame: CameraPipFrameMsg = {
+        ...corruptFrame,
+        sim_step: 11,
+        sim_time_ns: 220_000_000,
+        data_b64: 'GOODPNGPAYLOAD==',
+      };
+      const recoveredMap = new Map([[makeCameraPipChannelKey('wrist', 'color'), recoveredFrame]]);
+      ctrl.render({
+        frame: simFrame,
+        controlState: 'POLICY_AUTONOMOUS',
+        authority: 'native',
+        platformTag: 'linux-x86_64-mj4.2.0',
+        isLiveConnected: true,
+        liveFrames: recoveredMap,
+      });
+      expect(createdImages.length).toBe(2);
+      createdImages[1]!.onload?.();
+
+      ctrl.render({
+        frame: simFrame,
+        controlState: 'POLICY_AUTONOMOUS',
+        authority: 'native',
+        platformTag: 'linux-x86_64-mj4.2.0',
+        isLiveConnected: true,
+        liveFrames: recoveredMap,
+      });
+      expect(canvas.drawnImages.at(-1)).toBe(createdImages[1]);
+      expect(provenanceBadgeEl.textContent).toBe('Native · linux-x86_64-mj4.2.0');
+
+      // clearDecodedFrames() clears lastFailedSignature so a reconnect can retry cleanly
+      ctrl.clearDecodedFrames();
+      ctrl.render({
+        frame: simFrame,
+        controlState: 'POLICY_AUTONOMOUS',
+        authority: 'native',
+        platformTag: 'linux-x86_64-mj4.2.0',
+        isLiveConnected: true,
+        liveFrames: corruptMap,
+      });
+      expect(createdImages.length).toBe(3);
+
+      ctrl.dispose();
+    } finally {
+      (globalThis as Record<string, unknown>).Image = origImage;
+    }
+  });
+
   it('enforces Risk R1 honest provenance and tabular-nums policy status formatting', () => {
     expect(formatPipProvenance('native', 'linux-x86_64-mj4.2.0', false, true)).toEqual({
       label: 'Preview',

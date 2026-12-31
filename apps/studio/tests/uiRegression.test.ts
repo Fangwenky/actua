@@ -1,13 +1,16 @@
-import { describe, expect, it } from 'vitest';
-import { SCENE_A_INCLINED_PLANE } from '../src/sim/scenes';
+import { describe, expect, it, vi } from 'vitest';
+import { SCENE_A_INCLINED_PLANE, SCENE_B_BRACKET_DROP } from '../src/sim/scenes';
 import { TimelineDAGStore } from '../src/timeline/dagStore';
 import { computeResponsiveWorkspaceLayout } from '../src/ui/layout';
-import { ParamSliderPanel } from '../src/ui/paramSliders';
+import { DEFAULT_PARAM_COMMIT_DEBOUNCE_MS, ParamSliderPanel } from '../src/ui/paramSliders';
 import {
+  canExecuteDragIkShortcut,
   canExecuteShortcut,
+  canExecuteWriteAction,
   escapeHtml,
   formatProvenanceLabel,
   formatSafeTime,
+  hasSystemShortcutModifier,
   sanitizeEventCategory,
   sanitizeOrigin,
 } from '../src/ui/sanitize';
@@ -109,87 +112,268 @@ class MockDocument {
   }
 }
 
-describe('P1-1: ParamSliderPanel In-Place Updates During Active Drag', () => {
-  it('updates slider values in-place without recreating <input> nodes and commits branch on change', () => {
-    const doc = new MockDocument();
-    const container = doc.createElement('div');
-    const store = new TimelineDAGStore(SCENE_A_INCLINED_PLANE);
-    store.revertToMain();
-    store.setCurrentTime(0.75);
+describe('P1-1 & M3: ParamSliderPanel In-Place Updates & 600ms Debounced Transactions', () => {
+  it('updates slider values in-place without recreating <input> nodes and commits branch after 600ms debounce', () => {
+    vi.useFakeTimers();
+    try {
+      const doc = new MockDocument();
+      const container = doc.createElement('div');
+      const store = new TimelineDAGStore(SCENE_A_INCLINED_PLANE);
+      store.revertToMain();
+      store.setCurrentTime(0.75);
 
-    const commits: Array<{ key: string; from: number; to: number }> = [];
-    const panel = new ParamSliderPanel(container as unknown as HTMLElement, {
-      onPreview: (key, val) => {
-        store.updateParamPreview(key, val);
-      },
-      onCommit: (key, from, to) => {
-        commits.push({ key, from, to });
-        store.commitParamChange(key, from, to);
-      },
-      onReset: (key, cur, defVal) => {
-        store.commitParamChange(key, cur, defVal);
-      },
-    });
+      const commits: Array<{ key: string; from: number; to: number }> = [];
+      const panel = new ParamSliderPanel(container as unknown as HTMLElement, {
+        onPreview: (key, val) => {
+          store.updateParamPreview(key, val);
+        },
+        onCommit: (key, from, to) => {
+          commits.push({ key, from, to });
+          store.commitParamChange(key, from, to);
+        },
+        onReset: (key, cur, defVal) => {
+          store.commitParamChange(key, cur, defVal);
+        },
+      });
 
-    // Mirror controller subscription: every dagStore update re-syncs panel
-    store.subscribe(() => {
-      panel.sync(SCENE_A_INCLINED_PLANE.params, store.getActiveBranch().params, false);
-    });
+      // Mirror controller subscription: every dagStore update re-syncs panel
+      store.subscribe(() => {
+        panel.sync(SCENE_A_INCLINED_PLANE.params, store.getActiveBranch().params, false);
+      });
 
-    panel.sync(SCENE_A_INCLINED_PLANE.params, store.getActiveBranch().params, true);
-    const inputBeforeDrag = container.findInput('friction');
-    expect(inputBeforeDrag).not.toBeNull();
+      panel.sync(SCENE_A_INCLINED_PLANE.params, store.getActiveBranch().params, true);
+      const inputBeforeDrag = container.findInput('friction');
+      expect(inputBeforeDrag).not.toBeNull();
 
-    // Begin dragging friction slider
-    inputBeforeDrag!.dispatch('pointerdown');
-    expect(panel.getDraggingKey()).toBe('friction');
+      // Begin dragging friction slider
+      inputBeforeDrag!.dispatch('pointerdown');
+      expect(panel.getDraggingKey()).toBe('friction');
 
-    // Fire continuous input updates (which trigger dagStore -> panel.sync!)
-    inputBeforeDrag!.value = '0.18';
-    inputBeforeDrag!.dispatch('input');
-    inputBeforeDrag!.value = '0.14';
-    inputBeforeDrag!.dispatch('input');
+      // Fire continuous input updates (which trigger dagStore -> panel.sync!)
+      inputBeforeDrag!.value = '0.18';
+      inputBeforeDrag!.dispatch('input');
+      inputBeforeDrag!.value = '0.14';
+      inputBeforeDrag!.dispatch('input');
 
-    // Critical assertion: the exact same <input> DOM node MUST still be mounted!
-    const inputDuringDrag = container.findInput('friction');
-    expect(inputDuringDrag).toBe(inputBeforeDrag);
-    expect(container.findRow('friction')?.classList.contains('modified')).toBe(true);
+      // Critical assertion: the exact same <input> DOM node MUST still be mounted!
+      const inputDuringDrag = container.findInput('friction');
+      expect(inputDuringDrag).toBe(inputBeforeDrag);
+      expect(container.findRow('friction')?.classList.contains('modified')).toBe(true);
 
-    // Release slider -> change event fires and commits ◆ branch transaction
-    inputBeforeDrag!.dispatch('change');
-    expect(panel.getDraggingKey()).toBeNull();
-    expect(commits).toEqual([{ key: 'friction', from: 0.25, to: 0.14 }]);
-    expect(store.getActiveBranch().id).not.toBe('main');
-    expect(store.getActiveBranch().markers.some((m) => m.kind === 'param')).toBe(true);
+      // Release slider -> change event schedules 600ms debounced commit
+      inputBeforeDrag!.dispatch('change');
+      expect(panel.getDraggingKey()).toBeNull();
+      expect(panel.hasPendingCommits()).toBe(true);
+      expect(commits).toEqual([]);
+
+      // Still uncommitted at 599ms
+      vi.advanceTimersByTime(DEFAULT_PARAM_COMMIT_DEBOUNCE_MS - 1);
+      expect(commits).toEqual([]);
+
+      // Commits consolidated single ◆ transaction at 600ms
+      vi.advanceTimersByTime(1);
+      expect(panel.hasPendingCommits()).toBe(false);
+      expect(commits).toEqual([{ key: 'friction', from: 0.25, to: 0.14 }]);
+      expect(store.getActiveBranch().id).not.toBe('main');
+      expect(store.getActiveBranch().markers.some((m) => m.kind === 'param')).toBe(true);
+      panel.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
-  it('P2-4: syncs bound.startVal on external sync() so subsequent keyboard nudge commits accurate fromVal', () => {
-    const doc = new MockDocument();
-    const container = doc.createElement('div');
-    const commits: Array<{ key: string; from: number; to: number }> = [];
+  it('P2-4: syncs bound.startVal on external sync() so subsequent keyboard nudge commits accurate fromVal after 600ms', () => {
+    vi.useFakeTimers();
+    try {
+      const doc = new MockDocument();
+      const container = doc.createElement('div');
+      const commits: Array<{ key: string; from: number; to: number }> = [];
 
-    const panel = new ParamSliderPanel(container as unknown as HTMLElement, {
-      onPreview: () => {},
-      onCommit: (key, from, to) => {
-        commits.push({ key, from, to });
-      },
-      onReset: () => {},
-    });
+      const panel = new ParamSliderPanel(container as unknown as HTMLElement, {
+        onPreview: () => {},
+        onCommit: (key, from, to) => {
+          commits.push({ key, from, to });
+        },
+        onReset: () => {},
+      });
 
-    // Initial render at friction = 0.25
-    panel.sync(SCENE_A_INCLINED_PLANE.params, { friction: 0.25 }, true);
-    const input = container.findInput('friction')!;
+      // Initial render at friction = 0.25
+      panel.sync(SCENE_A_INCLINED_PLANE.params, { friction: 0.25 }, true);
+      const input = container.findInput('friction')!;
 
-    // External sync (e.g. branch switch or server timeline_sync) updates friction to 0.55
-    panel.sync(SCENE_A_INCLINED_PLANE.params, { friction: 0.55 }, false);
-    expect(input.value).toBe('0.55');
+      // External sync (e.g. branch switch or server timeline_sync) updates friction to 0.55
+      panel.sync(SCENE_A_INCLINED_PLANE.params, { friction: 0.55 }, false);
+      expect(input.value).toBe('0.55');
 
-    // Keyboard nudge fires input + change WITHOUT pointerdown
-    input.value = '0.56';
-    input.dispatch('input');
-    input.dispatch('change');
+      // Keyboard nudge fires input + change WITHOUT pointerdown
+      input.value = '0.56';
+      input.dispatch('input');
+      input.dispatch('change');
 
-    expect(commits).toEqual([{ key: 'friction', from: 0.55, to: 0.56 }]);
+      vi.advanceTimersByTime(DEFAULT_PARAM_COMMIT_DEBOUNCE_MS);
+      expect(commits).toEqual([{ key: 'friction', from: 0.55, to: 0.56 }]);
+      panel.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('M3: coalesces rapid consecutive drags/nudges within 600ms into one transaction (initial fromVal -> final toVal) and cancels cleanly on scene switch or dispose()', () => {
+    vi.useFakeTimers();
+    try {
+      const doc = new MockDocument();
+      const container = doc.createElement('div');
+      const commits: Array<{ key: string; from: number; to: number }> = [];
+      const previews: Array<{ key: string; val: number }> = [];
+
+      const panel = new ParamSliderPanel(container as unknown as HTMLElement, {
+        onPreview: (key, val) => previews.push({ key, val }),
+        onCommit: (key, from, to) => commits.push({ key, from, to }),
+        onReset: () => {},
+      });
+
+      panel.sync(SCENE_A_INCLINED_PLANE.params, { friction: 0.25, restitution: 0.65 }, true);
+      const fricInput = container.findInput('friction')!;
+
+      // Burst 1: drag 0.25 -> 0.40 and release
+      fricInput.dispatch('pointerdown');
+      fricInput.value = '0.40';
+      fricInput.dispatch('input');
+      fricInput.dispatch('pointerup');
+      fricInput.dispatch('change');
+
+      // 300ms later (inside 600ms window), user nudges again 0.40 -> 0.52 -> 0.62
+      vi.advanceTimersByTime(300);
+      expect(commits).toEqual([]);
+
+      fricInput.dispatch('keydown');
+      fricInput.value = '0.52';
+      fricInput.dispatch('input');
+      vi.advanceTimersByTime(250);
+      expect(commits).toEqual([]);
+
+      fricInput.value = '0.62';
+      fricInput.dispatch('input');
+      fricInput.dispatch('change');
+
+      // 599ms after final nudge: still pending
+      vi.advanceTimersByTime(599);
+      expect(commits).toEqual([]);
+
+      // 600ms after final nudge: ONE merged commit preserving initial 0.25 -> final 0.62
+      vi.advanceTimersByTime(1);
+      expect(commits).toEqual([{ key: 'friction', from: 0.25, to: 0.62 }]);
+      expect(previews.length).toBe(3);
+
+      // Start another transaction then switch scenes (sync with Scene B params) -> must cancel without ghost commit
+      fricInput.dispatch('pointerdown');
+      fricInput.value = '0.10';
+      fricInput.dispatch('input');
+      fricInput.dispatch('pointerup');
+      expect(panel.hasPendingCommits()).toBe(true);
+
+      panel.sync(SCENE_B_BRACKET_DROP.params, { friction: 0.45 }, true);
+      expect(panel.hasPendingCommits()).toBe(false);
+      vi.advanceTimersByTime(1000);
+      expect(commits).toHaveLength(1);
+
+      // Start another transaction then dispose() -> zero ghost commits after advancing timers
+      const fricB = container.findInput('friction')!;
+      fricB.dispatch('pointerdown');
+      fricB.value = '0.80';
+      fricB.dispatch('input');
+      fricB.dispatch('pointerup');
+      expect(panel.hasPendingCommits()).toBe(true);
+
+      panel.dispose();
+      expect(panel.hasPendingCommits()).toBe(false);
+      vi.advanceTimersByTime(1500);
+      expect(commits).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('P1-1: cancels pending 600ms slider debounce on revertToMain, branch switch, forkBranch, and timeline_sync with zero ghost commits or main re-forks', () => {
+    vi.useFakeTimers();
+    try {
+      const doc = new MockDocument();
+      const container = doc.createElement('div');
+      const store = new TimelineDAGStore(SCENE_A_INCLINED_PLANE);
+      const commits: Array<{ key: string; from: number; to: number }> = [];
+
+      const panel = new ParamSliderPanel(container as unknown as HTMLElement, {
+        onPreview: (key, val) => store.updateParamPreview(key, val),
+        onCommit: (key, from, to) => {
+          commits.push({ key, from, to });
+          store.commitParamChange(key, from, to);
+        },
+        onReset: (key, cur, defVal) => store.commitParamChange(key, cur, defVal),
+      });
+
+      store.subscribe(() => {
+        panel.sync(SCENE_A_INCLINED_PLANE.params, store.getActiveBranch().params, false);
+      });
+      panel.sync(SCENE_A_INCLINED_PLANE.params, store.getActiveBranch().params, true);
+
+      const triggerPendingEdit = (nextVal: string) => {
+        const input = container.findInput('friction')!;
+        input.dispatch('pointerdown');
+        input.value = nextVal;
+        input.dispatch('input');
+        input.dispatch('pointerup');
+        input.dispatch('change');
+        expect(panel.hasPendingCommits()).toBe(true);
+      };
+
+      // 1. Revert to main before 600ms elapses -> zero ghost commit, stays on main, slider resets to 0.25
+      triggerPendingEdit('0.70');
+      panel.cancelPendingCommits();
+      store.revertToMain();
+      panel.sync(SCENE_A_INCLINED_PLANE.params, store.getActiveBranch().params, false);
+      vi.advanceTimersByTime(1000);
+      expect(commits).toEqual([]);
+      expect(store.getActiveBranch().id).toBe('main');
+      expect(container.findInput('friction')?.value).toBe('0.25');
+
+      // 2. Branch switch before 600ms elapses -> zero ghost commit to target branch
+      triggerPendingEdit('0.64');
+      panel.cancelPendingCommits();
+      store.selectBranch('b_agent_sweep');
+      panel.sync(SCENE_A_INCLINED_PLANE.params, store.getActiveBranch().params, false);
+      vi.advanceTimersByTime(1000);
+      expect(commits).toEqual([]);
+      expect(store.getActiveBranch().id).toBe('b_agent_sweep');
+      expect(container.findInput('friction')?.value).toBe('0.36');
+
+      // 3. Manual fork before 600ms elapses -> zero ghost commit onto new fork
+      triggerPendingEdit('0.58');
+      panel.cancelPendingCommits();
+      const forked = store.forkBranch({ prefix: 'manual', origin: 'human' });
+      panel.sync(SCENE_A_INCLINED_PLANE.params, store.getActiveBranch().params, false);
+      vi.advanceTimersByTime(1000);
+      expect(commits).toEqual([]);
+      expect(store.getActiveBranch().id).toBe(forked.id);
+
+      // 4. Server timeline_sync before 600ms elapses -> zero ghost commit
+      triggerPendingEdit('0.12');
+      panel.cancelPendingCommits();
+      store.syncFromServer({
+        active_branch_id: 'main',
+        compare_branch_id: null,
+        branches: SCENE_A_INCLINED_PLANE.initialBranches,
+        events: SCENE_A_INCLINED_PLANE.initialEvents,
+      });
+      panel.sync(SCENE_A_INCLINED_PLANE.params, store.getActiveBranch().params, false);
+      vi.advanceTimersByTime(1000);
+      expect(commits).toEqual([]);
+      expect(store.getActiveBranch().id).toBe('main');
+      expect(container.findInput('friction')?.value).toBe('0.25');
+
+      panel.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -208,12 +392,23 @@ describe('P1-2 & M2: Responsive Workspace Viewport Net Area >= 60%', () => {
   });
 });
 
-describe('P1-5: Standalone Viewer Read-Only Shortcut Guard', () => {
-  it('blocks write/edit/takeover shortcuts in export mode while allowing read-only controls', () => {
+describe('P1-5 & M3: Standalone Viewer Read-Only Shortcut & Write Guard', () => {
+  it('blocks write/edit/takeover/WASDQE shortcuts in export mode while allowing read-only controls', () => {
     // Blocked in Standalone Viewer Mode
-    for (const blockedKey of ['v', 'g', 'f', 'o', 'm', 't', 'T', '[', ']']) {
+    for (const blockedKey of ['v', 'g', 'f', 'o', 'm', 't', 'T', 'w', 'a', 's', 'd', 'q', 'e', '[', ']']) {
       expect(canExecuteShortcut('export', blockedKey, '')).toBe(false);
     }
+    // Drag-IK shortcuts (WASDQE + Space gripper) strictly blocked in export mode even if flag is true
+    for (const ikKey of ['w', 'a', 's', 'd', 'q', 'e']) {
+      expect(canExecuteDragIkShortcut('export', true, ikKey, '')).toBe(false);
+      expect(canExecuteDragIkShortcut('workspace', true, ikKey, '')).toBe(true);
+      expect(canExecuteDragIkShortcut('workspace', false, ikKey, '')).toBe(false);
+    }
+    expect(canExecuteDragIkShortcut('export', true, ' ', 'Space')).toBe(false);
+    expect(canExecuteDragIkShortcut('workspace', true, ' ', 'Space')).toBe(true);
+    expect(canExecuteWriteAction('export')).toBe(false);
+    expect(canExecuteWriteAction('workspace')).toBe(true);
+
     // Allowed read-only controls
     expect(canExecuteShortcut('export', ' ', 'Space')).toBe(true);
     expect(canExecuteShortcut('export', 'ArrowLeft', 'ArrowLeft')).toBe(true);
@@ -224,6 +419,19 @@ describe('P1-5: Standalone Viewer Read-Only Shortcut Guard', () => {
     // Allowed in full workspace mode
     expect(canExecuteShortcut('workspace', 't', 'KeyT')).toBe(true);
     expect(canExecuteShortcut('workspace', 'o', 'KeyO')).toBe(true);
+
+    // P2-3: Never hijack OS/browser modifier shortcuts (Ctrl+S, Cmd+W, Ctrl+C, Alt+T, Ctrl+Space)
+    expect(hasSystemShortcutModifier({ ctrlKey: true })).toBe(true);
+    expect(hasSystemShortcutModifier({ metaKey: true })).toBe(true);
+    expect(hasSystemShortcutModifier({ altKey: true })).toBe(true);
+    expect(hasSystemShortcutModifier({})).toBe(false);
+
+    expect(canExecuteDragIkShortcut('workspace', true, 's', 'KeyS', { ctrlKey: true })).toBe(false);
+    expect(canExecuteDragIkShortcut('workspace', true, 'w', 'KeyW', { metaKey: true })).toBe(false);
+    expect(canExecuteDragIkShortcut('workspace', true, ' ', 'Space', { ctrlKey: true })).toBe(false);
+    expect(canExecuteShortcut('workspace', 'c', 'KeyC', { ctrlKey: true })).toBe(false);
+    expect(canExecuteShortcut('workspace', 't', 'KeyT', { altKey: true })).toBe(false);
+    expect(canExecuteShortcut('workspace', 'r', 'KeyR', { metaKey: true })).toBe(false);
   });
 });
 

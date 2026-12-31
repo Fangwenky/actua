@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { RigidBodyPose, Vec3 } from '../protocol/types';
+import { Quat, RigidBodyPose, Vec3 } from '../protocol/types';
 import { EntityShapeKind, SceneDefinition, SceneEntitySpec, SimFrame } from '../sim/types';
 import { readCssToken } from '../ui/theme';
 
@@ -15,11 +15,135 @@ export interface PhysicsOverlayFlags {
   ghost: boolean;
 }
 
+export interface DragPerturbStreamMeta {
+  streaming: boolean;
+  released: boolean;
+}
+
 export interface ViewportCallbacks {
   onSelectEntity: (entityId: string) => void;
-  onDragPerturb: (entityId: string, deltaPos: Vec3) => void;
+  onDragPerturb: (entityId: string, deltaPos: Vec3, alreadyReleased?: boolean) => void;
+  onDragPerturbMove?: (
+    entityId: string,
+    targetPos: Vec3,
+    deltaPos: Vec3,
+    meta?: DragPerturbStreamMeta
+  ) => void;
   onImpulsePerturb: (entityId: string, impulseNs: Vec3) => void;
-  onInteractionStateChange?: (dragging: boolean, mode: 'drag' | 'force' | null) => void;
+  onDragIkGizmoTarget?: (targetPos: Vec3, deltaEuler?: Vec3) => void;
+  onInteractionStateChange?: (dragging: boolean, mode: 'drag' | 'force' | 'drag_ik' | null) => void;
+}
+
+export interface DragTerminationResult {
+  shouldEmitRelease: boolean;
+  shouldCommitTimeline: boolean;
+  targetPos: Vec3;
+  deltaPos: Vec3;
+}
+
+/**
+ * P1-2 pure decision helper for finishing/cancelling a drag or impulse interaction:
+ * - Whenever `hasStreamed === true` during a virtual spring drag, ALWAYS emits a release
+ *   frame (`streaming: false, released: true`) even if dragged back to origin (`dist <= 0.035`),
+ *   cancelled via `pointercancel`, or interrupted by scene reload.
+ * - `dist > 0.035 && !cancelled` strictly gates timeline branch/event recording.
+ */
+export function evaluateDragTermination(params: {
+  mode: 'drag' | 'force';
+  hasStreamed: boolean;
+  cancelled: boolean;
+  entityStartPos: Vec3;
+  startWorld: Vec3;
+  currentWorld: Vec3;
+  minCommitDist?: number;
+}): DragTerminationResult {
+  const minDist = params.minCommitDist ?? 0.035;
+  const dx = params.currentWorld[0] - params.startWorld[0];
+  const dy = params.currentWorld[1] - params.startWorld[1];
+  const dz = params.currentWorld[2] - params.startWorld[2];
+  const dist = Math.hypot(dx, dy, dz);
+
+  const deltaPos: Vec3 = [
+    Number(dx.toFixed(4)),
+    Number(dy.toFixed(4)),
+    Number(dz.toFixed(4)),
+  ];
+  const targetPos: Vec3 = [
+    Number((params.entityStartPos[0] + dx).toFixed(4)),
+    Number((params.entityStartPos[1] + dy).toFixed(4)),
+    Number((params.entityStartPos[2] + dz).toFixed(4)),
+  ];
+
+  return {
+    shouldEmitRelease: params.mode === 'drag' && params.hasStreamed,
+    shouldCommitTimeline: !params.cancelled && dist > minDist,
+    targetPos,
+    deltaPos,
+  };
+}
+
+export interface PointerReleaseBindingTarget {
+  addEventListener: (
+    type: string,
+    listener: (ev: unknown) => void,
+    options?: { signal?: AbortSignal }
+  ) => void;
+}
+
+export interface PointerCaptureTarget {
+  setPointerCapture?: (pointerId: number) => void;
+  releasePointerCapture?: (pointerId: number) => void;
+}
+
+export function safeSetPointerCapture(target: PointerCaptureTarget | null | undefined, pointerId: number): void {
+  if (!target || typeof target.setPointerCapture !== 'function' || !Number.isFinite(pointerId)) return;
+  try {
+    target.setPointerCapture(pointerId);
+  } catch {
+    // Ignore synthetic or non-capturable pointer IDs
+  }
+}
+
+export function safeReleasePointerCapture(
+  target: PointerCaptureTarget | null | undefined,
+  pointerId: number | null
+): void {
+  if (!target || pointerId === null || typeof target.releasePointerCapture !== 'function') return;
+  try {
+    target.releasePointerCapture(pointerId);
+  } catch {
+    // Ignore already-released pointer captures
+  }
+}
+
+/**
+ * Binds `pointerup` and `pointercancel` to `window` (or a supplied target) with AbortSignal
+ * cleanup so releasing the pointer outside the canvas never leaves controls or drag state stuck.
+ */
+export function bindWindowPointerReleaseListeners(
+  target: PointerReleaseBindingTarget | null | undefined,
+  onRelease: (cancelled: boolean) => void,
+  signal: AbortSignal
+): void {
+  if (!target) return;
+  target.addEventListener('pointerup', () => onRelease(false), { signal });
+  target.addEventListener('pointercancel', () => onRelease(true), { signal });
+}
+
+/**
+ * Smoothly interpolates the 3D impulse/force vector arrow color from Amber (--sem-force)
+ * to Crimson (--sem-alert) as normalized force ratio rises from 0 -> 1.
+ */
+export function interpolateForceArrowColor(
+  forceRatio: number,
+  amberHex = '#F59E0B',
+  alertHex = '#EF4444'
+): string {
+  const t = Number.isFinite(forceRatio) ? Math.max(0, Math.min(1, forceRatio)) : 0;
+  const c0 = new THREE.Color(amberHex);
+  const c1 = new THREE.Color(alertHex);
+  c0.lerp(c1, t);
+  return `#${c0.getHexString()}`;
 }
 
 interface EntityMeshRecord {
@@ -230,6 +354,8 @@ export class ThreeViewport {
   private overlayGroup = new THREE.Group();
   private arrowPoolGroup = new THREE.Group();
   private robotArmGroup = new THREE.Group();
+  private dragIkGroup = new THREE.Group();
+  private shadowPolicyGroup = new THREE.Group();
   private interactionGroup = new THREE.Group();
 
   private entities = new Map<string, EntityMeshRecord>();
@@ -264,6 +390,20 @@ export class ThreeViewport {
   private armGripperLeft: THREE.Mesh | null = null;
   private armGripperRight: THREE.Mesh | null = null;
 
+  // Phase 3: 6-DoF Drag-IK Gizmo & Shadow Policy Observe preview (reusable GPU meshes)
+  private dragIkRingX: THREE.Mesh | null = null;
+  private dragIkRingY: THREE.Mesh | null = null;
+  private dragIkRingZ: THREE.Mesh | null = null;
+  private dragIkCoreMesh: THREE.Mesh | null = null;
+  private dragIkLiftHandle: THREE.Mesh | null = null;
+  private shadowOrbMesh: THREE.Mesh | null = null;
+  private shadowGripperLeft: THREE.Mesh | null = null;
+  private shadowGripperRight: THREE.Mesh | null = null;
+  private shadowIntentLine: THREE.Line | null = null;
+  private shadowIntentPositions = new Float32Array(6);
+  private currentTakeoverActive = false;
+  private currentEePos: Vec3 = [0.22, 0.28, 0.02];
+
   // Raycast & interactive perturbation state
   private raycaster = new THREE.Raycaster();
   private pointerNdc = new THREE.Vector2();
@@ -273,8 +413,22 @@ export class ThreeViewport {
     entityId: string;
     startWorld: THREE.Vector3;
     currentWorld: THREE.Vector3;
+    entityStartPos: THREE.Vector3;
+    lastEmitMs: number;
+    hasStreamed: boolean;
+    pointerId: number | null;
+  } | null = null;
+  private dragIkState: {
+    part: 'translate_xz' | 'translate_y' | 'rot_x' | 'rot_y' | 'rot_z';
+    startWorld: THREE.Vector3;
+    startEePos: THREE.Vector3;
+    lastClientX: number;
+    lastClientY: number;
+    pointerId: number | null;
   } | null = null;
   private dragHelperLine: THREE.Line | null = null;
+  private dragAnchorMesh: THREE.Mesh | null = null;
+  private dragRulerTicks: THREE.LineSegments | null = null;
   private dragForceArrow: PooledArrow | null = null;
   private latestFrame: SimFrame | null = null;
 
@@ -309,6 +463,8 @@ export class ThreeViewport {
       this.entityGroup,
       this.ghostGroup,
       this.robotArmGroup,
+      this.dragIkGroup,
+      this.shadowPolicyGroup,
       this.overlayGroup,
       this.arrowPoolGroup,
       this.interactionGroup
@@ -318,6 +474,8 @@ export class ThreeViewport {
     this.buildFadingMetricGrid();
     this.buildAxes();
     this.initRobotArmMeshes();
+    this.initDragIkGizmo();
+    this.initShadowPolicyPreview();
     this.bindResize();
   }
 
@@ -538,7 +696,110 @@ export class ThreeViewport {
     this.robotArmGroup.visible = false;
   }
 
+  private initDragIkGizmo(): void {
+    disposeObject3D(this.dragIkGroup);
+    this.dragIkGroup.clear();
+
+    const humanColor = new THREE.Color(readCssToken('--sem-human', '#06B6D4'));
+    const axisXColor = new THREE.Color(readCssToken('--axis-x', '#E5534B'));
+    const axisYColor = new THREE.Color(readCssToken('--axis-y', '#3FB950'));
+    const axisZColor = new THREE.Color(readCssToken('--axis-z', '#539BF5'));
+
+    // Central 6-DoF IK translation handle
+    const coreMat = new THREE.MeshBasicMaterial({
+      color: humanColor,
+      transparent: true,
+      opacity: 0.72,
+      depthTest: false,
+    });
+    this.dragIkCoreMesh = new THREE.Mesh(new THREE.SphereGeometry(0.032, 18, 18), coreMat);
+    this.dragIkCoreMesh.userData.dragIkPart = 'translate_xz';
+    this.dragIkGroup.add(this.dragIkCoreMesh);
+
+    // Vertical Y-lift stem handle
+    this.dragIkLiftHandle = new THREE.Mesh(
+      new THREE.ConeGeometry(0.018, 0.055, 12),
+      new THREE.MeshBasicMaterial({
+        color: axisYColor,
+        transparent: true,
+        opacity: 0.85,
+        depthTest: false,
+      })
+    );
+    this.dragIkLiftHandle.position.set(0, 0.115, 0);
+    this.dragIkLiftHandle.userData.dragIkPart = 'translate_y';
+    this.dragIkGroup.add(this.dragIkLiftHandle);
+
+    // 3 orthogonal rotation / orientation rings (X, Y, Z)
+    const ringGeoX = new THREE.TorusGeometry(0.095, 0.0055, 10, 36);
+    ringGeoX.rotateY(Math.PI / 2);
+    this.dragIkRingX = new THREE.Mesh(
+      ringGeoX,
+      new THREE.MeshBasicMaterial({ color: axisXColor, transparent: true, opacity: 0.82, depthTest: false })
+    );
+    this.dragIkRingX.userData.dragIkPart = 'rot_x';
+
+    const ringGeoY = new THREE.TorusGeometry(0.095, 0.0055, 10, 36);
+    ringGeoY.rotateX(Math.PI / 2);
+    this.dragIkRingY = new THREE.Mesh(
+      ringGeoY,
+      new THREE.MeshBasicMaterial({ color: axisYColor, transparent: true, opacity: 0.82, depthTest: false })
+    );
+    this.dragIkRingY.userData.dragIkPart = 'rot_y';
+
+    const ringGeoZ = new THREE.TorusGeometry(0.095, 0.0055, 10, 36);
+    this.dragIkRingZ = new THREE.Mesh(
+      ringGeoZ,
+      new THREE.MeshBasicMaterial({ color: axisZColor, transparent: true, opacity: 0.82, depthTest: false })
+    );
+    this.dragIkRingZ.userData.dragIkPart = 'rot_z';
+
+    this.dragIkGroup.add(this.dragIkRingX, this.dragIkRingY, this.dragIkRingZ);
+    this.dragIkGroup.visible = false;
+  }
+
+  private initShadowPolicyPreview(): void {
+    disposeObject3D(this.shadowPolicyGroup);
+    this.shadowPolicyGroup.clear();
+
+    const agentColor = new THREE.Color(readCssToken('--sem-agent', '#8B5CF6'));
+    const shadowMat = new THREE.MeshBasicMaterial({
+      color: agentColor,
+      transparent: true,
+      opacity: 0.36,
+      depthWrite: false,
+    });
+
+    this.shadowOrbMesh = new THREE.Mesh(new THREE.SphereGeometry(0.026, 16, 16), shadowMat);
+    const fingerGeo = new THREE.BoxGeometry(0.012, 0.058, 0.018);
+    this.shadowGripperLeft = new THREE.Mesh(fingerGeo, shadowMat);
+    this.shadowGripperRight = new THREE.Mesh(fingerGeo, shadowMat);
+
+    const intentGeo = new THREE.BufferGeometry();
+    intentGeo.setAttribute('position', new THREE.BufferAttribute(this.shadowIntentPositions, 3));
+    const intentMat = new THREE.LineDashedMaterial({
+      color: agentColor,
+      dashSize: 0.028,
+      gapSize: 0.018,
+      transparent: true,
+      opacity: 0.78,
+    });
+    this.shadowIntentLine = new THREE.Line(intentGeo, intentMat);
+
+    this.shadowPolicyGroup.add(
+      this.shadowOrbMesh,
+      this.shadowGripperLeft,
+      this.shadowGripperRight,
+      this.shadowIntentLine
+    );
+    this.shadowPolicyGroup.visible = false;
+  }
+
   loadScene(sceneDef: SceneDefinition, slopeDeg = 25): void {
+    // P2-4: Cancel any active drag / Drag-IK interaction and restore OrbitControls on scene switch
+    this.finishActivePointerInteraction(true);
+    if (this.controls) this.controls.enabled = true;
+
     this.currentScene = sceneDef;
     this.currentSlopeDeg = slopeDeg;
     this.hiddenEntities.clear();
@@ -645,6 +906,30 @@ export class ThreeViewport {
     this.ambientLight.intensity = isLight ? 0.92 : 0.72;
     this.keyLight.intensity = isLight ? 0.95 : 1.08;
 
+    const humanHex = readCssToken('--sem-human', '#06B6D4');
+    const agentHex = readCssToken('--sem-agent', '#8B5CF6');
+    if (this.dragIkCoreMesh) {
+      (this.dragIkCoreMesh.material as THREE.MeshBasicMaterial).color.set(humanHex);
+    }
+    if (this.dragIkRingX) {
+      (this.dragIkRingX.material as THREE.MeshBasicMaterial).color.set(readCssToken('--axis-x', '#E5534B'));
+    }
+    if (this.dragIkRingY) {
+      (this.dragIkRingY.material as THREE.MeshBasicMaterial).color.set(readCssToken('--axis-y', '#3FB950'));
+    }
+    if (this.dragIkLiftHandle) {
+      (this.dragIkLiftHandle.material as THREE.MeshBasicMaterial).color.set(readCssToken('--axis-y', '#3FB950'));
+    }
+    if (this.dragIkRingZ) {
+      (this.dragIkRingZ.material as THREE.MeshBasicMaterial).color.set(readCssToken('--axis-z', '#539BF5'));
+    }
+    if (this.shadowOrbMesh) {
+      (this.shadowOrbMesh.material as THREE.MeshBasicMaterial).color.set(agentHex);
+    }
+    if (this.shadowIntentLine) {
+      (this.shadowIntentLine.material as THREE.LineDashedMaterial).color.set(agentHex);
+    }
+
     for (const rec of this.entities.values()) {
       const accentHex = readCssToken(rec.spec.accentVar, '#9AA4B2');
       if (rec.spec.isStatic) {
@@ -740,9 +1025,15 @@ export class ThreeViewport {
     activeTrail: Vec3[];
     baselineTrail: Vec3[];
     takeoverActive: boolean;
+    eePosOverride?: Vec3 | null;
+    eeQuatOverride?: Quat | null;
+    gripperOpenOverride?: number | null;
+    shadowEePos?: Vec3 | null;
+    isReadOnly?: boolean;
     nowMs: number;
   }): void {
     this.latestFrame = options.activeFrame;
+    this.currentTakeoverActive = options.takeoverActive && !options.isReadOnly;
     const activeBodies = options.activeBodiesOverride ?? options.activeFrame.bodies;
 
     for (const pose of activeBodies) {
@@ -753,30 +1044,71 @@ export class ThreeViewport {
       rec.group.visible = !this.hiddenEntities.has(pose.entity);
     }
 
-    if (this.currentScene?.id === 'scene_c_tabletop_grasp' && options.activeFrame.eePos) {
-      this.updateRobotArm(
-        options.activeFrame.eePos,
-        options.activeFrame.gripperOpen ?? 0.65,
-        options.takeoverActive
-      );
+    const isModeC = this.currentScene?.id === 'scene_c_tabletop_grasp';
+    const effectiveEePos = options.eePosOverride ?? options.activeFrame.eePos ?? null;
+    const effectiveGripper = options.gripperOpenOverride ?? options.activeFrame.gripperOpen ?? 0.65;
+
+    if (isModeC && effectiveEePos) {
+      this.currentEePos = [effectiveEePos[0], effectiveEePos[1], effectiveEePos[2]];
+      this.updateRobotArm(effectiveEePos, effectiveGripper, options.takeoverActive);
+
+      // 6-DoF Drag-IK Gizmo at EE position during HUMAN_TAKEOVER (strictly hidden in read-only mode)
+      const showGizmo = options.takeoverActive && !options.isReadOnly && !this.hiddenEntities.has('robot_arm');
+      this.dragIkGroup.visible = showGizmo;
+      if (showGizmo) {
+        this.dragIkGroup.position.set(effectiveEePos[0], effectiveEePos[1], effectiveEePos[2]);
+        if (options.eeQuatOverride) {
+          this.dragIkGroup.quaternion.set(
+            options.eeQuatOverride[0],
+            options.eeQuatOverride[1],
+            options.eeQuatOverride[2],
+            options.eeQuatOverride[3]
+          );
+        } else {
+          this.dragIkGroup.quaternion.identity();
+        }
+      }
+
+      // External Policy Shadow Observe translucent indigo-violet intent preview
+      const shadowTarget = options.shadowEePos ?? options.activeFrame.eePos ?? null;
+      const showShadow = options.takeoverActive && shadowTarget !== null;
+      this.shadowPolicyGroup.visible = showShadow;
+      if (showShadow && shadowTarget) {
+        this.updateShadowPolicyVisual(effectiveEePos, shadowTarget, options.activeFrame.gripperOpen ?? 0.55);
+      }
+    } else {
+      this.dragIkGroup.visible = false;
+      this.shadowPolicyGroup.visible = false;
     }
 
-    const showGhost = this.overlays.ghost && options.showGhostDiff && options.baselineFrame !== null;
+    const activeDragEntity = this.dragState?.mode === 'drag' ? this.dragState.entityId : null;
+    const showGhost =
+      (this.overlays.ghost && options.showGhostDiff && options.baselineFrame !== null) ||
+      activeDragEntity !== null;
     this.ghostGroup.visible = showGhost;
-    if (showGhost && options.baselineFrame) {
-      for (const bPose of options.baselineFrame.bodies) {
+    if (showGhost) {
+      const ghostSourceBodies = options.baselineFrame?.bodies ?? activeBodies;
+      for (const bPose of ghostSourceBodies) {
         const rec = this.entities.get(bPose.entity);
         if (!rec?.ghostGroup) continue;
-        rec.ghostGroup.position.set(bPose.pos[0], bPose.pos[1], bPose.pos[2]);
-        rec.ghostGroup.quaternion.set(bPose.quat[0], bPose.quat[1], bPose.quat[2], bPose.quat[3]);
-        rec.ghostGroup.visible = !this.hiddenEntities.has(bPose.entity);
+        if (activeDragEntity === bPose.entity && this.dragState) {
+          rec.ghostGroup.position.copy(this.dragState.entityStartPos);
+          rec.ghostGroup.quaternion.set(bPose.quat[0], bPose.quat[1], bPose.quat[2], bPose.quat[3]);
+          rec.ghostGroup.visible = !this.hiddenEntities.has(bPose.entity);
+        } else if (this.overlays.ghost && options.showGhostDiff && options.baselineFrame) {
+          rec.ghostGroup.position.set(bPose.pos[0], bPose.pos[1], bPose.pos[2]);
+          rec.ghostGroup.quaternion.set(bPose.quat[0], bPose.quat[1], bPose.quat[2], bPose.quat[3]);
+          rec.ghostGroup.visible = !this.hiddenEntities.has(bPose.entity);
+        } else {
+          rec.ghostGroup.visible = false;
+        }
       }
     }
 
     this.updateOverlays(
       activeBodies,
       options.activeFrame,
-      showGhost ? options.baselineFrame : null,
+      this.overlays.ghost && options.showGhostDiff ? options.baselineFrame : null,
       options.activeTrail,
       options.baselineTrail,
       options.nowMs
@@ -785,6 +1117,28 @@ export class ThreeViewport {
     if (this.controls) this.controls.update();
     if (this.renderer && this.webglReady) {
       this.renderer.render(this.scene, this.camera);
+    }
+  }
+
+  private updateShadowPolicyVisual(currentEe: Vec3, shadowEe: Vec3, shadowGripper: number): void {
+    if (this.shadowOrbMesh) {
+      this.shadowOrbMesh.position.set(shadowEe[0], shadowEe[1], shadowEe[2]);
+    }
+    const spread = 0.018 + shadowGripper * 0.036;
+    if (this.shadowGripperLeft && this.shadowGripperRight) {
+      this.shadowGripperLeft.position.set(shadowEe[0] - spread, shadowEe[1] + 0.012, shadowEe[2]);
+      this.shadowGripperRight.position.set(shadowEe[0] + spread, shadowEe[1] + 0.012, shadowEe[2]);
+    }
+    if (this.shadowIntentLine) {
+      this.shadowIntentPositions[0] = currentEe[0];
+      this.shadowIntentPositions[1] = currentEe[1];
+      this.shadowIntentPositions[2] = currentEe[2];
+      this.shadowIntentPositions[3] = shadowEe[0];
+      this.shadowIntentPositions[4] = shadowEe[1];
+      this.shadowIntentPositions[5] = shadowEe[2];
+      const attr = this.shadowIntentLine.geometry.getAttribute('position') as THREE.BufferAttribute;
+      attr.needsUpdate = true;
+      this.shadowIntentLine.computeLineDistances();
     }
   }
 
@@ -1052,11 +1406,67 @@ export class ThreeViewport {
       return null;
     };
 
+    const pickDragIkGizmo = (
+      e: PointerEvent
+    ): { part: 'translate_xz' | 'translate_y' | 'rot_x' | 'rot_y' | 'rot_z'; point: THREE.Vector3 } | null => {
+      if (!this.dragIkGroup.visible || !this.currentTakeoverActive) return null;
+      if (!updateNdc(e)) return null;
+      this.raycaster.setFromCamera(this.pointerNdc, this.camera);
+      const hits = this.raycaster.intersectObject(this.dragIkGroup, true);
+      for (const hit of hits) {
+        const part = hit.object.userData.dragIkPart as
+          | 'translate_xz'
+          | 'translate_y'
+          | 'rot_x'
+          | 'rot_y'
+          | 'rot_z'
+          | undefined;
+        if (part) return { part, point: hit.point.clone() };
+      }
+      return null;
+    };
+
     dom.addEventListener(
       'pointerdown',
       (e) => {
         if (e.button !== 0) return;
         const isExportView = document.documentElement.dataset.view === 'export';
+
+        // Phase 3: Prioritize 6-DoF Drag-IK Gizmo raycast during active HUMAN_TAKEOVER (never in export mode)
+        if (!isExportView && this.currentTakeoverActive) {
+          const ikHit = pickDragIkGizmo(e);
+          if (ikHit) {
+            const eeStart = new THREE.Vector3(
+              this.currentEePos[0],
+              this.currentEePos[1],
+              this.currentEePos[2]
+            );
+            if (ikHit.part === 'translate_y') {
+              const camDir = new THREE.Vector3();
+              this.camera.getWorldDirection(camDir);
+              camDir.y = 0;
+              if (camDir.lengthSq() < 1e-4) camDir.set(0, 0, 1);
+              camDir.normalize();
+              this.dragPlane.setFromNormalAndCoplanarPoint(camDir, eeStart);
+            } else {
+              this.dragPlane.setFromNormalAndCoplanarPoint(UP_AXIS, eeStart);
+            }
+            this.dragIkState = {
+              part: ikHit.part,
+              startWorld: ikHit.point.clone(),
+              startEePos: eeStart,
+              lastClientX: e.clientX,
+              lastClientY: e.clientY,
+              pointerId: e.pointerId,
+            };
+            safeSetPointerCapture(dom, e.pointerId);
+            if (this.controls) this.controls.enabled = false;
+            this.host.classList.add('dragging');
+            this.callbacks.onInteractionStateChange?.(true, 'drag_ik');
+            return;
+          }
+        }
+
         const picked = pickDynamicEntity(e);
         if (!picked) return;
 
@@ -1071,13 +1481,22 @@ export class ThreeViewport {
         if (!forceMode && !dragMode) return;
 
         const mode = forceMode ? 'force' : 'drag';
+        const entityRec = this.entities.get(picked.entityId);
+        const entityStartPos = entityRec
+          ? entityRec.group.position.clone()
+          : picked.point.clone();
         this.dragPlane.setFromNormalAndCoplanarPoint(UP_AXIS, picked.point);
         this.dragState = {
           mode,
           entityId: picked.entityId,
           startWorld: picked.point.clone(),
           currentWorld: picked.point.clone(),
+          entityStartPos,
+          lastEmitMs: 0,
+          hasStreamed: false,
+          pointerId: e.pointerId,
         };
+        safeSetPointerCapture(dom, e.pointerId);
         if (this.controls) this.controls.enabled = false;
         this.host.classList.add('dragging');
         this.callbacks.onInteractionStateChange?.(true, mode);
@@ -1088,6 +1507,42 @@ export class ThreeViewport {
     dom.addEventListener(
       'pointermove',
       (e) => {
+        if (this.dragIkState) {
+          const isExportView = document.documentElement.dataset.view === 'export';
+          if (isExportView || !this.currentTakeoverActive) return;
+
+          const { part, startEePos } = this.dragIkState;
+          if (part === 'rot_x' || part === 'rot_y' || part === 'rot_z') {
+            const dxPx = e.clientX - this.dragIkState.lastClientX;
+            const dyPx = e.clientY - this.dragIkState.lastClientY;
+            this.dragIkState.lastClientX = e.clientX;
+            this.dragIkState.lastClientY = e.clientY;
+            const deltaAngle = (dxPx - dyPx) * 0.012;
+            const deltaEuler: Vec3 =
+              part === 'rot_x'
+                ? [deltaAngle, 0, 0]
+                : part === 'rot_y'
+                  ? [0, deltaAngle, 0]
+                  : [0, 0, deltaAngle];
+            this.callbacks.onDragIkGizmoTarget?.(this.currentEePos, deltaEuler);
+            this.showDragIkHud(e, this.currentEePos, `ROT ${part.slice(-1).toUpperCase()}`);
+            return;
+          }
+
+          if (!updateNdc(e)) return;
+          this.raycaster.setFromCamera(this.pointerNdc, this.camera);
+          const hit = new THREE.Vector3();
+          if (this.raycaster.ray.intersectPlane(this.dragPlane, hit)) {
+            const nextPos: Vec3 =
+              part === 'translate_y'
+                ? [startEePos.x, Math.max(0.06, Math.min(0.68, hit.y)), startEePos.z]
+                : [hit.x, startEePos.y, hit.z];
+            this.callbacks.onDragIkGizmoTarget?.(nextPos);
+            this.showDragIkHud(e, nextPos, part === 'translate_y' ? 'LIFT Y' : 'PLANAR XZ');
+          }
+          return;
+        }
+
         if (this.dragState) {
           if (!updateNdc(e)) return;
           this.raycaster.setFromCamera(this.pointerNdc, this.camera);
@@ -1095,6 +1550,34 @@ export class ThreeViewport {
           if (this.raycaster.ray.intersectPlane(this.dragPlane, intersection)) {
             this.dragState.currentWorld.copy(intersection);
             this.renderInteractionGizmo(e);
+
+            // Real-time throttled virtual spring target dispatch during live drag
+            if (this.dragState.mode === 'drag' && this.callbacks.onDragPerturbMove) {
+              const nowMs = performance.now();
+              if (nowMs - this.dragState.lastEmitMs >= 33) {
+                this.dragState.lastEmitMs = nowMs;
+                const delta = new THREE.Vector3().subVectors(
+                  this.dragState.currentWorld,
+                  this.dragState.startWorld
+                );
+                const targetPos: Vec3 = [
+                  Number((this.dragState.entityStartPos.x + delta.x).toFixed(4)),
+                  Number((this.dragState.entityStartPos.y + delta.y).toFixed(4)),
+                  Number((this.dragState.entityStartPos.z + delta.z).toFixed(4)),
+                ];
+                this.dragState.hasStreamed = true;
+                this.callbacks.onDragPerturbMove(
+                  this.dragState.entityId,
+                  targetPos,
+                  [
+                    Number(delta.x.toFixed(4)),
+                    Number(delta.y.toFixed(4)),
+                    Number(delta.z.toFixed(4)),
+                  ],
+                  { streaming: true, released: false }
+                );
+              }
+            }
           }
           return;
         }
@@ -1109,90 +1592,186 @@ export class ThreeViewport {
       { signal }
     );
 
-    const finishDrag = () => {
-      if (!this.dragState) return;
-      const { mode, entityId, startWorld, currentWorld } = this.dragState;
-      const delta = new THREE.Vector3().subVectors(currentWorld, startWorld);
-      const dist = delta.length();
+    // P1-2: Bind pointerup & pointercancel on window (with AbortSignal cleanup)
+    // so releasing outside the canvas always restores OrbitControls and sends spring release.
+    const releaseTarget: PointerReleaseBindingTarget =
+      typeof window !== 'undefined' ? (window as unknown as PointerReleaseBindingTarget) : dom;
+    bindWindowPointerReleaseListeners(
+      releaseTarget,
+      (cancelled) => this.finishActivePointerInteraction(cancelled),
+      signal
+    );
+  }
 
-      this.clearInteractionGizmo();
-      this.dragState = null;
+  private finishActivePointerInteraction(cancelled = false): void {
+    const dom = this.renderer?.domElement;
+
+    if (this.dragIkState) {
+      const pointerId = this.dragIkState.pointerId;
+      this.dragIkState = null;
+      safeReleasePointerCapture(dom, pointerId);
+      if (this.impulseHudEl) this.impulseHudEl.classList.remove('visible');
       if (this.controls) this.controls.enabled = true;
       this.host.classList.remove('dragging');
       this.callbacks.onInteractionStateChange?.(false, null);
+      return;
+    }
 
-      if (dist > 0.035) {
-        if (mode === 'force') {
-          const impulseScale = 2.6;
-          this.spawnPulseRing(startWorld);
-          this.callbacks.onImpulsePerturb(entityId, [
-            Number((delta.x * impulseScale).toFixed(3)),
-            Number((delta.y * impulseScale).toFixed(3)),
-            Number((delta.z * impulseScale).toFixed(3)),
-          ]);
-        } else {
-          this.callbacks.onDragPerturb(entityId, [
-            Number(delta.x.toFixed(3)),
-            Number(delta.y.toFixed(3)),
-            Number(delta.z.toFixed(3)),
-          ]);
-        }
+    if (!this.dragState) return;
+    const { mode, entityId, startWorld, currentWorld, entityStartPos, hasStreamed, pointerId } =
+      this.dragState;
+
+    this.clearInteractionGizmo();
+    this.dragState = null;
+    safeReleasePointerCapture(dom, pointerId);
+    if (this.controls) this.controls.enabled = true;
+    this.host.classList.remove('dragging');
+    this.callbacks.onInteractionStateChange?.(false, null);
+
+    const outcome = evaluateDragTermination({
+      mode,
+      hasStreamed,
+      cancelled,
+      entityStartPos: [entityStartPos.x, entityStartPos.y, entityStartPos.z],
+      startWorld: [startWorld.x, startWorld.y, startWorld.z],
+      currentWorld: [currentWorld.x, currentWorld.y, currentWorld.z],
+    });
+
+    // P1-2: Always send spring release frame whenever streaming occurred, even if dist <= 0.035 or cancelled
+    if (outcome.shouldEmitRelease) {
+      this.callbacks.onDragPerturbMove?.(entityId, outcome.targetPos, outcome.deltaPos, {
+        streaming: false,
+        released: true,
+      });
+    }
+
+    if (outcome.shouldCommitTimeline) {
+      if (mode === 'force') {
+        const impulseScale = 2.6;
+        this.spawnPulseRing(startWorld);
+        this.callbacks.onImpulsePerturb(entityId, [
+          Number((outcome.deltaPos[0] * impulseScale).toFixed(3)),
+          Number((outcome.deltaPos[1] * impulseScale).toFixed(3)),
+          Number((outcome.deltaPos[2] * impulseScale).toFixed(3)),
+        ]);
+      } else {
+        this.callbacks.onDragPerturb(
+          entityId,
+          [
+            Number(outcome.deltaPos[0].toFixed(3)),
+            Number(outcome.deltaPos[1].toFixed(3)),
+            Number(outcome.deltaPos[2].toFixed(3)),
+          ],
+          outcome.shouldEmitRelease
+        );
       }
-    };
+    }
+  }
 
-    dom.addEventListener('pointerup', finishDrag, { signal });
-    dom.addEventListener('pointercancel', finishDrag, { signal });
+  private showDragIkHud(e: PointerEvent, pos: Vec3, modeLabel: string): void {
+    if (!this.impulseHudEl) return;
+    const rect = this.host.getBoundingClientRect();
+    this.impulseHudEl.textContent = `6-DoF IK [${modeLabel}] · (${pos[0].toFixed(2)}, ${pos[1].toFixed(2)}, ${pos[2].toFixed(2)}) m`;
+    this.impulseHudEl.style.left = `${Math.min(rect.width - 240, Math.max(12, e.clientX - rect.left + 14))}px`;
+    this.impulseHudEl.style.top = `${Math.max(12, e.clientY - rect.top - 28)}px`;
+    this.impulseHudEl.style.color = readCssToken('--sem-human', '#06B6D4');
+    this.impulseHudEl.classList.add('visible');
   }
 
   private renderInteractionGizmo(e: PointerEvent): void {
     this.clearInteractionGizmo();
     if (!this.dragState) return;
-    const { mode, startWorld, currentWorld } = this.dragState;
+    const { mode, entityId, startWorld, currentWorld } = this.dragState;
     const delta = new THREE.Vector3().subVectors(currentWorld, startWorld);
     const len = delta.length();
     if (len < 0.01) return;
 
     if (mode === 'force') {
       const magNs = len * 2.6;
-      const isHigh = magNs > 2.0;
-      const colorHex = readCssToken(isHigh ? '--sem-alert' : '--sem-force', '#F59E0B');
+      const equivForceN = magNs / 0.05; // equivalent 50ms contact pulse force
+      const ratio = Math.max(0, Math.min(1, (magNs - 0.3) / 2.7));
+      const amberHex = readCssToken('--sem-force', '#F59E0B');
+      const alertHex = readCssToken('--sem-alert', '#EF4444');
+      const colorHex = interpolateForceArrowColor(ratio, amberHex, alertHex);
+
       this.dragForceArrow = this.createArrowMesh(colorHex);
+      const thickness = 1 + ratio * 0.95;
       this.configureArrow(
         this.dragForceArrow,
         startWorld,
         delta.clone().normalize(),
-        Math.min(1.1, len),
-        0.09,
+        Math.min(1.15, len),
+        0.095,
         colorHex
       );
+      this.dragForceArrow.shaft.scale.x = thickness;
+      this.dragForceArrow.shaft.scale.z = thickness;
+      this.dragForceArrow.head.scale.x = thickness;
+      this.dragForceArrow.head.scale.z = thickness;
       this.interactionGroup.add(this.dragForceArrow.group);
 
       if (this.impulseHudEl) {
         const rect = this.host.getBoundingClientRect();
         const angleDeg = Math.round((Math.atan2(delta.z, delta.x) * 180) / Math.PI);
-        this.impulseHudEl.textContent = `J = ${magNs.toFixed(2)} N·s | θ = ${angleDeg}°`;
-        this.impulseHudEl.style.left = `${Math.min(rect.width - 170, Math.max(12, e.clientX - rect.left + 14))}px`;
+        this.impulseHudEl.textContent = `⚡ J = ${magNs.toFixed(2)} N·s · F = ${equivForceN.toFixed(1)} N | θ = ${angleDeg}°`;
+        this.impulseHudEl.style.left = `${Math.min(rect.width - 230, Math.max(12, e.clientX - rect.left + 14))}px`;
         this.impulseHudEl.style.top = `${Math.max(12, e.clientY - rect.top - 28)}px`;
         this.impulseHudEl.style.color = colorHex;
         this.impulseHudEl.classList.add('visible');
       }
     } else {
-      const geo = new THREE.BufferGeometry().setFromPoints([startWorld, currentWorld]);
+      const entityRec = this.entities.get(entityId);
+      const tetherOrigin = entityRec ? entityRec.group.position.clone() : startWorld.clone();
+      const humanHex = readCssToken('--sem-human', '#06B6D4');
+      const humanColor = new THREE.Color(humanHex);
+
+      // 1. Elastic dashed tether line (body center -> virtual spring target)
+      const geo = new THREE.BufferGeometry().setFromPoints([tetherOrigin, currentWorld]);
       const mat = new THREE.LineDashedMaterial({
-        color: new THREE.Color(readCssToken('--sem-human', '#06B6D4')),
+        color: humanColor,
         dashSize: 0.03,
-        gapSize: 0.02,
+        gapSize: 0.018,
       });
       this.dragHelperLine = new THREE.Line(geo, mat);
       this.dragHelperLine.computeLineDistances();
       this.interactionGroup.add(this.dragHelperLine);
 
+      // 2. Virtual spring target anchor ring
+      const anchorGeo = new THREE.RingGeometry(0.022, 0.034, 24);
+      anchorGeo.rotateX(-Math.PI / 2);
+      const anchorMat = new THREE.MeshBasicMaterial({
+        color: humanColor,
+        transparent: true,
+        opacity: 0.85,
+        side: THREE.DoubleSide,
+      });
+      this.dragAnchorMesh = new THREE.Mesh(anchorGeo, anchorMat);
+      this.dragAnchorMesh.position.set(currentWorld.x, Math.max(0.012, currentWorld.y), currentWorld.z);
+      this.interactionGroup.add(this.dragAnchorMesh);
+
+      // 3. Displacement ruler perpendicular end-ticks
+      const dir = new THREE.Vector3().subVectors(currentWorld, tetherOrigin);
+      const perp = new THREE.Vector3(-dir.z, 0, dir.x);
+      if (perp.lengthSq() > 1e-6) {
+        perp.normalize().multiplyScalar(0.028);
+        const tickGeo = new THREE.BufferGeometry().setFromPoints([
+          tetherOrigin.clone().add(perp),
+          tetherOrigin.clone().sub(perp),
+          currentWorld.clone().add(perp),
+          currentWorld.clone().sub(perp),
+        ]);
+        const tickMat = new THREE.LineBasicMaterial({ color: humanColor, transparent: true, opacity: 0.9 });
+        this.dragRulerTicks = new THREE.LineSegments(tickGeo, tickMat);
+        this.interactionGroup.add(this.dragRulerTicks);
+      }
+
       if (this.impulseHudEl) {
         const rect = this.host.getBoundingClientRect();
-        this.impulseHudEl.textContent = `Δd = ${(len * 100).toFixed(1)} cm · Spring-Damper Tug`;
+        const distMm = len * 1000;
+        this.impulseHudEl.textContent = `Δd = ${distMm.toFixed(1)} mm · Spring Target`;
         this.impulseHudEl.style.left = `${Math.min(rect.width - 210, Math.max(12, e.clientX - rect.left + 14))}px`;
         this.impulseHudEl.style.top = `${Math.max(12, e.clientY - rect.top - 28)}px`;
-        this.impulseHudEl.style.color = readCssToken('--sem-human', '#06B6D4');
+        this.impulseHudEl.style.color = humanHex;
         this.impulseHudEl.classList.add('visible');
       }
     }
@@ -1204,6 +1783,18 @@ export class ThreeViewport {
       this.dragHelperLine.geometry.dispose();
       (this.dragHelperLine.material as THREE.Material).dispose();
       this.dragHelperLine = null;
+    }
+    if (this.dragAnchorMesh) {
+      this.interactionGroup.remove(this.dragAnchorMesh);
+      this.dragAnchorMesh.geometry.dispose();
+      (this.dragAnchorMesh.material as THREE.Material).dispose();
+      this.dragAnchorMesh = null;
+    }
+    if (this.dragRulerTicks) {
+      this.interactionGroup.remove(this.dragRulerTicks);
+      this.dragRulerTicks.geometry.dispose();
+      (this.dragRulerTicks.material as THREE.Material).dispose();
+      this.dragRulerTicks = null;
     }
     if (this.dragForceArrow) {
       this.interactionGroup.remove(this.dragForceArrow.group);
@@ -1220,6 +1811,7 @@ export class ThreeViewport {
   }
 
   dispose(): void {
+    this.finishActivePointerInteraction(true);
     this.pointerAbort.abort();
     this.clearInteractionGizmo();
     this.disposePulseRing();
@@ -1230,6 +1822,8 @@ export class ThreeViewport {
     disposeObject3D(this.entityGroup);
     disposeObject3D(this.ghostGroup);
     disposeObject3D(this.robotArmGroup);
+    disposeObject3D(this.dragIkGroup);
+    disposeObject3D(this.shadowPolicyGroup);
     disposeObject3D(this.overlayGroup);
     disposeObject3D(this.arrowPoolGroup, { skipGeometries: sharedGeos });
     disposeObject3D(this.interactionGroup, { skipGeometries: sharedGeos });

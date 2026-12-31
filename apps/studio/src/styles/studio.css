@@ -929,6 +929,44 @@ input[type="range"].actua-slider::-webkit-slider-thumb {
   filter: brightness(1.08);
 }
 
+.takeover-ik-hint {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 10px;
+  color: var(--banner-takeover-text);
+  opacity: 0.85;
+  white-space: nowrap;
+}
+
+.viewport-wrap[data-control-state="HANDOFF_BLENDING"] .takeover-ik-hint,
+.viewport-wrap[data-control-state="FAULT_ESTOP"] .takeover-ik-hint {
+  display: none;
+}
+
+/* 200ms Cyan -> Violet Smooth Handoff Progress Bar */
+.handoff-progress-track {
+  display: none;
+  width: 96px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--bg-panel-elevated);
+  border: 1px solid var(--border-default);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.viewport-wrap[data-control-state="HANDOFF_BLENDING"] .handoff-progress-track {
+  display: block;
+}
+
+.handoff-progress-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--sem-human) 0%, var(--sem-agent) 100%);
+  transition: width 0.04s linear;
+}
+
 /* Probe / Context Floating Readout Pill */
 .context-pill {
   position: absolute;
@@ -1650,6 +1688,166 @@ input[type="range"].actua-slider::-webkit-slider-thumb {
 
 .diff-card.agent-branch {
   border-color: rgba(139, 92, 246, 0.38);
+}
+
+.diff-card.diff-focus-pulse {
+  border-color: var(--sem-human);
+  box-shadow: 0 0 0 2px var(--sem-human-bg);
+}
+
+.diff-meta-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.diff-chip {
+  font-size: 9.5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-panel-elevated);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.diff-cause {
+  font-size: 10px;
+  color: var(--text-muted);
+  line-height: 1.35;
+  padding-left: 6px;
+  border-left: 2px solid var(--sem-agent);
+}
+
+.diff-btn.primary.confirmed {
+  background: var(--sem-policy-ok-bg);
+  color: var(--sem-policy-ok);
+  border-color: var(--sem-policy-ok);
+}
+
+.diff-btn:disabled,
+.diff-export-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.diff-export-bar {
+  margin-top: 2px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.diff-export-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.export-cam-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.diff-export-btns {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+}
+
+.diff-export-btn {
+  height: 22px;
+  padding: 0 4px;
+  border-radius: 4px;
+  font-size: 9.5px;
+  font-weight: 600;
+  background: var(--bg-panel-elevated);
+  color: var(--text-primary);
+  border: 1px solid var(--border-default);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.diff-export-btn:hover:not(:disabled) {
+  border-color: var(--sem-human);
+  color: var(--sem-human);
+  background: var(--sem-human-bg);
+}
+
+.diff-export-btn.pending {
+  border-color: var(--sem-agent);
+  color: var(--sem-agent);
+  background: var(--sem-agent-bg);
+}
+
+.export-result-box {
+  background: var(--bg-panel-elevated);
+  border: 1px solid var(--border-default);
+  border-radius: 5px;
+  padding: 5px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 9.5px;
+}
+
+.export-result-box.ok {
+  border-color: var(--sem-policy-ok);
+}
+
+.export-result-box.error {
+  border-color: var(--sem-alert);
+}
+
+.export-result-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-weight: 600;
+}
+
+.export-result-box.ok .export-result-head {
+  color: var(--sem-policy-ok);
+}
+
+.export-result-box.error .export-result-head {
+  color: var(--sem-alert);
+}
+
+.export-result-path,
+.export-result-sha {
+  color: var(--text-secondary);
+  font-size: 9px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.export-result-error {
+  color: var(--sem-alert);
+  font-size: 9.5px;
+  line-height: 1.3;
+}
+
+.ws-blend-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10.5px;
+  color: var(--text-secondary);
+}
+
+.ws-blend-row input[type="range"] {
+  flex: 1;
 }
 
 .diff-head {

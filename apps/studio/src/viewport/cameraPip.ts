@@ -613,6 +613,7 @@ interface PendingFrameDecode {
 interface CameraChannelSlot {
   ready: DecodedFrameEntry | null;
   pending: PendingFrameDecode | null;
+  lastFailedSignature?: string;
 }
 
 const MAX_DEPTH_COLOR_CACHE = 4;
@@ -782,6 +783,11 @@ export class RobotCameraPipController {
       this.channelSlots.set(channelKey, slot);
     }
 
+    // P2-R2-1: Skip repeated Image decode scheduling for the same corrupt frame signature at 60Hz.
+    if (slot.lastFailedSignature === sig) {
+      return slot;
+    }
+
     // P1-2: Never evict slot.ready while decoding a newer frame in slot.pending
     if (slot.ready?.signature !== sig && slot.pending?.signature !== sig) {
       if (slot.pending) {
@@ -807,6 +813,7 @@ export class RobotCameraPipController {
           img: pending.img,
           frame: pending.frame,
         };
+        currentSlot.lastFailedSignature = undefined;
         currentSlot.pending = null;
       };
 
@@ -816,6 +823,7 @@ export class RobotCameraPipController {
         if (!currentSlot || currentSlot.pending !== pending) return;
         detachImageHandlers(img);
         pending.failed = true;
+        currentSlot.lastFailedSignature = pending.signature;
         currentSlot.pending = null;
       };
 
