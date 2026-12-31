@@ -1,8 +1,12 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { DatasetExportFormat, ExportResultMsg, HumanDiffReadyMsg } from '../src/protocol/types';
 import { ActuaWsClient, WebSocketLike } from '../src/protocol/wsClient';
 import { OfflineReplayEngine } from '../src/sim/replayEngine';
 import { SCENE_C_TABLETOP_GRASP } from '../src/sim/scenes';
+import {
+  shouldResetLiveSessionOnWsStatus,
+  syncDragIkForControlState,
+} from '../src/ui/controller';
 import { buildInterventionDiffExportCard, formatMetricDeltaValue } from '../src/ui/diffExportPanel';
 import { buildOfflineDatasetPreviewExport } from '../src/viewer/exporter';
 import {
@@ -11,7 +15,13 @@ import {
   applyGamepadDeadzone,
   readConnectedGamepads,
 } from '../src/viewport/dragIk';
-import { interpolateForceArrowColor } from '../src/viewport/threeViewport';
+import {
+  bindWindowPointerReleaseListeners,
+  evaluateDragTermination,
+  interpolateForceArrowColor,
+  safeReleasePointerCapture,
+  safeSetPointerCapture,
+} from '../src/viewport/threeViewport';
 
 class MockDomNode {
   tagName: string;
@@ -422,5 +432,353 @@ describe('M3: Intervention Diff & Dataset Export UI (Live WS, XSS Safety, Read-O
     ws.blendBodies(frames[10]!.bodies);
     expect(ws.getSnapshot().controlState).toBe('POLICY_AUTONOMOUS');
     expect(handoffFinished).toBe(true);
+  });
+
+  it('P2-1: labels offline synthesized Intervention Diff honestly as Preview (never Live WS)', () => {
+    const doc = new MockDomDoc();
+    const synthDiff: HumanDiffReadyMsg = {
+      type: 'human_diff_ready',
+      diff_id: 'preview_takeover_366',
+      intervention_kind: 'human_takeover',
+      entity: 'robot_arm',
+      step_range: [270, 366],
+      delta_summary: 'Preview synthesized diff.',
+      metric_deltas: { ee_disp_mm: 42.0 },
+      token_estimate: 148,
+      cause_summary: 'Offline takeover preview.',
+    };
+
+    const offlineCard = buildInterventionDiffExportCard(
+      doc as unknown as Document,
+      {
+        viewMode: 'workspace',
+        branchId: pushBranch.id,
+        branchName: pushBranch.name,
+        origin: 'human',
+        localDiff,
+        liveHumanDiff: synthDiff,
+        exportResult: null,
+        exportPendingFormat: null,
+        includeCameras: true,
+        isLiveConnected: false,
+        authority: 'preview',
+        platformTag: null,
+        diffSentConfirmed: false,
+      },
+      {
+        onSendDiff: () => {},
+        onCopyJson: () => {},
+        onToggleIncludeCameras: () => {},
+        onExportDataset: () => {},
+      }
+    ) as unknown as MockDomNode;
+
+    expect(offlineCard.findByTestId('diff-header-label')?.textContent).toBe('Intervention Diff · Preview');
+
+    const liveCard = buildInterventionDiffExportCard(
+      doc as unknown as Document,
+      {
+        viewMode: 'workspace',
+        branchId: pushBranch.id,
+        branchName: pushBranch.name,
+        origin: 'human',
+        localDiff,
+        liveHumanDiff: synthDiff,
+        exportResult: null,
+        exportPendingFormat: null,
+        includeCameras: true,
+        isLiveConnected: true,
+        authority: 'native',
+        platformTag: 'linux-x86_64-mj4.2.0',
+        diffSentConfirmed: false,
+      },
+      {
+        onSendDiff: () => {},
+        onCopyJson: () => {},
+        onToggleIncludeCameras: () => {},
+        onExportDataset: () => {},
+      }
+    ) as unknown as MockDomNode;
+
+    expect(liveCard.findByTestId('diff-header-label')?.textContent).toBe('Intervention Diff · Live WS');
+  });
+
+  it('P1-2: emits spring release frame whenever hasStreamed=true (even if dist<=0.035 or pointercancel) and handles window pointerup/pointercancel capture cleanup', () => {
+    // 1. Streamed drag pulled back near origin (dist = 0.01 <= 0.035): MUST release spring without forking timeline
+    const pulledBack = evaluateDragTermination({
+      mode: 'drag',
+      hasStreamed: true,
+      cancelled: false,
+      entityStartPos: [0.24, 0.09, 0.02],
+      startWorld: [0.24, 0.09, 0.02],
+      currentWorld: [0.25, 0.09, 0.02],
+    });
+    expect(pulledBack.shouldEmitRelease).toBe(true);
+    expect(pulledBack.shouldCommitTimeline).toBe(false);
+    expect(pulledBack.targetPos).toEqual([0.25, 0.09, 0.02]);
+
+    // 2. Streamed drag interrupted by pointercancel: MUST release spring without committing timeline node
+    const cancelledDrag = evaluateDragTermination({
+      mode: 'drag',
+      hasStreamed: true,
+      cancelled: true,
+      entityStartPos: [0.24, 0.09, 0.02],
+      startWorld: [0.24, 0.09, 0.02],
+      currentWorld: [0.44, 0.09, 0.02],
+    });
+    expect(cancelledDrag.shouldEmitRelease).toBe(true);
+    expect(cancelledDrag.shouldCommitTimeline).toBe(false);
+
+    // 3. Normal streamed drag exceeding threshold -> both release & commit
+    const committedDrag = evaluateDragTermination({
+      mode: 'drag',
+      hasStreamed: true,
+      cancelled: false,
+      entityStartPos: [0.24, 0.09, 0.02],
+      startWorld: [0.24, 0.09, 0.02],
+      currentWorld: [0.34, 0.09, 0.02],
+    });
+    expect(committedDrag.shouldEmitRelease).toBe(true);
+    expect(committedDrag.shouldCommitTimeline).toBe(true);
+
+    // 4. Pointer capture + window pointerup/pointercancel restoration + AbortController cleanup
+    const capturedIds: number[] = [];
+    const releasedIds: number[] = [];
+    const mockDom = {
+      setPointerCapture: (id: number) => capturedIds.push(id),
+      releasePointerCapture: (id: number) => releasedIds.push(id),
+    };
+    const mockWindowListeners = new Map<string, Array<{ fn: (ev: unknown) => void; signal?: AbortSignal }>>();
+    const mockWindow = {
+      addEventListener: (type: string, fn: (ev: unknown) => void, opts?: { signal?: AbortSignal }) => {
+        const list = mockWindowListeners.get(type) ?? [];
+        list.push({ fn, signal: opts?.signal });
+        mockWindowListeners.set(type, list);
+      },
+      dispatch: (type: string) => {
+        for (const entry of mockWindowListeners.get(type) ?? []) {
+          if (!entry.signal?.aborted) entry.fn({});
+        }
+      },
+    };
+
+    const abort = new AbortController();
+    const controls = { enabled: false };
+    const releaseLog: boolean[] = [];
+    let activePointerId: number | null = 7;
+    safeSetPointerCapture(mockDom, activePointerId);
+    expect(capturedIds).toEqual([7]);
+
+    bindWindowPointerReleaseListeners(
+      mockWindow,
+      (cancelled) => {
+        releaseLog.push(cancelled);
+        safeReleasePointerCapture(mockDom, activePointerId);
+        activePointerId = null;
+        controls.enabled = true;
+      },
+      abort.signal
+    );
+
+    mockWindow.dispatch('pointerup');
+    expect(releaseLog).toEqual([false]);
+    expect(releasedIds).toEqual([7]);
+    expect(controls.enabled).toBe(true);
+
+    // pointercancel also triggers release with cancelled=true
+    controls.enabled = false;
+    activePointerId = 9;
+    safeSetPointerCapture(mockDom, activePointerId);
+    mockWindow.dispatch('pointercancel');
+    expect(releaseLog).toEqual([false, true]);
+    expect(releasedIds).toEqual([7, 9]);
+    expect(controls.enabled).toBe(true);
+
+    // After abort(), window listeners no longer fire
+    abort.abort();
+    mockWindow.dispatch('pointerup');
+    expect(releaseLog).toEqual([false, true]);
+  });
+
+  it('P1-3: clears exportPendingFormat and stale server Diff/Export state on unplanned WS downgrade to offline_demo and re-enables export buttons', () => {
+    vi.useFakeTimers();
+    try {
+      expect(shouldResetLiveSessionOnWsStatus('connected', 'offline_demo')).toBe(true);
+      expect(shouldResetLiveSessionOnWsStatus('reconnecting', 'offline_demo')).toBe(true);
+      expect(shouldResetLiveSessionOnWsStatus('connecting', 'offline_demo')).toBe(true);
+      expect(shouldResetLiveSessionOnWsStatus('offline_demo', 'offline_demo')).toBe(false);
+
+      const sockets: Array<SimpleMockSocket & { fail: () => void }> = [];
+      let prevStatus: 'offline_demo' | 'connecting' | 'connected' | 'reconnecting' = 'offline_demo';
+      let exportPendingFormat: DatasetExportFormat | null = null;
+      let liveHumanDiff: HumanDiffReadyMsg | null = null;
+      let latestExportResult: ExportResultMsg | null = null;
+
+      const ws = new ActuaWsClient({
+        maxReconnectAttempts: 1,
+        baseReconnectDelayMs: 50,
+        wsFactory: () => {
+          const s = new SimpleMockSocket() as SimpleMockSocket & { fail: () => void };
+          s.fail = () => {
+            s.readyState = 3;
+            s.onerror?.({});
+            s.onclose?.({});
+          };
+          sockets.push(s);
+          return s;
+        },
+      });
+
+      ws.setListeners({
+        onStatusChange: (snap) => {
+          const old = prevStatus;
+          prevStatus = snap.status;
+          if (shouldResetLiveSessionOnWsStatus(old, snap.status)) {
+            exportPendingFormat = null;
+            liveHumanDiff = null;
+            latestExportResult = null;
+          }
+        },
+      });
+
+      ws.connect('ws://127.0.0.1:7310/ws/studio');
+      sockets[0]!.open();
+
+      // Simulate active pending export & cached server diff before sudden disconnect
+      exportPendingFormat = 'lerobot';
+      liveHumanDiff = {
+        type: 'human_diff_ready',
+        diff_id: 'diff_live_1',
+        intervention_kind: 'human_takeover',
+        entity: 'robot_arm',
+        step_range: [10, 20],
+        delta_summary: 'Live diff',
+        metric_deltas: { dx: 1 },
+        token_estimate: 50,
+        cause_summary: 'Live cause',
+      };
+      latestExportResult = {
+        type: 'export_result',
+        format: 'rlds',
+        ok: true,
+        output_path: '/native/out/ep.rlds',
+        episode_steps: 100,
+        human_intervention_steps: 20,
+        sha256: 'a'.repeat(64),
+      };
+
+      const doc = new MockDomDoc();
+      const pendingCard = buildInterventionDiffExportCard(
+        doc as unknown as Document,
+        {
+          viewMode: 'workspace',
+          branchId: pushBranch.id,
+          branchName: pushBranch.name,
+          origin: 'human',
+          localDiff,
+          liveHumanDiff,
+          exportResult: latestExportResult,
+          exportPendingFormat,
+          includeCameras: true,
+          isLiveConnected: true,
+          authority: 'native',
+          platformTag: 'linux-x86_64-mj4.2.0',
+          diffSentConfirmed: false,
+        },
+        {
+          onSendDiff: () => {},
+          onCopyJson: () => {},
+          onToggleIncludeCameras: () => {},
+          onExportDataset: () => {},
+        }
+      ) as unknown as MockDomNode;
+      expect(pendingCard.findByTestId('btn-export-lerobot')?.disabled).toBe(true);
+      expect(pendingCard.findByTestId('btn-export-rlds')?.disabled).toBe(true);
+
+      // Unplanned WS drop -> exhausts reconnect retry -> downgrades to offline_demo
+      sockets[0]!.fail();
+      vi.advanceTimersByTime(50);
+      sockets[1]!.fail();
+
+      expect(ws.getSnapshot().status).toBe('offline_demo');
+      expect(exportPendingFormat).toBeNull();
+      expect(liveHumanDiff).toBeNull();
+      expect(latestExportResult).toBeNull();
+
+      const recoveredCard = buildInterventionDiffExportCard(
+        doc as unknown as Document,
+        {
+          viewMode: 'workspace',
+          branchId: pushBranch.id,
+          branchName: pushBranch.name,
+          origin: 'human',
+          localDiff,
+          liveHumanDiff,
+          exportResult: latestExportResult,
+          exportPendingFormat,
+          includeCameras: true,
+          isLiveConnected: false,
+          authority: 'preview',
+          platformTag: null,
+          diffSentConfirmed: false,
+        },
+        {
+          onSendDiff: () => {},
+          onCopyJson: () => {},
+          onToggleIncludeCameras: () => {},
+          onExportDataset: () => {},
+        }
+      ) as unknown as MockDomNode;
+      expect(recoveredCard.findByTestId('btn-export-lerobot')?.disabled).toBe(false);
+      expect(recoveredCard.findByTestId('btn-export-rlds')?.disabled).toBe(false);
+      expect(recoveredCard.findByTestId('btn-export-bundle')?.disabled).toBe(false);
+      expect(recoveredCard.findByTestId('export-result-box')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('P2-2: syncs DragIkController when server pushes HUMAN_TAKEOVER / POLICY_AUTONOMOUS and blocks activation in export mode', () => {
+    const ik = new DragIkController();
+
+    // Server-initiated HUMAN_TAKEOVER in workspace activates Drag-IK automatically
+    expect(syncDragIkForControlState(ik, 'HUMAN_TAKEOVER', 'workspace', [0.2, 0.3, 0.05], 0.7)).toBe(
+      'activated'
+    );
+    expect(ik.isActive()).toBe(true);
+    expect(ik.applyKeyboardInput({ key: 'w' })?.source).toBe('keyboard');
+
+    // Server exits takeover -> deactivates Drag-IK cleanly
+    expect(
+      syncDragIkForControlState(ik, 'POLICY_AUTONOMOUS', 'workspace', [0.2, 0.3, 0.05], 0.7)
+    ).toBe('deactivated');
+    expect(ik.isActive()).toBe(false);
+
+    // Server-initiated HUMAN_TAKEOVER in Standalone Viewer export mode MUST NOT activate Drag-IK
+    expect(syncDragIkForControlState(ik, 'HUMAN_TAKEOVER', 'export', [0.2, 0.3, 0.05], 0.7)).toBe(
+      'unchanged'
+    );
+    expect(ik.isActive()).toBe(false);
+  });
+
+  it('P2-4: refreshes dragIkLiftHandle color on theme change, resets controls on loadScene, and syncs simulated blend button text', async () => {
+    const fsModName = 'node:fs';
+    const fsMod = (await import(/* @vite-ignore */ fsModName)) as {
+      readFileSync: (path: URL, encoding: string) => string;
+    };
+    const viewportSrc = fsMod.readFileSync(
+      new URL('../src/viewport/threeViewport.ts', import.meta.url),
+      'utf-8'
+    );
+    const controllerSrc = fsMod.readFileSync(
+      new URL('../src/ui/controller.ts', import.meta.url),
+      'utf-8'
+    );
+
+    expect(viewportSrc).toContain('private dragIkLiftHandle: THREE.Mesh | null = null;');
+    expect(viewportSrc).toContain("if (this.dragIkLiftHandle)");
+    expect(viewportSrc).toMatch(/loadScene\([^)]*\)[^{]*\{[\s\S]*?finishActivePointerInteraction\(true\)[\s\S]*?this\.controls\.enabled = true/);
+    expect(controllerSrc).toContain('#btnSimulateHandoff');
+    expect(controllerSrc).toContain('`⇄ Demo ${this.handoffBlendMs}ms Blend (Preview)`');
   });
 });

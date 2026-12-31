@@ -15,7 +15,7 @@ import {
   clampHandoffBlendMs,
   mapControlStateToVisualCue,
 } from '../protocol/types';
-import { ActuaWsClient, WsClientSnapshot } from '../protocol/wsClient';
+import { ActuaWsClient, WsClientSnapshot, WsConnectionStatus } from '../protocol/wsClient';
 import { OfflineReplayEngine } from '../sim/replayEngine';
 import { SCENE_LIST, getSceneById, getSceneForMode } from '../sim/scenes';
 import { EntityGroupName, SceneDefinition, SimFrame } from '../sim/types';
@@ -48,6 +48,7 @@ import {
   escapeHtml,
   formatProvenanceLabel,
   formatSafeTime,
+  hasSystemShortcutModifier,
   sanitizeEventCategory,
   sanitizeOrigin,
 } from './sanitize';
@@ -71,6 +72,49 @@ function formatClock(t_s: number): string {
   const secs = Math.floor(safe % 60);
   const ms = Math.floor((safe - Math.floor(safe)) * 1000);
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${String(ms).padStart(3, '0')}`;
+}
+
+/**
+ * P1-3: Returns true when WS status transitions out of a live/connecting/reconnecting
+ * session into `offline_demo`, signaling that live-only UI state (pending export,
+ * server diff/export result, pose frame, PiP cache) must be cleared immediately.
+ */
+export function shouldResetLiveSessionOnWsStatus(
+  prevStatus: WsConnectionStatus,
+  nextStatus: WsConnectionStatus
+): boolean {
+  return prevStatus !== 'offline_demo' && nextStatus === 'offline_demo';
+}
+
+/**
+ * P2-2: Synchronizes DragIkController with server-initiated HUMAN_TAKEOVER control
+ * state transitions while strictly enforcing Standalone Viewer read-only mode.
+ */
+export function syncDragIkForControlState(
+  dragIk: DragIkController,
+  controlState: ControlState,
+  viewMode: 'workspace' | 'export',
+  initialEePos: Vec3,
+  initialGripperOpen: number
+): 'activated' | 'deactivated' | 'unchanged' {
+  if (viewMode === 'export') {
+    if (dragIk.isActive()) {
+      dragIk.deactivate();
+      return 'deactivated';
+    }
+    return 'unchanged';
+  }
+  if (controlState === 'HUMAN_TAKEOVER') {
+    if (!dragIk.isActive()) {
+      return dragIk.activate(initialEePos, initialGripperOpen) ? 'activated' : 'unchanged';
+    }
+    return 'unchanged';
+  }
+  if (dragIk.isActive()) {
+    dragIk.deactivate();
+    return 'deactivated';
+  }
+  return 'unchanged';
 }
 
 /**
@@ -114,6 +158,7 @@ export class StudioController {
   private diffSentConfirmed = false;
   private focusDiffCardOnNextRender = false;
   private diffHighlightTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastWsStatus: WsConnectionStatus = 'offline_demo';
 
   private rafId: number | null = null;
   private lastLoopMs = 0;
@@ -674,17 +719,24 @@ export class StudioController {
         this.renderSceneTree();
         this.updateProbeHint();
       },
-      onDragPerturbMove: (entityId, targetPos, deltaPos) => {
-        if (!canExecuteWriteAction(this.viewMode)) return;
+      onDragPerturbMove: (entityId, targetPos, deltaPos, meta) => {
+        const isRelease = Boolean(meta?.released);
+        // P1-2: Always allow spring release frames to reach WS so backend never stays stuck in drag state
+        if (!isRelease && !canExecuteWriteAction(this.viewMode)) return;
         this.wsClient.sendIntervention({
           action: 'drag_perturb',
           branch: this.dagStore.getActiveBranch().id,
           at_step: this.dagStore.getCurrentStep(),
           entity: entityId,
-          payload: { target_pos: targetPos, delta_pos: deltaPos, streaming: true },
+          payload: {
+            target_pos: targetPos,
+            delta_pos: deltaPos,
+            streaming: meta?.streaming ?? true,
+            released: isRelease,
+          },
         });
       },
-      onDragPerturb: (entityId, deltaPos) => {
+      onDragPerturb: (entityId, deltaPos, alreadyReleased = false) => {
         if (!canExecuteWriteAction(this.viewMode)) return;
         const distMm = (Math.hypot(deltaPos[0], deltaPos[1], deltaPos[2]) * 1000).toFixed(1);
         const branch = this.dagStore.recordPerturbation({
@@ -694,13 +746,15 @@ export class StudioController {
           title: `Displaced ${entityId} (Δd = ${distMm} mm)`,
           description: `Virtual spring-damper perturbation committed to branch.`,
         });
-        this.wsClient.sendIntervention({
-          action: 'drag_perturb',
-          branch: branch.id,
-          at_step: this.dagStore.getCurrentStep(),
-          entity: entityId,
-          payload: { delta_pos: deltaPos },
-        });
+        if (!alreadyReleased) {
+          this.wsClient.sendIntervention({
+            action: 'drag_perturb',
+            branch: branch.id,
+            at_step: this.dagStore.getCurrentStep(),
+            entity: entityId,
+            payload: { delta_pos: deltaPos, streaming: false, released: true },
+          });
+        }
         this.diffSentConfirmed = false;
         this.showToast(`Perturbed ${entityId} (Δd=${distMm}mm) · Updated ${branch.name}`, '--sem-human');
       },
@@ -753,8 +807,42 @@ export class StudioController {
   private setupSubscriptions(): void {
     this.wsClient.setListeners({
       onStatusChange: (snap) => {
+        const prevStatus = this.lastWsStatus;
+        this.lastWsStatus = snap.status;
+
+        // P1-3: Clear stale pending export & live WS session state on unplanned downgrade to offline_demo
+        if (shouldResetLiveSessionOnWsStatus(prevStatus, snap.status)) {
+          this.resetLiveSessionUiState();
+        }
+
         this.renderAuthorityBadge(snap);
         this.q<HTMLElement>('#viewportWrap').dataset.controlState = snap.controlState;
+
+        // P2-2: Sync Drag-IK lifecycle with server-initiated HUMAN_TAKEOVER transitions
+        const curFrame = this.getCurrentActiveFrame();
+        const ikSync = syncDragIkForControlState(
+          this.dragIk,
+          snap.controlState,
+          this.viewMode,
+          curFrame.eePos ?? [0.22, 0.28, 0.02],
+          curFrame.gripperOpen ?? 0.65
+        );
+        if (ikSync === 'activated') {
+          const btnPip = this.q<HTMLButtonElement>('#btnPipTakeover');
+          btnPip.classList.add('active');
+          btnPip.textContent = 'Hand Back';
+          this.q('#takeoverBannerTitle').textContent = 'HUMAN TAKEOVER ACTIVE';
+          const handBackBtn = this.q<HTMLButtonElement>('#btnHandBack');
+          handBackBtn.textContent = `Hand Back (Shift+T · ${this.handoffBlendMs}ms)`;
+          handBackBtn.style.display = 'inline-flex';
+          this.q('#takeoverIkHint').textContent = `WASDQE · Space Grip: ${Math.round((curFrame.gripperOpen ?? 0.65) * 100)}%`;
+          this.q<HTMLElement>('#pipPolicyHz').textContent = 'SHADOW · HUMAN';
+        } else if (ikSync === 'deactivated') {
+          const btnPip = this.q<HTMLButtonElement>('#btnPipTakeover');
+          btnPip.classList.remove('active');
+          btnPip.textContent = 'Takeover';
+        }
+
         if (snap.controlState === 'FAULT_ESTOP') {
           this.dragIk.deactivate();
           this.wasTakeoverHandoffPending = false;
@@ -799,6 +887,8 @@ export class StudioController {
       },
       onMessage: (msg) => {
         if (msg.type === 'timeline_sync') {
+          // P1-1: Cancel pending 600ms slider debounce before syncing server timeline
+          this.cancelPendingParamsAndResync();
           this.dagStore.syncFromServer(msg);
         } else if (msg.type === 'event_appended') {
           this.dagStore.appendExternalEvent(msg.event);
@@ -837,6 +927,33 @@ export class StudioController {
       this.viewport.applyTheme();
       this.syncThemeButtons();
     });
+  }
+
+  /**
+   * P1-1: Cancels pending 600ms slider debounce timers and resyncs slider DOM & startVal
+   * to the currently active branch before/after branch navigation or server timeline sync.
+   */
+  private cancelPendingParamsAndResync(): void {
+    this.paramPanel.cancelPendingCommits();
+    this.paramPanel.sync(
+      this.currentScene.params,
+      this.dagStore.getActiveBranch().params,
+      false
+    );
+  }
+
+  /**
+   * P1-3: Unified live WS session UI cleanup called on unplanned disconnect downgrade
+   * to `offline_demo`, manual offline switch, or before connecting to a new WS URL.
+   */
+  private resetLiveSessionUiState(): void {
+    this.exportPendingFormat = null;
+    this.liveHumanDiff = null;
+    this.latestExportResult = null;
+    this.livePoseFrame = null;
+    this.diffSentConfirmed = false;
+    this.pipController.clearDecodedFrames();
+    this.renderEventsAndDiff();
   }
 
   private resetTakeoverUiState(): void {
@@ -1123,11 +1240,14 @@ export class StudioController {
     const tag = (e.target as HTMLElement | null)?.tagName ?? '';
     if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
 
+    // P2-3: Never hijack OS/browser modifier combos (Ctrl+S, Cmd+W, Ctrl+C, Alt+...)
+    if (hasSystemShortcutModifier(e)) return;
+
     const wsSnap = this.wsClient.getSnapshot();
     const isManualTakeover = wsSnap.controlState === 'HUMAN_TAKEOVER' && this.dragIk.isActive();
 
     // Phase 3: 6-DoF Drag-IK keyboard control (WASDQE + Shift rotate + Space gripper) strictly in workspace takeover
-    if (canExecuteDragIkShortcut(this.viewMode, isManualTakeover, e.key, e.code)) {
+    if (canExecuteDragIkShortcut(this.viewMode, isManualTakeover, e.key, e.code, e)) {
       e.preventDefault();
       const cmd = this.dragIk.applyKeyboardInput({
         key: e.key,
@@ -1140,7 +1260,7 @@ export class StudioController {
     }
 
     // P1-5: Strictly guard all write/edit shortcuts in Standalone Viewer Mode
-    if (!canExecuteShortcut(this.viewMode, e.key, e.code)) return;
+    if (!canExecuteShortcut(this.viewMode, e.key, e.code, e)) return;
 
     const key = e.key.toLowerCase();
     if (e.code === 'Space') {
@@ -1239,15 +1359,19 @@ export class StudioController {
 
     // Export branch comparison dock (respects URL ?branch=)
     this.q('#expBranchMain').addEventListener('click', () => {
+      this.paramPanel.cancelPendingCommits();
       this.dagStore.selectBranch('main');
+      this.cancelPendingParamsAndResync();
     });
     this.q('#expBranchPerturb').addEventListener('click', () => {
+      this.paramPanel.cancelPendingCommits();
       const branches = this.dagStore.getState().branches;
       const preferred = this.preferredPerturbBranchId
         ? branches.find((b) => b.id === this.preferredPerturbBranchId)
         : undefined;
       const fallback = branches.find((b) => b.id !== 'main') ?? branches[0]!;
       this.dagStore.selectBranch((preferred ?? fallback).id);
+      this.cancelPendingParamsAndResync();
     });
     this.q('#expToggleGhost').addEventListener('click', () => this.toggleOverlay('ghost'));
 
@@ -1330,12 +1454,15 @@ export class StudioController {
     });
 
     this.q('#btnForkNow').addEventListener('click', () => {
+      // P1-1: Cancel pending 600ms slider debounce before manual fork
+      this.paramPanel.cancelPendingCommits();
       const forked = this.dagStore.forkBranch({
         prefix: 'fork',
         origin: 'human',
         markerKind: 'param',
         markerLabel: 'Manual Fork',
       });
+      this.cancelPendingParamsAndResync();
       this.wsClient.sendIntervention({
         action: 'fork',
         branch: forked.parent_id ?? 'main',
@@ -1346,7 +1473,10 @@ export class StudioController {
     });
 
     this.q('#btnRevertMain').addEventListener('click', () => {
+      // P1-1: Cancel pending 600ms slider debounce & resync before reverting to main
+      this.paramPanel.cancelPendingCommits();
       this.dagStore.revertToMain();
+      this.cancelPendingParamsAndResync();
       this.wsClient.sendIntervention({
         action: 'checkout',
         branch: 'main',
@@ -1446,17 +1576,14 @@ export class StudioController {
     this.q('#btnWsConnect').addEventListener('click', () => {
       const url = this.q<HTMLInputElement>('#wsUrlInput').value.trim();
       if (!url) return;
+      // P1-3: Clear stale exportPendingFormat / old server Diff & Export state before connecting
+      this.resetLiveSessionUiState();
       this.wsClient.connect(url);
       this.showToast(`Connecting to ${url}...`);
     });
     this.q('#btnWsOffline').addEventListener('click', () => {
-      this.livePoseFrame = null;
-      this.liveHumanDiff = null;
-      this.latestExportResult = null;
-      this.exportPendingFormat = null;
-      this.pipController.clearDecodedFrames();
+      this.resetLiveSessionUiState();
       this.wsClient.disconnectToOfflineDemo();
-      this.renderEventsAndDiff();
       this.showToast('Switched to Offline Demo Replay (Preview)');
     });
     this.q<HTMLInputElement>('#wsBlendSlider').addEventListener('input', (e) => {
@@ -1464,6 +1591,8 @@ export class StudioController {
       this.handoffBlendMs = clampHandoffBlendMs(raw);
       this.q('#wsBlendLabel').textContent = `${this.handoffBlendMs}ms`;
       this.q('#btnHandBack').textContent = `Hand Back (Shift+T · ${this.handoffBlendMs}ms)`;
+      // P2-4: Keep simulated handoff demo button text synchronized with blend ms slider
+      this.q('#btnSimulateHandoff').textContent = `⇄ Demo ${this.handoffBlendMs}ms Blend (Preview)`;
     });
     this.q('#btnSimulateHandoff').addEventListener('click', () => {
       // P1-3: Never spoof 'native' offline; explicitly run a simulated preview blend
@@ -1775,8 +1904,11 @@ export class StudioController {
         diffBtn.textContent = 'Diff';
         diffBtn.addEventListener('click', (e) => {
           e.stopPropagation();
+          // P1-1: Cancel pending 600ms slider debounce before switching branch
+          this.paramPanel.cancelPendingCommits();
           this.dagStore.selectBranch(br.id);
           this.dagStore.setCompareBranch('main');
+          this.cancelPendingParamsAndResync();
           this.overlays.ghost = true;
           this.viewport.setOverlays(this.overlays);
           this.syncOverlayButtons();
@@ -1787,7 +1919,10 @@ export class StudioController {
       }
 
       row.addEventListener('click', () => {
+        // P1-1: Cancel pending 600ms slider debounce before switching branch
+        this.paramPanel.cancelPendingCommits();
         this.dagStore.selectBranch(br.id);
+        this.cancelPendingParamsAndResync();
         this.wsClient.sendIntervention({
           action: 'checkout',
           branch: br.id,

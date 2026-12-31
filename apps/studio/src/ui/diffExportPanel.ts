@@ -80,8 +80,11 @@ export function buildInterventionDiffExportCard(
   const headLabel = doc.createElement('span');
   headLabel.className = 'micro-label';
   headLabel.style.color = `var(${origin === 'agent' ? '--sem-agent' : '--sem-human'})`;
+  headLabel.dataset.testid = 'diff-header-label';
   headLabel.textContent = input.liveHumanDiff
-    ? 'Intervention Diff · Live WS'
+    ? input.isLiveConnected
+      ? 'Intervention Diff · Live WS'
+      : 'Intervention Diff · Preview'
     : 'Intervention Diff · vs main';
 
   const outcome = doc.createElement('span');

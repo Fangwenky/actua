@@ -10,6 +10,7 @@ import {
   escapeHtml,
   formatProvenanceLabel,
   formatSafeTime,
+  hasSystemShortcutModifier,
   sanitizeEventCategory,
   sanitizeOrigin,
 } from '../src/ui/sanitize';
@@ -292,6 +293,88 @@ describe('P1-1 & M3: ParamSliderPanel In-Place Updates & 600ms Debounced Transac
       vi.useRealTimers();
     }
   });
+
+  it('P1-1: cancels pending 600ms slider debounce on revertToMain, branch switch, forkBranch, and timeline_sync with zero ghost commits or main re-forks', () => {
+    vi.useFakeTimers();
+    try {
+      const doc = new MockDocument();
+      const container = doc.createElement('div');
+      const store = new TimelineDAGStore(SCENE_A_INCLINED_PLANE);
+      const commits: Array<{ key: string; from: number; to: number }> = [];
+
+      const panel = new ParamSliderPanel(container as unknown as HTMLElement, {
+        onPreview: (key, val) => store.updateParamPreview(key, val),
+        onCommit: (key, from, to) => {
+          commits.push({ key, from, to });
+          store.commitParamChange(key, from, to);
+        },
+        onReset: (key, cur, defVal) => store.commitParamChange(key, cur, defVal),
+      });
+
+      store.subscribe(() => {
+        panel.sync(SCENE_A_INCLINED_PLANE.params, store.getActiveBranch().params, false);
+      });
+      panel.sync(SCENE_A_INCLINED_PLANE.params, store.getActiveBranch().params, true);
+
+      const triggerPendingEdit = (nextVal: string) => {
+        const input = container.findInput('friction')!;
+        input.dispatch('pointerdown');
+        input.value = nextVal;
+        input.dispatch('input');
+        input.dispatch('pointerup');
+        input.dispatch('change');
+        expect(panel.hasPendingCommits()).toBe(true);
+      };
+
+      // 1. Revert to main before 600ms elapses -> zero ghost commit, stays on main, slider resets to 0.25
+      triggerPendingEdit('0.70');
+      panel.cancelPendingCommits();
+      store.revertToMain();
+      panel.sync(SCENE_A_INCLINED_PLANE.params, store.getActiveBranch().params, false);
+      vi.advanceTimersByTime(1000);
+      expect(commits).toEqual([]);
+      expect(store.getActiveBranch().id).toBe('main');
+      expect(container.findInput('friction')?.value).toBe('0.25');
+
+      // 2. Branch switch before 600ms elapses -> zero ghost commit to target branch
+      triggerPendingEdit('0.64');
+      panel.cancelPendingCommits();
+      store.selectBranch('b_agent_sweep');
+      panel.sync(SCENE_A_INCLINED_PLANE.params, store.getActiveBranch().params, false);
+      vi.advanceTimersByTime(1000);
+      expect(commits).toEqual([]);
+      expect(store.getActiveBranch().id).toBe('b_agent_sweep');
+      expect(container.findInput('friction')?.value).toBe('0.36');
+
+      // 3. Manual fork before 600ms elapses -> zero ghost commit onto new fork
+      triggerPendingEdit('0.58');
+      panel.cancelPendingCommits();
+      const forked = store.forkBranch({ prefix: 'manual', origin: 'human' });
+      panel.sync(SCENE_A_INCLINED_PLANE.params, store.getActiveBranch().params, false);
+      vi.advanceTimersByTime(1000);
+      expect(commits).toEqual([]);
+      expect(store.getActiveBranch().id).toBe(forked.id);
+
+      // 4. Server timeline_sync before 600ms elapses -> zero ghost commit
+      triggerPendingEdit('0.12');
+      panel.cancelPendingCommits();
+      store.syncFromServer({
+        active_branch_id: 'main',
+        compare_branch_id: null,
+        branches: SCENE_A_INCLINED_PLANE.initialBranches,
+        events: SCENE_A_INCLINED_PLANE.initialEvents,
+      });
+      panel.sync(SCENE_A_INCLINED_PLANE.params, store.getActiveBranch().params, false);
+      vi.advanceTimersByTime(1000);
+      expect(commits).toEqual([]);
+      expect(store.getActiveBranch().id).toBe('main');
+      expect(container.findInput('friction')?.value).toBe('0.25');
+
+      panel.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe('P1-2 & M2: Responsive Workspace Viewport Net Area >= 60%', () => {
@@ -336,6 +419,19 @@ describe('P1-5 & M3: Standalone Viewer Read-Only Shortcut & Write Guard', () => 
     // Allowed in full workspace mode
     expect(canExecuteShortcut('workspace', 't', 'KeyT')).toBe(true);
     expect(canExecuteShortcut('workspace', 'o', 'KeyO')).toBe(true);
+
+    // P2-3: Never hijack OS/browser modifier shortcuts (Ctrl+S, Cmd+W, Ctrl+C, Alt+T, Ctrl+Space)
+    expect(hasSystemShortcutModifier({ ctrlKey: true })).toBe(true);
+    expect(hasSystemShortcutModifier({ metaKey: true })).toBe(true);
+    expect(hasSystemShortcutModifier({ altKey: true })).toBe(true);
+    expect(hasSystemShortcutModifier({})).toBe(false);
+
+    expect(canExecuteDragIkShortcut('workspace', true, 's', 'KeyS', { ctrlKey: true })).toBe(false);
+    expect(canExecuteDragIkShortcut('workspace', true, 'w', 'KeyW', { metaKey: true })).toBe(false);
+    expect(canExecuteDragIkShortcut('workspace', true, ' ', 'Space', { ctrlKey: true })).toBe(false);
+    expect(canExecuteShortcut('workspace', 'c', 'KeyC', { ctrlKey: true })).toBe(false);
+    expect(canExecuteShortcut('workspace', 't', 'KeyT', { altKey: true })).toBe(false);
+    expect(canExecuteShortcut('workspace', 'r', 'KeyR', { metaKey: true })).toBe(false);
   });
 });
 

@@ -15,13 +15,119 @@ export interface PhysicsOverlayFlags {
   ghost: boolean;
 }
 
+export interface DragPerturbStreamMeta {
+  streaming: boolean;
+  released: boolean;
+}
+
 export interface ViewportCallbacks {
   onSelectEntity: (entityId: string) => void;
-  onDragPerturb: (entityId: string, deltaPos: Vec3) => void;
-  onDragPerturbMove?: (entityId: string, targetPos: Vec3, deltaPos: Vec3) => void;
+  onDragPerturb: (entityId: string, deltaPos: Vec3, alreadyReleased?: boolean) => void;
+  onDragPerturbMove?: (
+    entityId: string,
+    targetPos: Vec3,
+    deltaPos: Vec3,
+    meta?: DragPerturbStreamMeta
+  ) => void;
   onImpulsePerturb: (entityId: string, impulseNs: Vec3) => void;
   onDragIkGizmoTarget?: (targetPos: Vec3, deltaEuler?: Vec3) => void;
   onInteractionStateChange?: (dragging: boolean, mode: 'drag' | 'force' | 'drag_ik' | null) => void;
+}
+
+export interface DragTerminationResult {
+  shouldEmitRelease: boolean;
+  shouldCommitTimeline: boolean;
+  targetPos: Vec3;
+  deltaPos: Vec3;
+}
+
+/**
+ * P1-2 pure decision helper for finishing/cancelling a drag or impulse interaction:
+ * - Whenever `hasStreamed === true` during a virtual spring drag, ALWAYS emits a release
+ *   frame (`streaming: false, released: true`) even if dragged back to origin (`dist <= 0.035`),
+ *   cancelled via `pointercancel`, or interrupted by scene reload.
+ * - `dist > 0.035 && !cancelled` strictly gates timeline branch/event recording.
+ */
+export function evaluateDragTermination(params: {
+  mode: 'drag' | 'force';
+  hasStreamed: boolean;
+  cancelled: boolean;
+  entityStartPos: Vec3;
+  startWorld: Vec3;
+  currentWorld: Vec3;
+  minCommitDist?: number;
+}): DragTerminationResult {
+  const minDist = params.minCommitDist ?? 0.035;
+  const dx = params.currentWorld[0] - params.startWorld[0];
+  const dy = params.currentWorld[1] - params.startWorld[1];
+  const dz = params.currentWorld[2] - params.startWorld[2];
+  const dist = Math.hypot(dx, dy, dz);
+
+  const deltaPos: Vec3 = [
+    Number(dx.toFixed(4)),
+    Number(dy.toFixed(4)),
+    Number(dz.toFixed(4)),
+  ];
+  const targetPos: Vec3 = [
+    Number((params.entityStartPos[0] + dx).toFixed(4)),
+    Number((params.entityStartPos[1] + dy).toFixed(4)),
+    Number((params.entityStartPos[2] + dz).toFixed(4)),
+  ];
+
+  return {
+    shouldEmitRelease: params.mode === 'drag' && params.hasStreamed,
+    shouldCommitTimeline: !params.cancelled && dist > minDist,
+    targetPos,
+    deltaPos,
+  };
+}
+
+export interface PointerReleaseBindingTarget {
+  addEventListener: (
+    type: string,
+    listener: (ev: unknown) => void,
+    options?: { signal?: AbortSignal }
+  ) => void;
+}
+
+export interface PointerCaptureTarget {
+  setPointerCapture?: (pointerId: number) => void;
+  releasePointerCapture?: (pointerId: number) => void;
+}
+
+export function safeSetPointerCapture(target: PointerCaptureTarget | null | undefined, pointerId: number): void {
+  if (!target || typeof target.setPointerCapture !== 'function' || !Number.isFinite(pointerId)) return;
+  try {
+    target.setPointerCapture(pointerId);
+  } catch {
+    // Ignore synthetic or non-capturable pointer IDs
+  }
+}
+
+export function safeReleasePointerCapture(
+  target: PointerCaptureTarget | null | undefined,
+  pointerId: number | null
+): void {
+  if (!target || pointerId === null || typeof target.releasePointerCapture !== 'function') return;
+  try {
+    target.releasePointerCapture(pointerId);
+  } catch {
+    // Ignore already-released pointer captures
+  }
+}
+
+/**
+ * Binds `pointerup` and `pointercancel` to `window` (or a supplied target) with AbortSignal
+ * cleanup so releasing the pointer outside the canvas never leaves controls or drag state stuck.
+ */
+export function bindWindowPointerReleaseListeners(
+  target: PointerReleaseBindingTarget | null | undefined,
+  onRelease: (cancelled: boolean) => void,
+  signal: AbortSignal
+): void {
+  if (!target) return;
+  target.addEventListener('pointerup', () => onRelease(false), { signal });
+  target.addEventListener('pointercancel', () => onRelease(true), { signal });
 }
 
 /**
@@ -289,6 +395,7 @@ export class ThreeViewport {
   private dragIkRingY: THREE.Mesh | null = null;
   private dragIkRingZ: THREE.Mesh | null = null;
   private dragIkCoreMesh: THREE.Mesh | null = null;
+  private dragIkLiftHandle: THREE.Mesh | null = null;
   private shadowOrbMesh: THREE.Mesh | null = null;
   private shadowGripperLeft: THREE.Mesh | null = null;
   private shadowGripperRight: THREE.Mesh | null = null;
@@ -308,6 +415,8 @@ export class ThreeViewport {
     currentWorld: THREE.Vector3;
     entityStartPos: THREE.Vector3;
     lastEmitMs: number;
+    hasStreamed: boolean;
+    pointerId: number | null;
   } | null = null;
   private dragIkState: {
     part: 'translate_xz' | 'translate_y' | 'rot_x' | 'rot_y' | 'rot_z';
@@ -315,6 +424,7 @@ export class ThreeViewport {
     startEePos: THREE.Vector3;
     lastClientX: number;
     lastClientY: number;
+    pointerId: number | null;
   } | null = null;
   private dragHelperLine: THREE.Line | null = null;
   private dragAnchorMesh: THREE.Mesh | null = null;
@@ -607,7 +717,7 @@ export class ThreeViewport {
     this.dragIkGroup.add(this.dragIkCoreMesh);
 
     // Vertical Y-lift stem handle
-    const liftHandle = new THREE.Mesh(
+    this.dragIkLiftHandle = new THREE.Mesh(
       new THREE.ConeGeometry(0.018, 0.055, 12),
       new THREE.MeshBasicMaterial({
         color: axisYColor,
@@ -616,9 +726,9 @@ export class ThreeViewport {
         depthTest: false,
       })
     );
-    liftHandle.position.set(0, 0.115, 0);
-    liftHandle.userData.dragIkPart = 'translate_y';
-    this.dragIkGroup.add(liftHandle);
+    this.dragIkLiftHandle.position.set(0, 0.115, 0);
+    this.dragIkLiftHandle.userData.dragIkPart = 'translate_y';
+    this.dragIkGroup.add(this.dragIkLiftHandle);
 
     // 3 orthogonal rotation / orientation rings (X, Y, Z)
     const ringGeoX = new THREE.TorusGeometry(0.095, 0.0055, 10, 36);
@@ -686,6 +796,10 @@ export class ThreeViewport {
   }
 
   loadScene(sceneDef: SceneDefinition, slopeDeg = 25): void {
+    // P2-4: Cancel any active drag / Drag-IK interaction and restore OrbitControls on scene switch
+    this.finishActivePointerInteraction(true);
+    if (this.controls) this.controls.enabled = true;
+
     this.currentScene = sceneDef;
     this.currentSlopeDeg = slopeDeg;
     this.hiddenEntities.clear();
@@ -802,6 +916,9 @@ export class ThreeViewport {
     }
     if (this.dragIkRingY) {
       (this.dragIkRingY.material as THREE.MeshBasicMaterial).color.set(readCssToken('--axis-y', '#3FB950'));
+    }
+    if (this.dragIkLiftHandle) {
+      (this.dragIkLiftHandle.material as THREE.MeshBasicMaterial).color.set(readCssToken('--axis-y', '#3FB950'));
     }
     if (this.dragIkRingZ) {
       (this.dragIkRingZ.material as THREE.MeshBasicMaterial).color.set(readCssToken('--axis-z', '#539BF5'));
@@ -1340,7 +1457,9 @@ export class ThreeViewport {
               startEePos: eeStart,
               lastClientX: e.clientX,
               lastClientY: e.clientY,
+              pointerId: e.pointerId,
             };
+            safeSetPointerCapture(dom, e.pointerId);
             if (this.controls) this.controls.enabled = false;
             this.host.classList.add('dragging');
             this.callbacks.onInteractionStateChange?.(true, 'drag_ik');
@@ -1374,7 +1493,10 @@ export class ThreeViewport {
           currentWorld: picked.point.clone(),
           entityStartPos,
           lastEmitMs: 0,
+          hasStreamed: false,
+          pointerId: e.pointerId,
         };
+        safeSetPointerCapture(dom, e.pointerId);
         if (this.controls) this.controls.enabled = false;
         this.host.classList.add('dragging');
         this.callbacks.onInteractionStateChange?.(true, mode);
@@ -1443,11 +1565,17 @@ export class ThreeViewport {
                   Number((this.dragState.entityStartPos.y + delta.y).toFixed(4)),
                   Number((this.dragState.entityStartPos.z + delta.z).toFixed(4)),
                 ];
-                this.callbacks.onDragPerturbMove(this.dragState.entityId, targetPos, [
-                  Number(delta.x.toFixed(4)),
-                  Number(delta.y.toFixed(4)),
-                  Number(delta.z.toFixed(4)),
-                ]);
+                this.dragState.hasStreamed = true;
+                this.callbacks.onDragPerturbMove(
+                  this.dragState.entityId,
+                  targetPos,
+                  [
+                    Number(delta.x.toFixed(4)),
+                    Number(delta.y.toFixed(4)),
+                    Number(delta.z.toFixed(4)),
+                  ],
+                  { streaming: true, released: false }
+                );
               }
             }
           }
@@ -1464,48 +1592,80 @@ export class ThreeViewport {
       { signal }
     );
 
-    const finishDrag = () => {
-      if (this.dragIkState) {
-        this.dragIkState = null;
-        if (this.impulseHudEl) this.impulseHudEl.classList.remove('visible');
-        if (this.controls) this.controls.enabled = true;
-        this.host.classList.remove('dragging');
-        this.callbacks.onInteractionStateChange?.(false, null);
-        return;
-      }
+    // P1-2: Bind pointerup & pointercancel on window (with AbortSignal cleanup)
+    // so releasing outside the canvas always restores OrbitControls and sends spring release.
+    const releaseTarget: PointerReleaseBindingTarget =
+      typeof window !== 'undefined' ? (window as unknown as PointerReleaseBindingTarget) : dom;
+    bindWindowPointerReleaseListeners(
+      releaseTarget,
+      (cancelled) => this.finishActivePointerInteraction(cancelled),
+      signal
+    );
+  }
 
-      if (!this.dragState) return;
-      const { mode, entityId, startWorld, currentWorld } = this.dragState;
-      const delta = new THREE.Vector3().subVectors(currentWorld, startWorld);
-      const dist = delta.length();
+  private finishActivePointerInteraction(cancelled = false): void {
+    const dom = this.renderer?.domElement;
 
-      this.clearInteractionGizmo();
-      this.dragState = null;
+    if (this.dragIkState) {
+      const pointerId = this.dragIkState.pointerId;
+      this.dragIkState = null;
+      safeReleasePointerCapture(dom, pointerId);
+      if (this.impulseHudEl) this.impulseHudEl.classList.remove('visible');
       if (this.controls) this.controls.enabled = true;
       this.host.classList.remove('dragging');
       this.callbacks.onInteractionStateChange?.(false, null);
+      return;
+    }
 
-      if (dist > 0.035) {
-        if (mode === 'force') {
-          const impulseScale = 2.6;
-          this.spawnPulseRing(startWorld);
-          this.callbacks.onImpulsePerturb(entityId, [
-            Number((delta.x * impulseScale).toFixed(3)),
-            Number((delta.y * impulseScale).toFixed(3)),
-            Number((delta.z * impulseScale).toFixed(3)),
-          ]);
-        } else {
-          this.callbacks.onDragPerturb(entityId, [
-            Number(delta.x.toFixed(3)),
-            Number(delta.y.toFixed(3)),
-            Number(delta.z.toFixed(3)),
-          ]);
-        }
+    if (!this.dragState) return;
+    const { mode, entityId, startWorld, currentWorld, entityStartPos, hasStreamed, pointerId } =
+      this.dragState;
+
+    this.clearInteractionGizmo();
+    this.dragState = null;
+    safeReleasePointerCapture(dom, pointerId);
+    if (this.controls) this.controls.enabled = true;
+    this.host.classList.remove('dragging');
+    this.callbacks.onInteractionStateChange?.(false, null);
+
+    const outcome = evaluateDragTermination({
+      mode,
+      hasStreamed,
+      cancelled,
+      entityStartPos: [entityStartPos.x, entityStartPos.y, entityStartPos.z],
+      startWorld: [startWorld.x, startWorld.y, startWorld.z],
+      currentWorld: [currentWorld.x, currentWorld.y, currentWorld.z],
+    });
+
+    // P1-2: Always send spring release frame whenever streaming occurred, even if dist <= 0.035 or cancelled
+    if (outcome.shouldEmitRelease) {
+      this.callbacks.onDragPerturbMove?.(entityId, outcome.targetPos, outcome.deltaPos, {
+        streaming: false,
+        released: true,
+      });
+    }
+
+    if (outcome.shouldCommitTimeline) {
+      if (mode === 'force') {
+        const impulseScale = 2.6;
+        this.spawnPulseRing(startWorld);
+        this.callbacks.onImpulsePerturb(entityId, [
+          Number((outcome.deltaPos[0] * impulseScale).toFixed(3)),
+          Number((outcome.deltaPos[1] * impulseScale).toFixed(3)),
+          Number((outcome.deltaPos[2] * impulseScale).toFixed(3)),
+        ]);
+      } else {
+        this.callbacks.onDragPerturb(
+          entityId,
+          [
+            Number(outcome.deltaPos[0].toFixed(3)),
+            Number(outcome.deltaPos[1].toFixed(3)),
+            Number(outcome.deltaPos[2].toFixed(3)),
+          ],
+          outcome.shouldEmitRelease
+        );
       }
-    };
-
-    dom.addEventListener('pointerup', finishDrag, { signal });
-    dom.addEventListener('pointercancel', finishDrag, { signal });
+    }
   }
 
   private showDragIkHud(e: PointerEvent, pos: Vec3, modeLabel: string): void {
@@ -1651,6 +1811,7 @@ export class ThreeViewport {
   }
 
   dispose(): void {
+    this.finishActivePointerInteraction(true);
     this.pointerAbort.abort();
     this.clearInteractionGizmo();
     this.disposePulseRing();
