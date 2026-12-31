@@ -17,8 +17,8 @@ use crate::protocol::{
 use actua_kernel::{
     blend_handoff_action, canonical_pair, compute_embodied_metrics, compute_spring_damper_force,
     evaluate_goal_expression, validate_and_normalize_quat, GoalEvalContext, HandoffBlendCurve,
-    SceneSpec, SimKernel, SimStateBlob, SpringDamperParams, DEFAULT_SPRING_KD, DEFAULT_SPRING_KP,
-    DEFAULT_SPRING_MAX_FORCE_N,
+    Perturbation, SceneSpec, SimKernel, SimStateBlob, SpringDamperParams, DEFAULT_SPRING_KD,
+    DEFAULT_SPRING_KP, DEFAULT_SPRING_MAX_FORCE_N,
 };
 use actua_mj::{DragIkConfig, DragIkTarget, MuJoCoKernel};
 use actua_render::{RgbdCamera, RgbdRenderer};
@@ -1581,6 +1581,38 @@ impl StudioSession {
                         .map(|e| e.name.clone())
                         .unwrap_or_default()
                 });
+                let released = payload
+                    .as_ref()
+                    .and_then(|v| v.get("released"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if action == ClientInterveneAction::DragPerturb && released {
+                    if let Some(k) = self.kernels.get_mut(&active) {
+                        if let Some(bh) = k.resolve_body(&ent) {
+                            let _ = k.apply_perturbation(&Perturbation::ClearWrench { body: bh });
+                        }
+                    }
+                    self.store.clear_active_spring_drag(&active, &ent);
+                    self.perturbation_clear_step = None;
+                    self.perturbation_settle_deadline = None;
+                    if self.arbiter == ArbiterState::PolicyUnderPerturbation {
+                        if let Ok((prev, new_state)) =
+                            self.transition_arbiter(ArbiterState::PolicyAutonomous, false)
+                        {
+                            out.push(ServerToClientMessage::ControlStateChange {
+                                prev_state: prev,
+                                new_state,
+                                sim_step: self.current_step(),
+                                reset_action_chunk: false,
+                                blend_duration_ms: 0,
+                                reason: Some("drag_perturb_released".to_string()),
+                            });
+                        }
+                    }
+                    out.push(self.build_pose_frame());
+                    return out;
+                }
+
                 let head_step = match self.ensure_kernel_at_head(&active) {
                     Ok(s) => s,
                     Err(_) => return out,
@@ -1599,12 +1631,14 @@ impl StudioSession {
                 // or `delta_pos` (never teleports!). Rejects non-finite inputs cleanly.
                 let explicit_target_pos = extract_vec3(payload.as_ref(), "target_pos");
                 let explicit_delta_pos = extract_vec3(payload.as_ref(), "delta_pos");
-                let explicit_force = extract_vec3(payload.as_ref(), "force")
-                    .or_else(|| extract_vec3(payload.as_ref(), "impulse_ns"));
+                let explicit_force = extract_vec3(payload.as_ref(), "force");
+                let explicit_impulse_ns = extract_vec3(payload.as_ref(), "impulse_ns");
 
                 let use_spring_drag = action == ClientInterveneAction::DragPerturb
                     && (explicit_target_pos.is_some()
-                        || (explicit_delta_pos.is_some() && explicit_force.is_none()));
+                        || (explicit_delta_pos.is_some()
+                            && explicit_force.is_none()
+                            && explicit_impulse_ns.is_none()));
 
                 let (ev_payload, effective_force, description) = if use_spring_drag {
                     let target_pos = if let Some(tp) = explicit_target_pos {
@@ -1655,13 +1689,22 @@ impl StudioSession {
                         desc,
                     )
                 } else {
-                    let force = explicit_force.unwrap_or([2.0, 0.0, 0.0]);
+                    let dt_s = (self.dt_ns as f64) * 1e-9;
+                    let dur_s = (dt_s * (duration_steps as f64)).max(1e-6);
+                    let force = if let Some(f) = explicit_force {
+                        f
+                    } else if let Some(imp) = explicit_impulse_ns {
+                        // Convert requested physical impulse J (N*s) into equivalent force F = J / (duration_steps * dt_s) (N).
+                        [imp[0] / dur_s, imp[1] / dur_s, imp[2] / dur_s]
+                    } else {
+                        [2.0, 0.0, 0.0]
+                    };
                     if !force.iter().all(|c| c.is_finite()) {
                         return out;
                     }
                     let desc = format!(
-                        "Wrench [{:.2}, {:.2}, {:.2}] N applied at step {head_step}.",
-                        force[0], force[1], force[2]
+                        "Wrench [{:.2}, {:.2}, {:.2}] N applied over {} steps at step {head_step}.",
+                        force[0], force[1], force[2], duration_steps
                     );
                     (
                         InterventionPayload::ApplyWrench {
@@ -2365,18 +2408,40 @@ fn resolve_sandboxed_export_path(root: &Path, raw_out: &str) -> Result<PathBuf, 
         canon_root.join(p)
     };
 
-    // Walk up to deepest existing ancestor and canonicalize to defeat symlink escapes
+    // Walk up to the deepest existing node (including dangling symlinks via `symlink_metadata`)
+    // and canonicalize so neither live symlinks nor dangling symlinks can escape `--root`.
     let mut existing = candidate.clone();
     let mut tail = Vec::new();
-    while !existing.exists() {
-        let Some(name) = existing.file_name() else {
-            return Err(format!("export path '{raw_out}' has no valid ancestor"));
-        };
-        tail.push(name.to_os_string());
-        let Some(parent) = existing.parent() else {
-            return Err(format!("export path '{raw_out}' has no valid parent"));
-        };
-        existing = parent.to_path_buf();
+    loop {
+        match fs::symlink_metadata(&existing) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    let target = fs::canonicalize(&existing).map_err(|_| {
+                        format!(
+                            "export path '{raw_out}' traverses a dangling symlink '{}'",
+                            existing.display()
+                        )
+                    })?;
+                    if !target.starts_with(&canon_root) {
+                        return Err(format!(
+                            "export path '{raw_out}' traverses a symlink escaping sandbox '{}'",
+                            canon_root.display()
+                        ));
+                    }
+                }
+                break;
+            }
+            Err(_) => {
+                let Some(name) = existing.file_name() else {
+                    return Err(format!("export path '{raw_out}' has no valid ancestor"));
+                };
+                tail.push(name.to_os_string());
+                let Some(parent) = existing.parent() else {
+                    return Err(format!("export path '{raw_out}' has no valid parent"));
+                };
+                existing = parent.to_path_buf();
+            }
+        }
     }
     let mut resolved = fs::canonicalize(&existing)
         .map_err(|e| format!("cannot canonicalize export parent: {e}"))?;
@@ -2388,6 +2453,14 @@ fn resolve_sandboxed_export_path(root: &Path, raw_out: &str) -> Result<PathBuf, 
     }
     for part in tail.into_iter().rev() {
         resolved.push(part);
+        if let Ok(meta) = fs::symlink_metadata(&resolved) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "export path '{raw_out}' traverses a symlink '{}'",
+                    resolved.display()
+                ));
+            }
+        }
     }
     if !resolved.starts_with(&canon_root) {
         return Err(format!(
@@ -2396,4 +2469,41 @@ fn resolve_sandboxed_export_path(root: &Path, raw_out: &str) -> Result<PathBuf, 
         ));
     }
     Ok(resolved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_sandboxed_export_path_rejects_dangling_symlink_escape() {
+        use std::os::unix::fs::symlink;
+
+        let root =
+            std::env::temp_dir().join(format!("actua-export-dangling-root-{}", std::process::id()));
+        let outside =
+            std::env::temp_dir().join(format!("actua_outside_escape_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_file(&outside);
+        fs::create_dir_all(&root).unwrap();
+
+        let dangling = root.join("dangling_escape.actuabundle");
+        symlink(&outside, &dangling).unwrap();
+        assert!(!outside.exists(), "outside target must start non-existent");
+
+        let err = resolve_sandboxed_export_path(&root, "dangling_escape.actuabundle")
+            .expect_err("dangling symlink pointing outside --root must be rejected");
+        assert!(
+            err.contains("dangling symlink") || err.contains("symlink"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !outside.exists(),
+            "outside target must never be created when rejecting dangling symlink"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_file(&outside);
+    }
 }

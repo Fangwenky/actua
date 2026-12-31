@@ -127,6 +127,9 @@ impl MuJoCoKernel {
             return None;
         }
         let nv = self.nv();
+        if nv == 0 {
+            return Some((Vec::new(), Vec::new()));
+        }
         let len = nv.checked_mul(3)?;
         let mut jacp = vec![0.0f64; len];
         let mut jacr = vec![0.0f64; len];

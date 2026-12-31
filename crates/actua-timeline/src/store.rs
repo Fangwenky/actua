@@ -547,6 +547,25 @@ impl TimelineStore {
         Ok(new_node_id)
     }
 
+    /// Immediately cancel an active virtual spring-damper drag (or wrench) on `entity`
+    /// at the branch head snapshot (used when a user releases a viewport drag handle).
+    pub fn clear_active_spring_drag(&mut self, branch: &str, entity: &str) {
+        if let Some(&head_id) = self.branches.get(branch) {
+            if let Some(node) = self.nodes.get(&head_id) {
+                if let Some(snap) = self.keyframe_cache.get_mut(&(head_id, node.step)) {
+                    snap.active_spring_drags.remove(entity);
+                    snap.active_wrenches.remove(entity);
+                    if snap.active_spring_drags.is_empty()
+                        && snap.active_wrenches.is_empty()
+                        && snap.arbiter_state == ArbiterState::PolicyUnderPerturbation
+                    {
+                        snap.arbiter_state = ArbiterState::PolicyAutonomous;
+                    }
+                }
+            }
+        }
+    }
+
     /// Fork a new branch from an existing branch head (or a specific ancestor `NodeId`).
     pub fn fork_branch(
         &mut self,

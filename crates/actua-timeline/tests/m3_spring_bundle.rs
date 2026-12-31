@@ -255,3 +255,230 @@ fn m3_actuabundle_rejects_zip_slip_member_path() {
         "unexpected error: {err}"
     );
 }
+
+fn crc32_test(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xedb8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+type ZipTestEntry<'a> = (&'a [u8], &'a [u8], &'a [u8], u16, u16, u32);
+
+/// Helper to craft custom STORE ZIP archives (including adversarial headers / external_attr / mismatches).
+fn build_custom_zip(entries: &[ZipTestEntry<'_>]) -> Vec<u8> {
+    // Tuple: (local_name, central_name, data, local_method, central_method, external_attr)
+    let mut buf = Vec::new();
+    let mut offsets = Vec::new();
+
+    for &(l_name, _c_name, data, l_method, _c_method, _ext_attr) in entries {
+        offsets.push(buf.len() as u32);
+        let crc = crc32_test(data);
+        buf.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        buf.extend_from_slice(&20u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&l_method.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&crc.to_le_bytes());
+        buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(l_name.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(l_name);
+        buf.extend_from_slice(data);
+    }
+
+    let cd_offset = buf.len() as u32;
+    for (i, &(_l_name, c_name, data, _l_method, c_method, ext_attr)) in entries.iter().enumerate() {
+        let crc = crc32_test(data);
+        buf.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        buf.extend_from_slice(&((3u16 << 8) | 20u16).to_le_bytes()); // UNIX made-by
+        buf.extend_from_slice(&20u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&c_method.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&crc.to_le_bytes());
+        buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(c_name.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&ext_attr.to_le_bytes());
+        buf.extend_from_slice(&offsets[i].to_le_bytes());
+        buf.extend_from_slice(c_name);
+    }
+    let cd_size = (buf.len() as u32) - cd_offset;
+
+    buf.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    buf.extend_from_slice(&cd_size.to_le_bytes());
+    buf.extend_from_slice(&cd_offset.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf
+}
+
+#[test]
+fn p1_1_actuabundle_rejects_unix_symlink_non_regular_duplicate_mismatch_smuggled_colon_and_oversized(
+) {
+    use actua_timeline::{validate_bundle_asset_rel_path, BundleError, MAX_ACTUABUNDLE_BYTES};
+    use sha2::{Digest, Sha256};
+
+    // 1. UNIX symlink external_attr (0o120777 << 16) -> rejected
+    let symlink_zip = build_custom_zip(&[(
+        b"vfs/link.obj",
+        b"vfs/link.obj",
+        b"/etc/passwd",
+        0,
+        0,
+        0o120_777u32 << 16,
+    )]);
+    let err = ActuaBundle::from_bytes(&symlink_zip).expect_err("UNIX symlink entry must fail");
+    assert!(
+        err.to_string().contains("non-regular UNIX ZIP entry"),
+        "unexpected symlink error: {err}"
+    );
+
+    // 2. Duplicate member names -> rejected
+    let dup_zip = build_custom_zip(&[
+        (b"scene.actua", b"scene.actua", b"world {}", 0, 0, 0),
+        (b"scene.actua", b"scene.actua", b"world {}", 0, 0, 0),
+    ]);
+    let err = ActuaBundle::from_bytes(&dup_zip).expect_err("duplicate member must fail");
+    assert!(
+        err.to_string().contains("duplicate ZIP member"),
+        "unexpected duplicate error: {err}"
+    );
+
+    // 3a. Local/central filename mismatch -> rejected
+    let name_mismatch_zip =
+        build_custom_zip(&[(b"vfs/local.obj", b"vfs/central.obj", b"v 0 0 0\n", 0, 0, 0)]);
+    let err = ActuaBundle::from_bytes(&name_mismatch_zip).expect_err("local/central name mismatch");
+    assert!(
+        err.to_string().contains("local/central filename mismatch"),
+        "unexpected filename mismatch error: {err}"
+    );
+
+    // 3b. Local/central compression method mismatch -> rejected
+    let method_mismatch_zip = build_custom_zip(&[(
+        b"scene.actua",
+        b"scene.actua",
+        b"world {}",
+        8, // DEFLATE in local header
+        0, // STORE in central directory
+        0,
+    )]);
+    let err =
+        ActuaBundle::from_bytes(&method_mismatch_zip).expect_err("local/central method mismatch");
+    assert!(
+        err.to_string().contains("local/central method mismatch"),
+        "unexpected method mismatch error: {err}"
+    );
+
+    // 4. Unsigned smuggled extra archive member omitted from manifest.json["files"] -> rejected
+    let scene_bytes = b"world { dt: 2ms, seed: 1 }".as_slice();
+    let iv_bytes = br#"{"schema_version":1,"events":[],"raw_events":[]}"#.as_slice();
+    let act_bytes = br#"{"schema_version":1,"control_period_steps":10,"actions":[]}"#.as_slice();
+    let traj_bytes =
+        br#"{"schema_version":1,"state_sha256":"aa","trajectory_sha256":"bb","step_digests":[]}"#
+            .as_slice();
+    let sha = |b: &[u8]| hex::encode(Sha256::digest(b));
+    let manifest_bytes = serde_json::to_vec(&serde_json::json!({
+        "format": "actuabundle",
+        "format_version": "1.0",
+        "scene_name": "smuggle_test",
+        "seed": 1,
+        "dt_s": 0.002,
+        "control_period_steps": 10,
+        "total_sim_steps": 0,
+        "state_sha256": "aa",
+        "trajectory_sha256": "bb",
+        "platform_provenance": "linux-x86_64",
+        "files": {
+            "scene.actua": sha(scene_bytes),
+            "intervention_log.json": sha(iv_bytes),
+            "actions.json": sha(act_bytes),
+            "trajectory_hashes.json": sha(traj_bytes)
+        }
+    }))
+    .unwrap();
+    let smuggled_zip = build_custom_zip(&[
+        (b"actions.json", b"actions.json", act_bytes, 0, 0, 0),
+        (
+            b"intervention_log.json",
+            b"intervention_log.json",
+            iv_bytes,
+            0,
+            0,
+            0,
+        ),
+        (b"manifest.json", b"manifest.json", &manifest_bytes, 0, 0, 0),
+        (b"scene.actua", b"scene.actua", scene_bytes, 0, 0, 0),
+        (
+            b"trajectory_hashes.json",
+            b"trajectory_hashes.json",
+            traj_bytes,
+            0,
+            0,
+            0,
+        ),
+        (
+            b"vfs/smuggled.obj",
+            b"vfs/smuggled.obj",
+            b"v 1 2 3\n",
+            0,
+            0,
+            0,
+        ),
+    ]);
+    let err = ActuaBundle::from_bytes(&smuggled_zip)
+        .expect_err("unsigned smuggled member must be rejected");
+    assert!(
+        err.to_string().contains("unsigned extra archive member"),
+        "unexpected smuggled error: {err}"
+    );
+
+    // 5. Colon / Windows drive prefixes rejected in both validator and ZIP parser
+    for bad in ["C:/evil", "vfs/C:/evil", "assets/file:ads"] {
+        assert!(
+            validate_bundle_asset_rel_path(bad).is_err(),
+            "expected '{bad}' to be rejected"
+        );
+        let bad_zip = build_custom_zip(&[(bad.as_bytes(), bad.as_bytes(), b"x", 0, 0, 0)]);
+        assert!(
+            ActuaBundle::from_bytes(&bad_zip).is_err(),
+            "expected ZIP entry '{bad}' to be rejected"
+        );
+    }
+
+    // 6. Pre-read oversized file rejection via sparse file (zero RAM allocation)
+    let big_path = std::env::temp_dir().join(format!(
+        "actua-oversized-bundle-test-{}.actuabundle",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&big_path);
+    let f = std::fs::File::create(&big_path).unwrap();
+    f.set_len((MAX_ACTUABUNDLE_BYTES as u64) + 1).unwrap();
+    drop(f);
+    let err = ActuaBundle::load_from_path(&big_path)
+        .expect_err("oversized bundle file must fail before reading into RAM");
+    assert!(
+        matches!(err, BundleError::SizeLimitExceeded { .. }),
+        "expected SizeLimitExceeded, got {err:?}"
+    );
+    let _ = std::fs::remove_file(&big_path);
+}

@@ -2184,6 +2184,7 @@ fn cmd_export(args: &[String]) -> ExitCode {
                 "vfs_assets": bundle.vfs_assets.len(),
                 "state_sha256": bundle.state_sha256,
                 "trajectory_sha256": bundle.trajectory_sha256,
+                "step_digests": bundle.step_records,
             }))
             .unwrap()
         );

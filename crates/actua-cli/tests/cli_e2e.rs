@@ -632,6 +632,13 @@ fn cli_m3_export_actuabundle_isolated_offline_replay_and_takeover_trace() {
     let exp_json: Value = serde_json::from_slice(&exp_out.stdout).unwrap();
     assert_eq!(exp_json["ok"], true);
     assert_eq!(exp_json["interventions"], 1);
+    let exp_digests = exp_json["step_digests"]
+        .as_array()
+        .expect("actua export JSON must include non-empty step_digests");
+    assert!(
+        !exp_digests.is_empty(),
+        "actua export step_digests must not be empty"
+    );
     let expected_state_sha = exp_json["state_sha256"].as_str().unwrap().to_string();
     let expected_traj_sha = exp_json["trajectory_sha256"].as_str().unwrap().to_string();
 

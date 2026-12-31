@@ -395,6 +395,13 @@ impl ActuaBundle {
                     });
                 }
             }
+            for member_name in entries.keys() {
+                if member_name != "manifest.json" && !files_map.contains_key(member_name) {
+                    return Err(BundleError::InvalidFormat(format!(
+                        "unsigned extra archive member '{member_name}' missing from manifest.json 'files'"
+                    )));
+                }
+            }
 
             let dsl_source = String::from_utf8(entries["scene.actua"].clone()).map_err(|e| {
                 BundleError::InvalidFormat(format!("invalid UTF-8 scene.actua: {e}"))
@@ -537,9 +544,9 @@ impl ActuaBundle {
     /// Load and validate an `.actuabundle` (deterministic ZIP or legacy JSON) from disk.
     pub fn load_from_path(path: &Path) -> Result<Self, BundleError> {
         let meta = fs::metadata(path)?;
-        if meta.len() as usize > MAX_ACTUABUNDLE_BYTES {
+        if meta.len() > MAX_ACTUABUNDLE_BYTES as u64 {
             return Err(BundleError::SizeLimitExceeded {
-                actual: meta.len() as usize,
+                actual: usize::try_from(meta.len()).unwrap_or(usize::MAX),
                 limit: MAX_ACTUABUNDLE_BYTES,
             });
         }
@@ -625,6 +632,7 @@ pub fn validate_bundle_asset_rel_path(rel: &str) -> Result<(), BundleError> {
         || rel.len() > 256
         || rel.contains('\0')
         || rel.contains('\\')
+        || rel.contains(':')
         || rel.starts_with('/')
     {
         return Err(BundleError::UnsafeAssetPath(rel.to_string()));
@@ -1349,7 +1357,10 @@ fn read_validated_zip(raw: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, BundleErr
             limit: MAX_BUNDLE_VFS_FILES + 16,
         });
     }
-    if cd_offset.checked_add(cd_size).is_none_or(|end| end > eocd) {
+    let cd_end = cd_offset.checked_add(cd_size).ok_or_else(|| {
+        BundleError::InvalidFormat("ZIP central directory offset overflow".into())
+    })?;
+    if cd_end > eocd {
         return Err(BundleError::InvalidFormat(
             "corrupt ZIP central directory bounds".into(),
         ));
@@ -1360,7 +1371,10 @@ fn read_validated_zip(raw: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, BundleErr
     let mut total_uncompressed = 0usize;
 
     for _ in 0..total_entries {
-        if cursor + 46 > cd_offset + cd_size || &raw[cursor..cursor + 4] != b"PK\x01\x02" {
+        let name_start = cursor.checked_add(46).ok_or_else(|| {
+            BundleError::InvalidFormat("ZIP central directory cursor overflow".into())
+        })?;
+        if name_start > cd_end || &raw[cursor..cursor + 4] != b"PK\x01\x02" {
             return Err(BundleError::InvalidFormat(
                 "corrupt ZIP central directory entry".into(),
             ));
@@ -1374,12 +1388,20 @@ fn read_validated_zip(raw: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, BundleErr
         let name_len = u16::from_le_bytes([raw[cursor + 28], raw[cursor + 29]]) as usize;
         let extra_len = u16::from_le_bytes([raw[cursor + 30], raw[cursor + 31]]) as usize;
         let comment_len = u16::from_le_bytes([raw[cursor + 32], raw[cursor + 33]]) as usize;
+        let external_attr = u32::from_le_bytes(raw[cursor + 38..cursor + 42].try_into().unwrap());
         let local_off =
             u32::from_le_bytes(raw[cursor + 42..cursor + 46].try_into().unwrap()) as usize;
 
-        let name_start = cursor + 46;
-        let name_end = name_start + name_len;
-        if name_end + extra_len + comment_len > cd_offset + cd_size {
+        let name_end = name_start
+            .checked_add(name_len)
+            .ok_or_else(|| BundleError::InvalidFormat("ZIP entry name length overflow".into()))?;
+        let next_cursor = name_end
+            .checked_add(extra_len)
+            .and_then(|v| v.checked_add(comment_len))
+            .ok_or_else(|| {
+                BundleError::InvalidFormat("ZIP central directory entry overflow".into())
+            })?;
+        if next_cursor > cd_end {
             return Err(BundleError::InvalidFormat(
                 "ZIP central directory entry exceeds bounds".into(),
             ));
@@ -1388,6 +1410,20 @@ fn read_validated_zip(raw: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, BundleErr
             .map_err(|_| BundleError::InvalidFormat("non-UTF-8 ZIP entry name".into()))?
             .to_string();
         validate_bundle_asset_rel_path(&name)?;
+
+        // Reject UNIX symlinks (0o120000), directories, FIFOs, sockets, and device nodes.
+        let unix_ftype = (external_attr >> 16) & 0o170000;
+        if unix_ftype != 0 && unix_ftype != 0o100000 {
+            return Err(BundleError::InvalidFormat(format!(
+                "unsupported non-regular UNIX ZIP entry type 0o{unix_ftype:o} for '{name}'"
+            )));
+        }
+
+        if entries.contains_key(&name) {
+            return Err(BundleError::InvalidFormat(format!(
+                "duplicate ZIP member '{name}'"
+            )));
+        }
 
         if method != 0 {
             return Err(BundleError::InvalidFormat(format!(
@@ -1407,14 +1443,33 @@ fn read_validated_zip(raw: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, BundleErr
             });
         }
 
-        if local_off + 30 > raw.len() || &raw[local_off..local_off + 4] != b"PK\x03\x04" {
+        let local_hdr_end = local_off
+            .checked_add(30)
+            .ok_or_else(|| BundleError::InvalidFormat("ZIP local header offset overflow".into()))?;
+        if local_hdr_end > raw.len() || &raw[local_off..local_off + 4] != b"PK\x03\x04" {
             return Err(BundleError::InvalidFormat(format!(
                 "corrupt ZIP local header for '{name}'"
             )));
         }
+        let l_method = u16::from_le_bytes([raw[local_off + 8], raw[local_off + 9]]);
+        if l_method != method {
+            return Err(BundleError::InvalidFormat(format!(
+                "ZIP local/central method mismatch for '{name}': local={l_method} central={method}"
+            )));
+        }
         let l_name_len = u16::from_le_bytes([raw[local_off + 26], raw[local_off + 27]]) as usize;
         let l_extra_len = u16::from_le_bytes([raw[local_off + 28], raw[local_off + 29]]) as usize;
-        let data_start = local_off + 30 + l_name_len + l_extra_len;
+        let l_name_end = local_hdr_end
+            .checked_add(l_name_len)
+            .ok_or_else(|| BundleError::InvalidFormat("ZIP local name offset overflow".into()))?;
+        if l_name_end > raw.len() || &raw[local_hdr_end..l_name_end] != name.as_bytes() {
+            return Err(BundleError::InvalidFormat(format!(
+                "ZIP local/central filename mismatch for '{name}'"
+            )));
+        }
+        let data_start = l_name_end
+            .checked_add(l_extra_len)
+            .ok_or_else(|| BundleError::InvalidFormat("ZIP local extra offset overflow".into()))?;
         let data_end = data_start
             .checked_add(comp_size)
             .ok_or_else(|| BundleError::InvalidFormat("ZIP data offset overflow".into()))?;
@@ -1431,7 +1486,7 @@ fn read_validated_zip(raw: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, BundleErr
             )));
         }
         entries.insert(name, data);
-        cursor = name_end + extra_len + comment_len;
+        cursor = next_cursor;
     }
 
     Ok(entries)

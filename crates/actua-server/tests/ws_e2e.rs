@@ -1293,3 +1293,177 @@ async fn ws_0_3_0_spring_drag_ik_takeover_human_diff_and_sandboxed_export() {
     server.shutdown();
     let _ = std::fs::remove_dir_all(&export_dir);
 }
+
+#[tokio::test]
+async fn p2_1_drag_perturb_released_clears_without_extra_steps_and_apply_impulse_converts_ns_to_newtons(
+) {
+    let dsl = r#"
+world { gravity: -9.81 m/s^2, dt: 2ms, seed: 42 }
+floor = plane() | mat("concrete")
+box_a = box(0.2m, 0.2m, 0.2m) | mass(1.0 kg) | mat("wood") | on(floor.top, at=(0, 0))
+"#;
+    let scene = compile_dsl(dsl, &CompileOptions::default()).unwrap();
+    let session =
+        StudioSession::from_scene("p2_1_test", "P2-1 Test", dsl.to_string(), scene).unwrap();
+    let server = spawn_server("127.0.0.1:0", session).await.unwrap();
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(server.ws_url())
+        .await
+        .unwrap();
+    ws.send(Message::Text(
+        serde_json::to_string(&ClientToServerMessage::ClientHello {
+            client_id: "p2_1_test".into(),
+            protocol_ver: "0.3.0".into(),
+            capabilities: ClientCapabilities {
+                supports_handoff_blending: true,
+                default_handoff_blend_ms: 200,
+                supports_human_perturb: true,
+                supports_drag_ik: Some(true),
+                supports_dataset_export: Some(true),
+            },
+        })
+        .unwrap(),
+    ))
+    .await
+    .unwrap();
+    let _ = recv_msg(&mut ws).await; // server_hello
+    let _ = recv_msg(&mut ws).await; // scene_init
+    let _ = recv_msg(&mut ws).await; // timeline_sync
+    let _ = recv_msg(&mut ws).await; // pose_frame
+
+    // 1. Start a DragPerturb -> enters POLICY_UNDER_PERTURBATION and advances 1 step
+    ws.send(Message::Text(
+        serde_json::to_string(&ClientToServerMessage::InterveneCmd {
+            action: ClientInterveneAction::DragPerturb,
+            branch: "main".into(),
+            target_branch: None,
+            at_step: 0,
+            entity: Some("box_a".into()),
+            actor: "human:viewport_drag".into(),
+            payload: Some(json!({
+                "target_pos": [0.3, 0.0, 0.12],
+                "kp": 80.0,
+                "kd": 8.0,
+                "max_force_n": 25.0,
+                "duration_steps": 20
+            })),
+        })
+        .unwrap(),
+    ))
+    .await
+    .unwrap();
+
+    let mut step_after_drag = 0u64;
+    let mut saw_perturbed = false;
+    for _ in 0..5 {
+        match recv_msg(&mut ws).await {
+            ServerToClientMessage::ControlStateChange { new_state, .. } => {
+                if new_state == ControlState::PolicyUnderPerturbation {
+                    saw_perturbed = true;
+                }
+            }
+            ServerToClientMessage::PoseFrame { sim_step, .. } => {
+                step_after_drag = sim_step;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_perturbed, "expected PolicyUnderPerturbation on drag");
+    assert_eq!(step_after_drag, 1);
+
+    // 2. Send DragPerturb with released=true -> must immediately clear active spring and return
+    //    to PolicyAutonomous WITHOUT advancing any extra drag steps!
+    ws.send(Message::Text(
+        serde_json::to_string(&ClientToServerMessage::InterveneCmd {
+            action: ClientInterveneAction::DragPerturb,
+            branch: "main".into(),
+            target_branch: None,
+            at_step: step_after_drag,
+            entity: Some("box_a".into()),
+            actor: "human:viewport_drag".into(),
+            payload: Some(json!({ "released": true })),
+        })
+        .unwrap(),
+    ))
+    .await
+    .unwrap();
+
+    let mut saw_released_auto = false;
+    let mut step_after_release = u64::MAX;
+    for _ in 0..4 {
+        match recv_msg(&mut ws).await {
+            ServerToClientMessage::ControlStateChange {
+                prev_state,
+                new_state,
+                reason,
+                ..
+            } => {
+                assert_eq!(prev_state, ControlState::PolicyUnderPerturbation);
+                assert_eq!(new_state, ControlState::PolicyAutonomous);
+                assert_eq!(reason.as_deref(), Some("drag_perturb_released"));
+                saw_released_auto = true;
+            }
+            ServerToClientMessage::PoseFrame { sim_step, .. } => {
+                step_after_release = sim_step;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_released_auto,
+        "released=true must transition back to PolicyAutonomous"
+    );
+    assert_eq!(
+        step_after_release, step_after_drag,
+        "released=true must NOT advance extra drag steps"
+    );
+
+    // 3. ApplyImpulse with impulse_ns=[0.5, 0.0, 0.0] over duration_steps=5 (dt=2ms -> dur=10ms => F=50N)
+    //    On a 1 kg box over 1 step (2ms), F=50N yields dv_x ~= 0.1 m/s (vs 0.001 m/s if attenuated 100x!).
+    ws.send(Message::Text(
+        serde_json::to_string(&ClientToServerMessage::InterveneCmd {
+            action: ClientInterveneAction::ApplyImpulse,
+            branch: "main".into(),
+            target_branch: None,
+            at_step: step_after_release,
+            entity: Some("box_a".into()),
+            actor: "human:viewport_impulse".into(),
+            payload: Some(json!({
+                "impulse_ns": [0.5, 0.0, 0.0],
+                "duration_steps": 5
+            })),
+        })
+        .unwrap(),
+    ))
+    .await
+    .unwrap();
+
+    let mut box_vx_after_step1 = 0.0f64;
+    let mut logged_desc = String::new();
+    for _ in 0..6 {
+        match recv_msg(&mut ws).await {
+            ServerToClientMessage::EventAppended { event } => {
+                logged_desc = event.description;
+            }
+            ServerToClientMessage::PoseFrame { bodies, .. } => {
+                if let Some(b) = bodies.iter().find(|b| b.entity == "box_a") {
+                    box_vx_after_step1 = b.lin_vel[0];
+                }
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        logged_desc.contains("50.00"),
+        "expected converted force 50.00 N in event description, got: {logged_desc}"
+    );
+    assert!(
+        box_vx_after_step1 > 0.05,
+        "expected physical velocity from converted 50N force (dv_x ~ 0.1 m/s), got {box_vx_after_step1}"
+    );
+
+    server.shutdown();
+}
