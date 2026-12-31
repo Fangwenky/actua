@@ -1,0 +1,623 @@
+// Copyright 2026 Actua Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Trimmed-backend headless `wgpu` offscreen RGB-D + Segmentation rendering pipeline.
+//!
+//! - Zero window, zero `wgpu::Surface`, zero `winit`, zero `libosmesa`/`libGL`.
+//! - Single MRT render pass outputting:
+//!   - Attachment 0: `Rgba8UnormSrgb` color target
+//!   - Attachment 1: `R32Uint` per-pixel instance segmentation ID
+//!   - Depth target: `Depth32Float` (`COPY_SRC`) linearized to exact planar optical-axis meters
+//! - Automatically prefers Hardware GPU (`WgpuHardwareGpu`) over software Vulkan (`WgpuLavapipe`),
+//!   returning `None` cleanly when no Vulkan/Metal/DX12 adapter exists so `RgbdRenderer` falls back
+//!   to the pure-Rust CPU rasterizer.
+
+use crate::geometry::{GpuVertex, SceneGeometry};
+use crate::rgbd::{depth_m_to_u16_mm, CameraConvention, RenderBackendKind, RgbdCamera, RgbdFrame};
+use bytemuck::{Pod, Zeroable};
+use glam::{DQuat, DVec3, Mat4, Vec3};
+
+const SHADER_WGSL: &str = r#"
+struct Uniforms {
+    view_proj: mat4x4<f32>,
+};
+
+@group(0) @binding(0)
+var<uniform> u: Uniforms;
+
+struct VertexIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) seg_id: u32,
+};
+
+struct VertexOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) normal: vec3<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) @interpolate(flat) seg_id: u32,
+};
+
+struct FragmentOut {
+    @location(0) color: vec4<f32>,
+    @location(1) seg_id: u32,
+};
+
+@vertex
+fn vs_main(v: VertexIn) -> VertexOut {
+    var out: VertexOut;
+    out.clip_pos = u.view_proj * vec4<f32>(v.pos, 1.0);
+    out.normal = v.normal;
+    out.color = v.color;
+    out.seg_id = v.seg_id;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VertexOut) -> FragmentOut {
+    let n_len = length(in.normal);
+    let n = select(vec3<f32>(0.0, 0.0, 1.0), in.normal / n_len, n_len > 1e-6);
+    let light_dir = normalize(vec3<f32>(0.45, -0.55, 0.85));
+    let fill_dir = normalize(vec3<f32>(-0.5, 0.6, 0.4));
+    let key = max(dot(n, light_dir), 0.0) * 0.62 + abs(dot(n, light_dir)) * 0.10;
+    let fill = max(dot(n, fill_dir), 0.0) * 0.18;
+    let hemi = (n.z * 0.5 + 0.5) * 0.14 + 0.16;
+    let shade = min(key + fill + hemi, 1.0);
+    var out: FragmentOut;
+    out.color = vec4<f32>(in.color.rgb * shade, 1.0);
+    out.seg_id = in.seg_id;
+    return out;
+}
+"#;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct CameraUniform {
+    view_proj: [[f32; 4]; 4],
+}
+
+pub struct WgpuHeadlessBackend {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    pipeline: wgpu::RenderPipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
+    backend_kind: RenderBackendKind,
+    adapter_name: String,
+}
+
+impl WgpuHeadlessBackend {
+    /// Attempt to initialize a headless `wgpu` device (Hardware GPU first, then Lavapipe/CPU Vulkan).
+    /// Returns `None` cleanly if no compatible Vulkan/Metal/DX12 adapter is present on the host.
+    pub fn try_init() -> Option<Self> {
+        let backends = wgpu::Backends::VULKAN | wgpu::Backends::METAL | wgpu::Backends::DX12;
+        let desc = wgpu::InstanceDescriptor {
+            backends,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        };
+        let instance = wgpu::Instance::new(desc);
+
+        // 1. Prefer hardware GPU first; 2. Fall back to software Vulkan (Mesa Lavapipe / SwiftShader).
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: None,
+            apply_limit_buckets: false,
+        }))
+        .ok()
+        .or_else(|| {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                force_fallback_adapter: true,
+                compatible_surface: None,
+                apply_limit_buckets: false,
+            }))
+            .ok()
+        })?;
+
+        let info = adapter.get_info();
+        let backend_kind = match info.device_type {
+            wgpu::DeviceType::Cpu => RenderBackendKind::WgpuLavapipe,
+            _ => RenderBackendKind::WgpuHardwareGpu,
+        };
+        let adapter_name = format!("{} ({:?})", info.name, info.backend);
+
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("actua_headless_rgbd_device"),
+            ..Default::default()
+        }))
+        .ok()?;
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("actua_rgbd_uber_shader"),
+            source: wgpu::ShaderSource::Wgsl(SHADER_WGSL.into()),
+        });
+
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("actua_rgbd_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("actua_rgbd_pipeline_layout"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+
+        let vertex_attrs = [
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x3,
+                offset: 0,
+                shader_location: 0,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x3,
+                offset: 12,
+                shader_location: 1,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: 24,
+                shader_location: 2,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Uint32,
+                offset: 40,
+                shader_location: 3,
+            },
+        ];
+
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("actua_rgbd_pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<GpuVertex>() as wgpu::BufferAddress,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &vertex_attrs,
+                })],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[
+                    Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                    Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::R32Uint,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                ],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        Some(Self {
+            device,
+            queue,
+            pipeline,
+            bind_group_layout,
+            backend_kind,
+            adapter_name,
+        })
+    }
+
+    pub fn backend_kind(&self) -> RenderBackendKind {
+        self.backend_kind
+    }
+
+    pub fn adapter_name(&self) -> &str {
+        &self.adapter_name
+    }
+
+    pub fn render(
+        &mut self,
+        geom: &SceneGeometry,
+        camera: &RgbdCamera,
+    ) -> Result<RgbdFrame, String> {
+        let w = camera.width;
+        let h = camera.height;
+        let intr = camera.intrinsics();
+        if w == 0 || h == 0 {
+            return Ok(RgbdFrame {
+                camera_name: camera.name.clone(),
+                width: w,
+                height: h,
+                backend: self.backend_kind,
+                convention: camera.convention,
+                intrinsics: intr,
+                depth_scale_m: 0.001,
+                rgb8: Vec::new(),
+                depth_f32: Vec::new(),
+                depth_u16_mm: Vec::new(),
+                seg_id: camera.render_seg.then(Vec::new),
+            });
+        }
+
+        let vp = compute_camera_view_proj(camera);
+        let uniform = CameraUniform {
+            view_proj: vp.to_cols_array_2d(),
+        };
+        let uniform_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("actua_rgbd_uniform"),
+            size: std::mem::size_of::<CameraUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue
+            .write_buffer(&uniform_buf, 0, bytemuck::bytes_of(&uniform));
+
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("actua_rgbd_bg"),
+            layout: &self.bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buf.as_entire_binding(),
+            }],
+        });
+
+        let extent = wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        };
+        let color_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("actua_rgbd_color"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let seg_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("actua_rgbd_seg"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Uint,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let depth_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("actua_rgbd_depth"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+
+        let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let seg_view = seg_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let vbuf = if !geom.vertices.is_empty() {
+            let bytes = bytemuck::cast_slice(&geom.vertices);
+            let b = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("actua_rgbd_vbuf"),
+                size: bytes.len() as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.queue.write_buffer(&b, 0, bytes);
+            Some(b)
+        } else {
+            None
+        };
+        let ibuf = if !geom.indices.is_empty() {
+            let bytes = bytemuck::cast_slice(&geom.indices);
+            let b = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("actua_rgbd_ibuf"),
+                size: bytes.len() as u64,
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.queue.write_buffer(&b, 0, bytes);
+            Some(b)
+        } else {
+            None
+        };
+
+        let row_bytes = align_to(w.saturating_mul(4), wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let readback_size = (row_bytes as u64) * (h as u64);
+
+        let color_read = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("actua_rgbd_color_read"),
+            size: readback_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let depth_read = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("actua_rgbd_depth_read"),
+            size: readback_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let seg_read = if camera.render_seg {
+            Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("actua_rgbd_seg_read"),
+                size: readback_size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            }))
+        } else {
+            None
+        };
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("actua_rgbd_encoder"),
+            });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("actua_rgbd_pass"),
+                color_attachments: &[
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &color_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: 0.008,
+                                g: 0.012,
+                                b: 0.020,
+                                a: 1.0,
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &seg_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                ],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            if let (Some(vb), Some(ib)) = (&vbuf, &ibuf) {
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.set_vertex_buffer(0, vb.slice(..));
+                pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..geom.indices.len() as u32, 0, 0..1);
+            }
+        }
+
+        let copy_layout = wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(row_bytes),
+            rows_per_image: Some(h),
+        };
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &color_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &color_read,
+                layout: copy_layout,
+            },
+            extent,
+        );
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &depth_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::DepthOnly,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &depth_read,
+                layout: copy_layout,
+            },
+            extent,
+        );
+        if let Some(ref sr) = seg_read {
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &seg_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: sr,
+                    layout: copy_layout,
+                },
+                extent,
+            );
+        }
+
+        self.queue.submit(Some(encoder.finish()));
+
+        let color_bytes = map_read_buffer(&self.device, &color_read)?;
+        let depth_bytes = map_read_buffer(&self.device, &depth_read)?;
+        let seg_bytes = match seg_read {
+            Some(ref sr) => Some(map_read_buffer(&self.device, sr)?),
+            None => None,
+        };
+
+        let w_u = w as usize;
+        let h_u = h as usize;
+        let stride = row_bytes as usize;
+        let near = camera.near.max(1e-4) as f32;
+        let far = camera.far.max(camera.near + 0.05) as f32;
+
+        let mut rgb8 = Vec::with_capacity(w_u * h_u * 3);
+        let mut depth_f32 = Vec::with_capacity(w_u * h_u);
+        let mut depth_u16_mm = Vec::with_capacity(w_u * h_u);
+        let mut seg_out = seg_bytes.as_ref().map(|_| Vec::with_capacity(w_u * h_u));
+
+        for y in 0..h_u {
+            let row_off = y * stride;
+            for x in 0..w_u {
+                let off = row_off + x * 4;
+                rgb8.push(color_bytes[off]);
+                rgb8.push(color_bytes[off + 1]);
+                rgb8.push(color_bytes[off + 2]);
+
+                let z_ndc = f32::from_le_bytes([
+                    depth_bytes[off],
+                    depth_bytes[off + 1],
+                    depth_bytes[off + 2],
+                    depth_bytes[off + 3],
+                ]);
+                let linear_d = if z_ndc >= 1.0 - 1e-7 || !z_ndc.is_finite() {
+                    0.0
+                } else {
+                    (near * far) / (far - z_ndc * (far - near))
+                };
+                depth_f32.push(linear_d);
+                depth_u16_mm.push(depth_m_to_u16_mm(linear_d));
+
+                if let (Some(ref sb), Some(ref mut sout)) = (&seg_bytes, &mut seg_out) {
+                    let sid = u32::from_le_bytes([sb[off], sb[off + 1], sb[off + 2], sb[off + 3]]);
+                    sout.push(sid);
+                }
+            }
+        }
+
+        Ok(RgbdFrame {
+            camera_name: camera.name.clone(),
+            width: w,
+            height: h,
+            backend: self.backend_kind,
+            convention: camera.convention,
+            intrinsics: intr,
+            depth_scale_m: 0.001,
+            rgb8,
+            depth_f32,
+            depth_u16_mm,
+            seg_id: seg_out,
+        })
+    }
+}
+
+fn align_to(val: u32, align: u32) -> u32 {
+    val.div_ceil(align) * align
+}
+
+fn map_read_buffer(device: &wgpu::Device, buf: &wgpu::Buffer) -> Result<Vec<u8>, String> {
+    let slice = buf.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    rx.recv()
+        .map_err(|e| format!("map_async recv failed: {e}"))?
+        .map_err(|e| format!("map_async failed: {e:?}"))?;
+    let data = slice
+        .get_mapped_range()
+        .map_err(|e| format!("get_mapped_range failed: {e:?}"))?
+        .to_vec();
+    buf.unmap();
+    Ok(data)
+}
+
+fn compute_camera_view_proj(camera: &RgbdCamera) -> Mat4 {
+    let aspect = (camera.width as f32) / (camera.height.max(1) as f32);
+    let near = camera.near.max(1e-4) as f32;
+    let far = camera.far.max(camera.near + 0.05) as f32;
+    let fovy_deg = if camera.fovy_deg.is_finite() {
+        camera.fovy_deg.clamp(1.0, 179.0) as f32
+    } else {
+        60.0
+    };
+    let proj = Mat4::perspective_rh(fovy_deg.to_radians(), aspect, near, far);
+
+    let pos = DVec3::from_array(camera.pos);
+    let q = match actua_kernel::validate_and_normalize_quat(camera.quat) {
+        Ok(q) => DQuat::from_xyzw(q[1], q[2], q[3], q[0]),
+        Err(_) => DQuat::IDENTITY,
+    };
+    let (eye, target, up) = match camera.convention {
+        CameraConvention::OpenGlMuJoCo => {
+            let fwd = q * (-DVec3::Z);
+            let up_v = q * DVec3::Y;
+            (
+                Vec3::new(pos.x as f32, pos.y as f32, pos.z as f32),
+                Vec3::new(
+                    (pos.x + fwd.x) as f32,
+                    (pos.y + fwd.y) as f32,
+                    (pos.z + fwd.z) as f32,
+                ),
+                Vec3::new(up_v.x as f32, up_v.y as f32, up_v.z as f32),
+            )
+        }
+        CameraConvention::OpenCv => {
+            let fwd = q * DVec3::Z;
+            let up_v = q * (-DVec3::Y);
+            (
+                Vec3::new(pos.x as f32, pos.y as f32, pos.z as f32),
+                Vec3::new(
+                    (pos.x + fwd.x) as f32,
+                    (pos.y + fwd.y) as f32,
+                    (pos.z + fwd.z) as f32,
+                ),
+                Vec3::new(up_v.x as f32, up_v.y as f32, up_v.z as f32),
+            )
+        }
+    };
+    proj * Mat4::look_at_rh(eye, target, up)
+}

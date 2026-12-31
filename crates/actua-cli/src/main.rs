@@ -291,7 +291,22 @@ fn cmd_lint(args: &[String]) -> ExitCode {
         }
     };
 
-    let cfg = LintConfig::default();
+    let sandbox_roots: Vec<PathBuf> = Path::new(&file)
+        .parent()
+        .and_then(|d| {
+            let p = if d.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                d
+            };
+            fs::canonicalize(p).ok()
+        })
+        .into_iter()
+        .collect();
+    let cfg = LintConfig {
+        sandbox_roots,
+        ..LintConfig::default()
+    };
     let mut report = lint_scene_static(&scene, &cfg);
     if !report.has_errors() || !strict {
         match MuJoCoKernel::from_scene(&scene) {

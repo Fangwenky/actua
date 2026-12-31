@@ -311,7 +311,79 @@ pub struct ActuatorSpec {
     pub max_torque: f64,
 }
 
-/// Camera configuration.
+/// Parallel-jaw or fingered gripper semantic abstraction bound to a robot assembly.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GripperSpec {
+    pub joints: Vec<String>,
+    pub stroke_m: f64,
+    pub open_pos: f64,
+    pub close_pos: f64,
+    #[serde(default)]
+    pub pads: Vec<String>,
+}
+
+/// Actuator declaration targeting a robot joint group or individual joint.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RobotActuatorSpec {
+    /// Target joint group or joint name (`None` applies to all robot joints without an override).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// `"position"`, `"pd"`, `"joint_pos"`, `"torque"`, `"motor"`, or `"velocity"`.
+    pub mode: String,
+    pub kp: f64,
+    pub kd: f64,
+    pub max_torque: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ctrl_range: Option<[f64; 2]>,
+}
+
+/// Imported URDF/MJCF robot assembly specification with Actua semantic bindings.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RobotSpec {
+    pub uri: String,
+    pub format: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_path: Option<String>,
+    /// Self-contained URDF/MJCF XML payload captured after sandbox validation for deterministic replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xml_content: Option<String>,
+    /// Preloaded sandbox-validated nested XML/mesh/texture/hfield/skin buffers keyed by flat VFS names.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vfs_assets: BTreeMap<String, Vec<u8>>,
+    /// Explicit load/sanitization/sandbox error captured while reading the robot XML or nested assets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_error: Option<String>,
+    /// Named joint groups (e.g. `arm -> [...]`, `gripper -> [...]`).
+    #[serde(default)]
+    pub joint_groups: BTreeMap<String, Vec<String>>,
+    /// End-effector site name bound to `<robot>.ee` (e.g. `"ee"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ee_site: Option<String>,
+    /// Optional body/link name hosting the end-effector site if not already defined in URDF/MJCF.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ee_body: Option<String>,
+    /// Local offset of the end-effector site relative to `ee_body`.
+    #[serde(default)]
+    pub ee_offset: [f64; 3],
+    /// Optional parallel-jaw gripper abstraction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gripper: Option<GripperSpec>,
+    /// Named pose preset (e.g. `"home"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_pose_name: Option<String>,
+    /// Per-joint initial positions (radians for hinge, meters for slide).
+    #[serde(default)]
+    pub initial_qpos: BTreeMap<String, f64>,
+    /// Per-group or robot-wide actuator declarations.
+    #[serde(default)]
+    pub actuators: Vec<RobotActuatorSpec>,
+}
+
+fn default_identity_quat() -> [f64; 4] {
+    [1.0, 0.0, 0.0, 0.0]
+}
+
+/// Camera configuration (fixed third-person or dynamically mounted on a robot link/site).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CameraSpec {
     pub res: [u32; 2],
@@ -319,6 +391,12 @@ pub struct CameraSpec {
     pub channels: Vec<String>,
     pub near: f64,
     pub far: f64,
+    /// Optional local translation offset relative to `mount_parent` anchor/site frame.
+    #[serde(default)]
+    pub mount_offset: [f64; 3],
+    /// Optional local orientation `[w, x, y, z]` relative to `mount_parent` anchor/site frame.
+    #[serde(default = "default_identity_quat")]
+    pub mount_quat: [f64; 4],
 }
 
 /// Compiled entity in the kernel scene IR.
@@ -340,6 +418,8 @@ pub struct EntitySpec {
     pub camera: Option<CameraSpec>,
     pub source_span: Option<SourceSpan>,
     pub mesh_analysis: Option<MeshAnalysis>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub robot: Option<RobotSpec>,
 }
 
 impl EntitySpec {

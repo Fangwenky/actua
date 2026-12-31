@@ -722,3 +722,71 @@ fn observe_summary_sha256_handles_nan_and_inf_cleanly() {
     );
     assert_ne!(h_pos_inf, h_nan_a, "+Inf and NaN must have distinct hashes");
 }
+
+#[test]
+fn policy_under_perturbation_auto_recovers_to_policy_autonomous_deterministically() {
+    let scene = compile_dsl(SIMPLE_RAMP_DSL, &CompileOptions::default()).unwrap();
+    let mut kernel = MuJoCoKernel::from_scene(&scene).unwrap();
+    let prov = kernel.provenance();
+
+    let mut store = TimelineStore::new(32, 25);
+    let root = store.register_root(SIMPLE_RAMP_DSL, scene.clone(), &prov);
+    store
+        .init_branch("main", root, scene.world.seed, &mut kernel)
+        .unwrap();
+
+    // 1. Enter PolicyAutonomous at step 0, then apply a 5-step wrench at step 2 (active steps 2..7).
+    store
+        .advance_branch(
+            "main",
+            5,
+            vec![
+                InterventionEvent {
+                    event_id: 0,
+                    step: 0,
+                    actor: ActorKind::Policy,
+                    kind: InterventionKind::ControlTakeover,
+                    entity: None,
+                    payload: InterventionPayload::ControlTransition {
+                        new_state: ArbiterState::PolicyAutonomous,
+                        reset_action_chunk: false,
+                    },
+                },
+                InterventionEvent {
+                    event_id: 0,
+                    step: 2,
+                    actor: ActorKind::HumanViewport,
+                    kind: InterventionKind::ApplyImpulse,
+                    entity: Some("slider".to_string()),
+                    payload: InterventionPayload::ApplyWrench {
+                        force: [3.0, 0.0, 0.0],
+                        torque: [0.0; 3],
+                        duration_steps: 5,
+                    },
+                },
+            ],
+            &mut kernel,
+        )
+        .unwrap();
+
+    // At step 5, wrench is still active (clears at step 7) -> must be PolicyUnderPerturbation!
+    assert_eq!(
+        store.branch_arbiter_state("main", &mut kernel).unwrap(),
+        ArbiterState::PolicyUnderPerturbation
+    );
+
+    // 2. Advance past step 7 (to step 12) -> wrench expires and arbiter auto-recovers to PolicyAutonomous!
+    store
+        .advance_branch("main", 7, Vec::new(), &mut kernel)
+        .unwrap();
+    assert_eq!(
+        store.branch_arbiter_state("main", &mut kernel).unwrap(),
+        ArbiterState::PolicyAutonomous
+    );
+
+    // 3. Full replay from CompiledRoot must produce the exact same recovered arbiter state!
+    let replay = store
+        .replay_branch("main", MuJoCoKernel::from_scene)
+        .unwrap();
+    assert_eq!(replay.arbiter_state, ArbiterState::PolicyAutonomous);
+}

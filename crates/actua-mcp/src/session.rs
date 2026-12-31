@@ -119,11 +119,11 @@ impl McpSession {
             base_dir: None,
             cache_dir: Some(self.sandbox.primary_root().join(".actua-cache")),
             sandbox_roots: self.sandbox.roots().to_vec(),
-            load_meshes: false,
+            load_meshes: true,
             ..Default::default()
         };
 
-        // Parse & lower first without touching disk so multi-root sandbox resolution runs on every mesh path.
+        // Parse, resolve multi-root sandboxed assets, and lower so `on(table.top)` uses real mesh AABB bottom clearance!
         let mut scene = match if mode == "patch" {
             let base = self.branch_dsl.get(&branch).cloned().unwrap_or_default();
             patch_dsl(&base, code, &opts)
@@ -149,68 +149,124 @@ impl McpSession {
             }
         };
 
-        // Resolve every mesh asset across ALL configured --root directories via Sandbox::resolve_read!
+        // Resolve any unloaded mesh or robot assets across ALL configured --root directories via Sandbox::resolve_read!
         let mut sandbox_diags = Vec::new();
         let cache = actua_kernel::AssetCache::new(self.sandbox.primary_root().join(".actua-cache"));
         for entity in &mut scene.entities {
-            if let GeometryPrimitive::Mesh {
-                ref mut path,
-                unit_scale,
-                repair,
-                ref mut mesh,
-            } = entity.primitive
-            {
-                if mesh.is_some() {
-                    continue;
-                }
-                match self.sandbox.resolve_read(path) {
-                    Ok(safe_path) => {
-                        *path = safe_path.to_string_lossy().into_owned();
-                        match actua_kernel::load_mesh_file(&safe_path, unit_scale) {
-                            Ok(loaded) => {
-                                let analysis = cache.analyze_and_decompose(
-                                    &loaded,
-                                    entity.material.density_kg_m3,
-                                    entity.mass_override,
-                                    &entity.collider,
-                                    repair,
-                                );
-                                *mesh = Some(loaded);
-                                entity.mesh_analysis = Some(analysis);
-                            }
-                            Err(err) => {
-                                sandbox_diags.push(Diagnostic {
-                                    code: "PHY-E006".to_string(),
-                                    severity: LintSeverity::Error,
-                                    category: "dangling_reference".to_string(),
-                                    entity: Some(entity.name.clone()),
-                                    related_entity: None,
-                                    span: entity.source_span,
-                                    measured: json!({ "asset_path": path, "error": err.to_string() }),
-                                    limit: json!({ "valid_mesh": true }),
-                                    message: format!("Failed to load mesh '{path}': {err}"),
-                                    hint: "Verify STL/OBJ/GLB format and file integrity."
-                                        .to_string(),
-                                });
+            match entity.primitive {
+                GeometryPrimitive::Mesh {
+                    ref mut path,
+                    unit_scale,
+                    repair,
+                    ref mut mesh,
+                } => {
+                    if mesh.is_some() {
+                        continue;
+                    }
+                    match self.sandbox.resolve_read(path) {
+                        Ok(safe_path) => {
+                            *path = safe_path.to_string_lossy().into_owned();
+                            match actua_kernel::load_mesh_file(&safe_path, unit_scale) {
+                                Ok(loaded) => {
+                                    let analysis = cache.analyze_and_decompose(
+                                        &loaded,
+                                        entity.material.density_kg_m3,
+                                        entity.mass_override,
+                                        &entity.collider,
+                                        repair,
+                                    );
+                                    *mesh = Some(loaded);
+                                    entity.mesh_analysis = Some(analysis);
+                                }
+                                Err(err) => {
+                                    sandbox_diags.push(Diagnostic {
+                                        code: "PHY-E006".to_string(),
+                                        severity: LintSeverity::Error,
+                                        category: "dangling_reference".to_string(),
+                                        entity: Some(entity.name.clone()),
+                                        related_entity: None,
+                                        span: entity.source_span,
+                                        measured: json!({ "asset_path": path, "error": err.to_string() }),
+                                        limit: json!({ "valid_mesh": true }),
+                                        message: format!("Failed to load mesh '{path}': {err}"),
+                                        hint: "Verify STL/OBJ/GLB format and file integrity."
+                                            .to_string(),
+                                    });
+                                }
                             }
                         }
-                    }
-                    Err(err) => {
-                        sandbox_diags.push(Diagnostic {
-                            code: "PHY-E006".to_string(),
-                            severity: LintSeverity::Error,
-                            category: "dangling_reference".to_string(),
-                            entity: Some(entity.name.clone()),
-                            related_entity: None,
-                            span: entity.source_span,
-                            measured: json!({ "asset_path": path, "sandbox_error": err.to_string() }),
-                            limit: json!({ "within_root_sandbox": true }),
-                            message: format!("Asset '{path}' rejected by --root sandbox: {err}"),
-                            hint: "Place mesh files inside a configured `--root` directory."
-                                .to_string(),
-                        });
+                        Err(err) => {
+                            sandbox_diags.push(Diagnostic {
+                                code: "PHY-E006".to_string(),
+                                severity: LintSeverity::Error,
+                                category: "dangling_reference".to_string(),
+                                entity: Some(entity.name.clone()),
+                                related_entity: None,
+                                span: entity.source_span,
+                                measured: json!({ "asset_path": path, "sandbox_error": err.to_string() }),
+                                limit: json!({ "within_root_sandbox": true }),
+                                message: format!("Asset '{path}' rejected by --root sandbox: {err}"),
+                                hint: "Place mesh files inside a configured `--root` directory."
+                                    .to_string(),
+                            });
+                        }
                     }
                 }
+                GeometryPrimitive::Robot { ref uri, .. } => {
+                    if uri.is_empty() || uri.starts_with("builtin://") {
+                        continue;
+                    }
+                    let already_loaded_or_errored = entity
+                        .robot
+                        .as_ref()
+                        .is_some_and(|r| r.xml_content.is_some() || r.load_error.is_some());
+                    if already_loaded_or_errored {
+                        continue;
+                    }
+                    match self.sandbox.resolve_read(uri) {
+                        Ok(safe_path) => {
+                            match actua_kernel::load_and_sanitize_robot_xml(
+                                &safe_path,
+                                self.sandbox.roots(),
+                            ) {
+                                Ok(sanitized) => {
+                                    if let Some(ref mut r) = entity.robot {
+                                        r.resolved_path =
+                                            Some(safe_path.to_string_lossy().into_owned());
+                                        r.xml_content = Some(sanitized.xml_content);
+                                        r.vfs_assets = sanitized.vfs_assets;
+                                        r.load_error = None;
+                                    }
+                                }
+                                Err(err) => {
+                                    if let Some(ref mut r) = entity.robot {
+                                        r.resolved_path =
+                                            Some(safe_path.to_string_lossy().into_owned());
+                                        r.xml_content = None;
+                                        r.vfs_assets.clear();
+                                        r.load_error = Some(err.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            sandbox_diags.push(Diagnostic {
+                                code: "PHY-E006".to_string(),
+                                severity: LintSeverity::Error,
+                                category: "dangling_reference".to_string(),
+                                entity: Some(entity.name.clone()),
+                                related_entity: None,
+                                span: entity.source_span,
+                                measured: json!({ "robot_uri": uri, "sandbox_error": err.to_string() }),
+                                limit: json!({ "within_root_sandbox": true }),
+                                message: format!("Robot asset '{uri}' rejected by --root sandbox: {err}"),
+                                hint: "Place URDF/MJCF files inside a configured `--root` directory."
+                                    .to_string(),
+                            });
+                        }
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -359,7 +415,7 @@ impl McpSession {
                 let opts = CompileOptions {
                     param_overrides: overrides,
                     seed_override,
-                    base_dir: Some(self.sandbox.primary_root().to_path_buf()),
+                    base_dir: None,
                     cache_dir: Some(self.sandbox.primary_root().join(".actua-cache")),
                     sandbox_roots: self.sandbox.roots().to_vec(),
                     load_meshes: true,

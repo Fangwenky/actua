@@ -3,7 +3,7 @@
 
 //! Pluggable `SimKernel` trait and runtime state/perturbation contracts.
 
-use crate::types::{EntitySpec, SceneSpec, StaticStabilityReport};
+use crate::types::{EntitySpec, JointKind, SceneSpec, StaticStabilityReport};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -76,6 +76,97 @@ pub struct EnergySnapshot {
     pub total_j: f64,
 }
 
+/// Live world-space kinematic frame of a named site (e.g. `arm.ee`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SiteState {
+    pub name: String,
+    pub body: String,
+    pub pos: [f64; 3],
+    pub quat: [f64; 4],
+}
+
+/// Live world-space camera extrinsics and intrinsics from the physics kernel.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CameraExtrinsics {
+    pub name: String,
+    pub body: String,
+    /// World-space position `[x, y, z]` in meters.
+    pub pos: [f64; 3],
+    /// World-space orientation `[w, x, y, z]` (camera local +X right, +Y up, -Z forward).
+    pub quat: [f64; 4],
+    pub fovy_deg: f64,
+    pub res: [u32; 2],
+    pub near: f64,
+    pub far: f64,
+    pub channels: Vec<String>,
+}
+
+/// Live state of a single scalar joint (hinge or slide).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JointState {
+    pub name: String,
+    pub body: String,
+    pub kind: JointKind,
+    pub qpos: f64,
+    pub qvel: f64,
+    pub qfrc_actuator: f64,
+    pub limited: bool,
+    pub range: [f64; 2],
+}
+
+/// Live state of a single actuator.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActuatorState {
+    pub name: String,
+    pub joint: String,
+    pub ctrl: f64,
+    pub force: f64,
+    pub force_limited: bool,
+    pub force_range: [f64; 2],
+    pub ctrl_limited: bool,
+    pub ctrl_range: [f64; 2],
+}
+
+/// Renderable collision/visual primitive exported directly from the live physics kernel.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum RenderGeomPrimitive {
+    Plane { half_size: [f32; 2] },
+    Box { half_extents: [f32; 3] },
+    Sphere { radius: f32 },
+    Capsule { radius: f32, half_length: f32 },
+    Cylinder { radius: f32, half_height: f32 },
+    Ellipsoid { radii: [f32; 3] },
+    Mesh { mesh_id: usize },
+}
+
+/// Single live world-space geom ready for headless RGB-D rendering (`wgpu` or CPU fallback).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RenderGeom {
+    pub geom_id: u32,
+    pub body_id: u32,
+    pub name: String,
+    pub body_name: String,
+    pub pos: [f64; 3],
+    pub quat: [f64; 4],
+    pub primitive: RenderGeomPrimitive,
+    pub rgba: [f32; 4],
+}
+
+/// Indexed triangle mesh asset referenced by `RenderGeomPrimitive::Mesh`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RenderMesh {
+    pub vertices: Vec<[f32; 3]>,
+    pub indices: Vec<[u32; 3]>,
+}
+
+/// Exact live scene geometry & camera snapshot exported from `SimKernel` for RGB-D rendering.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RenderSnapshot {
+    pub geoms: Vec<RenderGeom>,
+    pub meshes: Vec<RenderMesh>,
+    pub cameras: Vec<CameraExtrinsics>,
+}
+
 /// Sub-10us in-place runtime perturbations (zero recompilation).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Perturbation {
@@ -111,6 +202,10 @@ pub enum Perturbation {
     },
     SetControl {
         actuator: EntityHandle,
+        value: f64,
+    },
+    SetJointQpos {
+        joint: EntityHandle,
         value: f64,
     },
 }
@@ -220,6 +315,35 @@ pub trait SimKernel {
     fn energy(&self) -> EnergySnapshot;
     fn qpos(&self) -> Vec<f64>;
     fn qvel(&self) -> Vec<f64>;
+    fn qfrc_actuator(&self) -> Vec<f64> {
+        Vec::new()
+    }
+    fn sensordata(&self) -> Vec<f64> {
+        Vec::new()
+    }
+    fn site_states(&self) -> Vec<SiteState> {
+        Vec::new()
+    }
+    fn site_state(&self, name: &str) -> Option<SiteState> {
+        self.site_states().into_iter().find(|s| s.name == name)
+    }
+    fn camera_extrinsics(&self) -> Vec<CameraExtrinsics> {
+        Vec::new()
+    }
+    fn camera_extrinsic(&self, name: &str) -> Option<CameraExtrinsics> {
+        self.camera_extrinsics()
+            .into_iter()
+            .find(|c| c.name == name)
+    }
+    fn joint_states(&self) -> Vec<JointState> {
+        Vec::new()
+    }
+    fn actuator_states(&self) -> Vec<ActuatorState> {
+        Vec::new()
+    }
+    fn render_snapshot(&self) -> RenderSnapshot {
+        RenderSnapshot::default()
+    }
     fn solver_max_iters(&self) -> u32;
     fn has_non_finite_state(&self) -> bool;
 

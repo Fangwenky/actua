@@ -3,6 +3,7 @@
 
 //! Deterministic `SceneSpec` -> MJCF XML compiler for MuJoCo 4.2.x.
 
+use crate::robot::{has_attached_robot_spec, is_robot_mounted_camera};
 use actua_kernel::{
     EntitySpec, GeometryPrimitive, Integrator, JointKind, JointSpec, Pose, SceneSpec,
 };
@@ -174,6 +175,9 @@ pub fn scene_to_mjcf(scene: &SceneSpec) -> String {
                 );
             }
             GeometryPrimitive::Camera => {
+                if is_robot_mounted_camera(entity, scene) {
+                    continue;
+                }
                 let fov = entity.camera.as_ref().map(|c| c.fov_deg).unwrap_or(60.0);
                 let _ = writeln!(
                     xml,
@@ -197,7 +201,7 @@ pub fn scene_to_mjcf(scene: &SceneSpec) -> String {
 
     // 2. Top-level physical bodies (not attached as a child of another body via JointSpec)
     for entity in &scene.entities {
-        if is_non_body_primitive(&entity.primitive) {
+        if is_non_body_primitive(&entity.primitive) || has_attached_robot_spec(entity) {
             continue;
         }
         if attached_children.contains(entity.name.as_str()) {
@@ -237,7 +241,10 @@ pub fn scene_to_mjcf(scene: &SceneSpec) -> String {
 
     // 3b. Fallback for disconnected cycles where every body in a cycle had an incoming joint
     for entity in &scene.entities {
-        if is_non_body_primitive(&entity.primitive) || visited.contains(entity.name.as_str()) {
+        if is_non_body_primitive(&entity.primitive)
+            || has_attached_robot_spec(entity)
+            || visited.contains(entity.name.as_str())
+        {
             continue;
         }
         write_body_recursive(

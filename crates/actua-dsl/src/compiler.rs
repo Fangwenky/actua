@@ -11,13 +11,14 @@ use crate::ast::{BinOp, CallArg, EntityDecl, Expr, JointDecl, Program, Statement
 use crate::materials::lookup_material;
 use crate::parser::{parse_dsl, ParseError};
 use actua_kernel::{
-    is_path_within_sandbox, load_mesh_file, ActuatorSpec, AnchorFrame, AssetCache, CameraSpec,
-    ColliderMode, ColliderSpec, EntitySpec, GeometryPrimitive, GoalSpec, Integrator, JointKind,
-    JointSpec, MaterialSpec, ParamSpec, Pose, SceneSpec, SourceSpan, UnresolvedRef, WorldConfig,
+    is_path_within_sandbox, load_and_sanitize_robot_xml, load_mesh_file, ActuatorSpec, AnchorFrame,
+    AssetCache, CameraSpec, ColliderMode, ColliderSpec, EntitySpec, GeometryPrimitive, GoalSpec,
+    GripperSpec, Integrator, JointKind, JointSpec, MaterialSpec, ParamSpec, Pose,
+    RobotActuatorSpec, RobotSpec, SceneSpec, SourceSpan, UnresolvedRef, WorldConfig,
 };
 use glam::{DQuat, DVec3, EulerRot};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -367,6 +368,7 @@ fn compile_entity(
 ) -> Result<EntitySpec, CompileError> {
     let mut is_static = false;
     let mut camera_spec: Option<CameraSpec> = None;
+    let mut robot_spec: Option<RobotSpec> = None;
 
     let primitive = match decl.primitive.as_str() {
         "plane" => {
@@ -504,12 +506,19 @@ fn compile_entity(
             let format = find_arg(&decl.args, "format", 1)
                 .map(|a| eval_string(&a.value, a.span))
                 .transpose()?
-                .unwrap_or_else(|| "mjcf".to_string());
+                .unwrap_or_else(|| infer_robot_format(&uri));
+            robot_spec = Some(RobotSpec {
+                uri: uri.clone(),
+                format: format.clone(),
+                ..Default::default()
+            });
             GeometryPrimitive::Robot { uri, format }
         }
         "camera" => {
             is_static = true;
-            let res = if let Some(r) = find_arg(&decl.args, "res", 0) {
+            let res = if let Some(r) =
+                find_arg(&decl.args, "res", 0).or_else(|| find_arg(&decl.args, "resolution", 99))
+            {
                 match &r.value {
                     Expr::Tuple(items) | Expr::List(items) if items.len() == 2 => [
                         eval_expr(&items[0], env, r.span)?.to_si_number() as u32,
@@ -549,6 +558,8 @@ fn compile_entity(
                 channels,
                 near,
                 far,
+                mount_offset: [0.0; 3],
+                mount_quat: [1.0, 0.0, 0.0, 0.0],
             });
             GeometryPrimitive::Camera
         }
@@ -602,6 +613,7 @@ fn compile_entity(
         camera: camera_spec,
         source_span: Some(decl.span),
         mesh_analysis: None,
+        robot: robot_spec,
     };
 
     // Pass 1: apply non-spatial modifiers (static, mat, mass, collider, vel, actuator, probe)
@@ -678,25 +690,148 @@ fn compile_entity(
                 let mode = find_arg(&m.args, "mode", 0)
                     .map(|a| eval_string(&a.value, a.span))
                     .transpose()?
-                    .unwrap_or_else(|| "joint_pos".to_string());
+                    .unwrap_or_else(|| "position".to_string());
                 let kp = find_arg(&m.args, "kp", 99)
                     .map(|a| eval_expr(&a.value, env, a.span).map(|v| v.to_si_number()))
                     .transpose()?
                     .unwrap_or(50.0);
                 let kd = find_arg(&m.args, "kd", 99)
+                    .or_else(|| find_arg(&m.args, "kv", 99))
                     .map(|a| eval_expr(&a.value, env, a.span).map(|v| v.to_si_number()))
                     .transpose()?
                     .unwrap_or(5.0);
                 let max_torque = find_arg(&m.args, "max_torque", 99)
+                    .or_else(|| find_arg(&m.args, "max_force", 99))
+                    .or_else(|| find_arg(&m.args, "limit", 99))
                     .map(|a| eval_expr(&a.value, env, a.span).map(|v| v.to_si_number()))
                     .transpose()?
                     .unwrap_or(20.0);
+                let target = find_arg(&m.args, "group", 99)
+                    .or_else(|| find_arg(&m.args, "joint", 99))
+                    .or_else(|| find_arg(&m.args, "target", 99))
+                    .map(|a| eval_string(&a.value, a.span))
+                    .transpose()?;
+                let ctrl_range = if let Some(cr) =
+                    find_arg(&m.args, "ctrl_range", 99).or_else(|| find_arg(&m.args, "range", 99))
+                {
+                    match &cr.value {
+                        Expr::Tuple(items) | Expr::List(items) if items.len() == 2 => {
+                            let lo = eval_expr(&items[0], env, cr.span)?;
+                            let hi = eval_expr(&items[1], env, cr.span)?;
+                            let to_rad_or_si = |v: EvalVal| {
+                                if v.unit.as_deref() == Some("deg") {
+                                    v.num.to_radians()
+                                } else {
+                                    v.to_si_number()
+                                }
+                            };
+                            Some([to_rad_or_si(lo), to_rad_or_si(hi)])
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(ref mut r) = entity.robot {
+                    r.actuators.push(RobotActuatorSpec {
+                        target,
+                        mode: mode.clone(),
+                        kp,
+                        kd,
+                        max_torque,
+                        ctrl_range,
+                    });
+                }
                 entity.actuator = Some(ActuatorSpec {
                     mode,
                     kp,
                     kd,
                     max_torque,
                 });
+            }
+            "group" | "groups" => {
+                if let Some(ref mut r) = entity.robot {
+                    if m.args.len() == 2 && m.args.iter().all(|a| a.name.is_none()) {
+                        let gname = eval_string(&m.args[0].value, m.args[0].span)?;
+                        let joints = eval_string_list(&m.args[1].value, m.args[1].span)?;
+                        r.joint_groups.insert(gname, joints);
+                    } else {
+                        for a in &m.args {
+                            if let Some(ref gname) = a.name {
+                                let joints = eval_string_list(&a.value, a.span)?;
+                                r.joint_groups.insert(gname.clone(), joints);
+                            }
+                        }
+                    }
+                }
+            }
+            "ee" => {
+                if let Some(ref mut r) = entity.robot {
+                    if let Some(site_arg) = find_arg(&m.args, "site", 0) {
+                        r.ee_site = Some(eval_string(&site_arg.value, site_arg.span)?);
+                    } else if r.ee_site.is_none() {
+                        r.ee_site = Some("ee".to_string());
+                    }
+                    if let Some(body_arg) =
+                        find_arg(&m.args, "body", 99).or_else(|| find_arg(&m.args, "link", 99))
+                    {
+                        r.ee_body = Some(eval_string(&body_arg.value, body_arg.span)?);
+                    }
+                    if let Some(off_arg) = find_arg(&m.args, "offset", 99) {
+                        r.ee_offset = eval_vec3(&off_arg.value, env, off_arg.span)?;
+                    }
+                }
+            }
+            "gripper" => {
+                if let Some(ref mut r) = entity.robot {
+                    let joints = find_arg(&m.args, "joints", 0)
+                        .map(|a| eval_string_list(&a.value, a.span))
+                        .transpose()?
+                        .unwrap_or_default();
+                    let stroke_m = find_arg(&m.args, "stroke", 99)
+                        .map(|a| eval_expr(&a.value, env, a.span).map(|v| v.to_si_number()))
+                        .transpose()?
+                        .unwrap_or(0.08);
+                    let open_pos = find_arg(&m.args, "open", 99)
+                        .map(|a| eval_expr(&a.value, env, a.span).map(|v| v.to_si_number()))
+                        .transpose()?
+                        .unwrap_or(stroke_m * 0.5);
+                    let close_pos = find_arg(&m.args, "close", 99)
+                        .map(|a| eval_expr(&a.value, env, a.span).map(|v| v.to_si_number()))
+                        .transpose()?
+                        .unwrap_or(0.0);
+                    let pads = find_arg(&m.args, "pads", 99)
+                        .map(|a| eval_string_list(&a.value, a.span))
+                        .transpose()?
+                        .unwrap_or_default();
+                    if !joints.is_empty() && !r.joint_groups.contains_key("gripper") {
+                        r.joint_groups.insert("gripper".to_string(), joints.clone());
+                    }
+                    r.gripper = Some(GripperSpec {
+                        joints,
+                        stroke_m,
+                        open_pos,
+                        close_pos,
+                        pads,
+                    });
+                }
+            }
+            "pose" => {
+                if let Some(ref mut r) = entity.robot {
+                    for a in &m.args {
+                        if let Some(ref jname) = a.name {
+                            let val = eval_expr(&a.value, env, a.span)?;
+                            let q = match val.unit.as_deref() {
+                                Some("deg") => val.num.to_radians(),
+                                Some("rad") => val.num,
+                                _ => val.to_si_number(),
+                            };
+                            r.initial_qpos.insert(jname.clone(), q);
+                        } else if let Ok(preset) = eval_string(&a.value, a.span) {
+                            r.initial_pose_name = Some(preset);
+                        }
+                    }
+                }
             }
             "probe" => {
                 for a in &m.args {
@@ -707,39 +842,79 @@ fn compile_entity(
         }
     }
 
-    // Optional mesh loading & cached convex decomposition before spatial anchor placement.
-    // Enforce sandbox_roots (`--root`) BEFORE touching or loading any mesh file!
-    if let GeometryPrimitive::Mesh {
-        ref mut path,
-        unit_scale,
-        repair,
-        ref mut mesh,
-    } = entity.primitive
-    {
-        let resolved = resolve_asset_path(path, opts.base_dir.as_deref());
-        if opts.base_dir.is_some() {
-            *path = resolved.to_string_lossy().into_owned();
-        }
-        if opts.load_meshes
-            && is_path_within_sandbox(&resolved, &opts.sandbox_roots)
-            && resolved.exists()
-        {
-            if let Ok(loaded) = load_mesh_file(&resolved, unit_scale) {
-                let cache = match &opts.cache_dir {
-                    Some(dir) => AssetCache::new(dir),
-                    None => AssetCache::default_workspace_cache(),
-                };
-                let analysis = cache.analyze_and_decompose(
-                    &loaded,
-                    entity.material.density_kg_m3,
-                    entity.mass_override,
-                    &entity.collider,
-                    repair,
-                );
-                *mesh = Some(loaded);
-                entity.mesh_analysis = Some(analysis);
+    // Optional mesh/robot loading before spatial anchor placement.
+    // Enforce sandbox_roots (`--root`) BEFORE touching or loading any file from disk!
+    match &mut entity.primitive {
+        GeometryPrimitive::Mesh {
+            ref mut path,
+            unit_scale,
+            repair,
+            ref mut mesh,
+        } => {
+            if let Some(safe_path) = resolve_asset_path_multi(path, opts) {
+                *path = safe_path.to_string_lossy().into_owned();
+                if opts.load_meshes {
+                    if let Ok(loaded) = load_mesh_file(&safe_path, *unit_scale) {
+                        let cache = match &opts.cache_dir {
+                            Some(dir) => AssetCache::new(dir),
+                            None => AssetCache::default_workspace_cache(),
+                        };
+                        let analysis = cache.analyze_and_decompose(
+                            &loaded,
+                            entity.material.density_kg_m3,
+                            entity.mass_override,
+                            &entity.collider,
+                            *repair,
+                        );
+                        *mesh = Some(loaded);
+                        entity.mesh_analysis = Some(analysis);
+                    }
+                }
+            } else if let Some(ref base) = opts.base_dir {
+                let raw_p = PathBuf::from(&*path);
+                if !raw_p.is_absolute() {
+                    *path = base.join(raw_p).to_string_lossy().into_owned();
+                }
             }
         }
+        GeometryPrimitive::Robot { ref uri, .. }
+            if !uri.is_empty() && !uri.starts_with("builtin://") =>
+        {
+            if let Some(safe_path) = resolve_asset_path_multi(uri, opts) {
+                if let Some(ref mut r) = entity.robot {
+                    r.resolved_path = Some(safe_path.to_string_lossy().into_owned());
+                    match load_and_sanitize_robot_xml(&safe_path, &opts.sandbox_roots) {
+                        Ok(sanitized) => {
+                            r.xml_content = Some(sanitized.xml_content);
+                            r.vfs_assets = sanitized.vfs_assets;
+                            r.load_error = None;
+                        }
+                        Err(err) => {
+                            r.xml_content = None;
+                            r.vfs_assets.clear();
+                            r.load_error = Some(err.to_string());
+                        }
+                    }
+                }
+            } else {
+                if let Some(ref base) = opts.base_dir {
+                    let raw_p = PathBuf::from(uri);
+                    if !raw_p.is_absolute() {
+                        if let Some(ref mut r) = entity.robot {
+                            r.resolved_path = Some(base.join(raw_p).to_string_lossy().into_owned());
+                        }
+                    }
+                }
+                if !opts.sandbox_roots.is_empty() {
+                    if let Some(ref mut r) = entity.robot {
+                        r.load_error = Some(format!(
+                            "robot asset '{uri}' is missing or outside allowed sandbox roots"
+                        ));
+                    }
+                }
+            }
+        }
+        _ => {}
     }
 
     // Pass 2: collect rotation first (so `on()` projects the rotated half-extent accurately!)
@@ -857,13 +1032,19 @@ fn compile_entity(
                 )
                 .normalize();
                 let mut pos = DVec3::from_array(anchor.pos);
+                let mut local_off = [0.0; 3];
                 if let Some(off_arg) = find_arg(&m.args, "offset", 99) {
                     let off = eval_vec3(&off_arg.value, env, off_arg.span)?;
+                    local_off = off;
                     pos += anchor_q * DVec3::from_array(off);
                 }
                 let q = (anchor_q * user_rot).normalize();
                 entity.pose.pos = pos.to_array();
                 entity.pose.quat = [q.w, q.x, q.y, q.z];
+                if let Some(ref mut cam) = entity.camera {
+                    cam.mount_offset = local_off;
+                    cam.mount_quat = [user_rot.w, user_rot.x, user_rot.y, user_rot.z];
+                }
             }
             "offset" => {
                 let off = if m.args.len() == 3 && m.args.iter().all(|a| a.name.is_none()) {
@@ -990,7 +1171,7 @@ fn bottom_extent_along_normal(prim: &GeometryPrimitive, q: DQuat, normal: DVec3)
                 0.0
             }
         }
-        GeometryPrimitive::Robot { .. } => 0.05,
+        GeometryPrimitive::Robot { .. } => 0.0,
         _ => 0.0,
     }
 }
@@ -1426,13 +1607,57 @@ fn compile_joint(
     })
 }
 
-fn resolve_asset_path(raw: &str, base_dir: Option<&Path>) -> PathBuf {
+fn infer_robot_format(uri: &str) -> String {
+    let lower = uri.to_ascii_lowercase();
+    if lower.ends_with(".urdf") {
+        "urdf".to_string()
+    } else {
+        "mjcf".to_string()
+    }
+}
+
+fn eval_string_list(expr: &Expr, span: SourceSpan) -> Result<Vec<String>, CompileError> {
+    match expr {
+        Expr::List(items) | Expr::Tuple(items) => {
+            items.iter().map(|item| eval_string(item, span)).collect()
+        }
+        _ => Ok(vec![eval_string(expr, span)?]),
+    }
+}
+
+/// Resolve an asset file path across `base_dir` and ALL configured `sandbox_roots`,
+/// strictly enforcing `is_path_within_sandbox` BEFORE returning any path to be read.
+fn resolve_asset_path_multi(raw: &str, opts: &CompileOptions) -> Option<PathBuf> {
     let p = PathBuf::from(raw);
     if p.is_absolute() {
-        p
-    } else if let Some(base) = base_dir {
-        base.join(p)
-    } else {
-        p
+        if p.exists() && is_path_within_sandbox(&p, &opts.sandbox_roots) {
+            return Some(p);
+        }
+        return None;
     }
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(ref base) = opts.base_dir {
+        candidates.push(base.join(&p));
+    }
+    for root in &opts.sandbox_roots {
+        let cand = root.join(&p);
+        if !candidates.contains(&cand) {
+            candidates.push(cand);
+        }
+    }
+    if candidates.is_empty() {
+        candidates.push(p);
+    }
+
+    for cand in candidates {
+        if cand.exists() {
+            if is_path_within_sandbox(&cand, &opts.sandbox_roots) {
+                return Some(cand);
+            }
+            // Reject symlink/traversal escape immediately without falling through.
+            return None;
+        }
+    }
+    None
 }

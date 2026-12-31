@@ -23,6 +23,29 @@ _Static_assert(mjWARN_BADQVEL == 4, "mjWARN_BADQVEL ABI mismatch");
 _Static_assert(mjWARN_BADQACC == 5, "mjWARN_BADQACC ABI mismatch");
 _Static_assert(mjWARN_BADCTRL == 6, "mjWARN_BADCTRL ABI mismatch");
 _Static_assert(mjNWARNING == 7, "mjNWARNING ABI mismatch");
+_Static_assert(mjOBJ_BODY == 1, "mjOBJ_BODY ABI mismatch");
+_Static_assert(mjOBJ_JOINT == 3, "mjOBJ_JOINT ABI mismatch");
+_Static_assert(mjOBJ_GEOM == 5, "mjOBJ_GEOM ABI mismatch");
+_Static_assert(mjOBJ_SITE == 6, "mjOBJ_SITE ABI mismatch");
+_Static_assert(mjOBJ_CAMERA == 7, "mjOBJ_CAMERA ABI mismatch");
+_Static_assert(mjOBJ_MESH == 10, "mjOBJ_MESH ABI mismatch");
+_Static_assert(mjOBJ_ACTUATOR == 19, "mjOBJ_ACTUATOR ABI mismatch");
+_Static_assert(mjOBJ_SENSOR == 20, "mjOBJ_SENSOR ABI mismatch");
+_Static_assert(mjGEOM_PLANE == 0, "mjGEOM_PLANE ABI mismatch");
+_Static_assert(mjGEOM_SPHERE == 2, "mjGEOM_SPHERE ABI mismatch");
+_Static_assert(mjGEOM_CAPSULE == 3, "mjGEOM_CAPSULE ABI mismatch");
+_Static_assert(mjGEOM_ELLIPSOID == 4, "mjGEOM_ELLIPSOID ABI mismatch");
+_Static_assert(mjGEOM_CYLINDER == 5, "mjGEOM_CYLINDER ABI mismatch");
+_Static_assert(mjGEOM_BOX == 6, "mjGEOM_BOX ABI mismatch");
+_Static_assert(mjGEOM_MESH == 7, "mjGEOM_MESH ABI mismatch");
+_Static_assert(mjJNT_FREE == 0, "mjJNT_FREE ABI mismatch");
+_Static_assert(mjJNT_BALL == 1, "mjJNT_BALL ABI mismatch");
+_Static_assert(mjJNT_SLIDE == 2, "mjJNT_SLIDE ABI mismatch");
+_Static_assert(mjJNT_HINGE == 3, "mjJNT_HINGE ABI mismatch");
+_Static_assert(mjLIMITED_FALSE == 0, "mjLIMITED_FALSE ABI mismatch");
+_Static_assert(mjLIMITED_TRUE == 1, "mjLIMITED_TRUE ABI mismatch");
+_Static_assert(mjTRN_JOINT == 0, "mjTRN_JOINT ABI mismatch");
+_Static_assert(mjTRN_JOINTINPARENT == 1, "mjTRN_JOINTINPARENT ABI mismatch");
 #else
 typedef char actua_assert_warn_inertia[(mjWARN_INERTIA == 0) ? 1 : -1];
 typedef char actua_assert_warn_contactfull[(mjWARN_CONTACTFULL == 1) ? 1 : -1];
@@ -73,6 +96,8 @@ int actua_mj_model_nsite(const mjModel* m) { return m->nsite; }
 int actua_mj_model_ncam(const mjModel* m) { return m->ncam; }
 int actua_mj_model_neq(const mjModel* m) { return m->neq; }
 int actua_mj_model_nmesh(const mjModel* m) { return m->nmesh; }
+int actua_mj_model_nmeshvert(const mjModel* m) { return (int)m->nmeshvert; }
+int actua_mj_model_nmeshface(const mjModel* m) { return (int)m->nmeshface; }
 int actua_mj_model_nsensor(const mjModel* m) { return m->nsensor; }
 int actua_mj_model_nsensordata(const mjModel* m) { return m->nsensordata; }
 
@@ -98,6 +123,7 @@ double* actua_mj_model_body_inertia(mjModel* m) { return m->body_inertia; }
 const int* actua_mj_model_body_jntnum(const mjModel* m) { return m->body_jntnum; }
 const int* actua_mj_model_body_jntadr(const mjModel* m) { return m->body_jntadr; }
 const int* actua_mj_model_jnt_type(const mjModel* m) { return m->jnt_type; }
+const int* actua_mj_model_jnt_bodyid(const mjModel* m) { return m->jnt_bodyid; }
 const int* actua_mj_model_jnt_qposadr(const mjModel* m) { return m->jnt_qposadr; }
 const int* actua_mj_model_jnt_dofadr(const mjModel* m) { return m->jnt_dofadr; }
 int actua_mj_model_jnt_limited_at(const mjModel* m, int idx) {
@@ -107,8 +133,37 @@ int actua_mj_model_jnt_limited_at(const mjModel* m, int idx) {
 const double* actua_mj_model_jnt_range(const mjModel* m) { return m->jnt_range; }
 const int* actua_mj_model_geom_type(const mjModel* m) { return m->geom_type; }
 const int* actua_mj_model_geom_bodyid(const mjModel* m) { return m->geom_bodyid; }
+const int* actua_mj_model_geom_dataid(const mjModel* m) { return m->geom_dataid; }
 double* actua_mj_model_geom_size(mjModel* m) { return m->geom_size; }
 double* actua_mj_model_geom_friction(mjModel* m) { return m->geom_friction; }
+const float* actua_mj_model_geom_rgba(const mjModel* m) { return m->geom_rgba; }
+const double* actua_mj_model_geom_pos(const mjModel* m) { return m->geom_pos; }
+const double* actua_mj_model_geom_quat(const mjModel* m) { return m->geom_quat; }
+const int* actua_mj_model_site_bodyid(const mjModel* m) { return m->site_bodyid; }
+const double* actua_mj_model_site_pos(const mjModel* m) { return m->site_pos; }
+const double* actua_mj_model_site_quat(const mjModel* m) { return m->site_quat; }
+const int* actua_mj_model_cam_bodyid(const mjModel* m) { return m->cam_bodyid; }
+const double* actua_mj_model_cam_fovy(const mjModel* m) { return m->cam_fovy; }
+const double* actua_mj_model_cam_pos(const mjModel* m) { return m->cam_pos; }
+const double* actua_mj_model_cam_quat(const mjModel* m) { return m->cam_quat; }
+const int* actua_mj_model_mesh_vertadr(const mjModel* m) { return m->mesh_vertadr; }
+const int* actua_mj_model_mesh_vertnum(const mjModel* m) { return m->mesh_vertnum; }
+const int* actua_mj_model_mesh_faceadr(const mjModel* m) { return m->mesh_faceadr; }
+const int* actua_mj_model_mesh_facenum(const mjModel* m) { return m->mesh_facenum; }
+const float* actua_mj_model_mesh_vert(const mjModel* m) { return m->mesh_vert; }
+const int* actua_mj_model_mesh_face(const mjModel* m) { return m->mesh_face; }
+const int* actua_mj_model_actuator_trntype(const mjModel* m) { return m->actuator_trntype; }
+const int* actua_mj_model_actuator_trnid(const mjModel* m) { return m->actuator_trnid; }
+int actua_mj_model_actuator_forcelimited_at(const mjModel* m, int idx) {
+    if (m == NULL || idx < 0 || idx >= m->nu) return 0;
+    return m->actuator_forcelimited[idx] ? 1 : 0;
+}
+const double* actua_mj_model_actuator_forcerange(const mjModel* m) { return m->actuator_forcerange; }
+int actua_mj_model_actuator_ctrllimited_at(const mjModel* m, int idx) {
+    if (m == NULL || idx < 0 || idx >= m->nu) return 0;
+    return m->actuator_ctrllimited[idx] ? 1 : 0;
+}
+const double* actua_mj_model_actuator_ctrlrange(const mjModel* m) { return m->actuator_ctrlrange; }
 
 /* ---- mjData scalar & array pointers ---- */
 
@@ -133,6 +188,14 @@ const double* actua_mj_data_xquat(const mjData* d) { return d->xquat; }
 const double* actua_mj_data_xmat(const mjData* d) { return d->xmat; }
 const double* actua_mj_data_xipos(const mjData* d) { return d->xipos; }
 const double* actua_mj_data_cvel(const mjData* d) { return d->cvel; }
+const double* actua_mj_data_geom_xpos(const mjData* d) { return d->geom_xpos; }
+const double* actua_mj_data_geom_xmat(const mjData* d) { return d->geom_xmat; }
+const double* actua_mj_data_site_xpos(const mjData* d) { return d->site_xpos; }
+const double* actua_mj_data_site_xmat(const mjData* d) { return d->site_xmat; }
+const double* actua_mj_data_cam_xpos(const mjData* d) { return d->cam_xpos; }
+const double* actua_mj_data_cam_xmat(const mjData* d) { return d->cam_xmat; }
+const double* actua_mj_data_qfrc_actuator(const mjData* d) { return d->qfrc_actuator; }
+const double* actua_mj_data_actuator_force(const mjData* d) { return d->actuator_force; }
 const double* actua_mj_data_sensordata(const mjData* d) { return d->sensordata; }
 
 int actua_mj_data_solver_niter_max(const mjData* d) {
@@ -201,9 +264,119 @@ int actua_mj_data_get_contact(const mjModel* m, const mjData* d, int idx, ActuaM
 
 /* ---- mjSpec structural editing helpers ---- */
 
+mjsElement* actua_mjs_spec_element(mjSpec* s) { return s ? s->element : NULL; }
 mjsElement* actua_mjs_body_element(mjsBody* b) { return b ? b->element : NULL; }
+mjsElement* actua_mjs_frame_element(mjsFrame* f) { return f ? f->element : NULL; }
 mjsElement* actua_mjs_geom_element(mjsGeom* g) { return g ? g->element : NULL; }
 mjsElement* actua_mjs_joint_element(mjsJoint* j) { return j ? j->element : NULL; }
+mjsElement* actua_mjs_site_element(mjsSite* s) { return s ? s->element : NULL; }
+mjsElement* actua_mjs_camera_element(mjsCamera* c) { return c ? c->element : NULL; }
+mjsElement* actua_mjs_actuator_element(mjsActuator* a) { return a ? a->element : NULL; }
+
+const char* actua_mjs_element_name(mjsElement* e) {
+    if (!e) return NULL;
+    mjString* s = mjs_getName(e);
+    return s ? mjs_getString(s) : NULL;
+}
+
+void actua_mjs_frame_set_pose(mjsFrame* f, const double pos[3], const double quat[4]) {
+    if (!f) return;
+    f->pos[0] = pos[0];
+    f->pos[1] = pos[1];
+    f->pos[2] = pos[2];
+    f->quat[0] = quat[0];
+    f->quat[1] = quat[1];
+    f->quat[2] = quat[2];
+    f->quat[3] = quat[3];
+    f->alt.type = mjORIENTATION_QUAT;
+}
+
+void actua_mjs_site_set_pose(mjsSite* s, const double pos[3], const double quat[4]) {
+    if (!s) return;
+    s->pos[0] = pos[0];
+    s->pos[1] = pos[1];
+    s->pos[2] = pos[2];
+    s->quat[0] = quat[0];
+    s->quat[1] = quat[1];
+    s->quat[2] = quat[2];
+    s->quat[3] = quat[3];
+    s->alt.type = mjORIENTATION_QUAT;
+}
+
+void actua_mjs_site_get_pose(const mjsSite* s, double pos[3], double quat[4]) {
+    if (!s) return;
+    pos[0] = s->pos[0];
+    pos[1] = s->pos[1];
+    pos[2] = s->pos[2];
+    quat[0] = s->quat[0];
+    quat[1] = s->quat[1];
+    quat[2] = s->quat[2];
+    quat[3] = s->quat[3];
+}
+
+void actua_mjs_camera_configure(mjsCamera* c, const double pos[3], const double quat[4], double fovy) {
+    if (!c) return;
+    c->pos[0] = pos[0];
+    c->pos[1] = pos[1];
+    c->pos[2] = pos[2];
+    c->quat[0] = quat[0];
+    c->quat[1] = quat[1];
+    c->quat[2] = quat[2];
+    c->quat[3] = quat[3];
+    c->alt.type = mjORIENTATION_QUAT;
+    c->fovy = fovy;
+}
+
+/* mode: 0 = position/pd, 1 = motor/torque, 2 = velocity */
+const char* actua_mjs_actuator_configure(
+    mjsActuator* a,
+    const char* joint_name,
+    int mode,
+    double kp,
+    double kv,
+    double max_torque,
+    int has_ctrl_range,
+    double ctrl_min,
+    double ctrl_max
+) {
+    if (!a || !joint_name) return "null actuator or joint_name";
+    const char* err = NULL;
+    if (mode == 1) {
+        err = mjs_setToMotor(a);
+    } else if (mode == 2) {
+        err = mjs_setToVelocity(a, kv);
+    } else {
+        double kv_arr[1] = { kv };
+        err = mjs_setToPosition(a, kp, kv_arr, NULL, NULL, 0.0);
+    }
+    if (err != NULL && err[0] != '\0') {
+        return err;
+    }
+    a->trntype = mjTRN_JOINT;
+    mjs_setString(a->target, joint_name);
+    if (max_torque > 0.0) {
+        a->forcelimited = mjLIMITED_TRUE;
+        a->forcerange[0] = -max_torque;
+        a->forcerange[1] = max_torque;
+    }
+    if (has_ctrl_range != 0 && ctrl_min < ctrl_max) {
+        a->ctrllimited = mjLIMITED_TRUE;
+        a->ctrlrange[0] = ctrl_min;
+        a->ctrlrange[1] = ctrl_max;
+    }
+    return NULL;
+}
+
+int actua_mjs_joint_get_type(const mjsJoint* j) {
+    return j ? (int)j->type : -1;
+}
+
+int actua_mjs_joint_get_range(const mjsJoint* j, double out[2]) {
+    if (!j || !out) return 0;
+    out[0] = j->range[0];
+    out[1] = j->range[1];
+    return (j->limited == mjLIMITED_TRUE || (j->limited == mjLIMITED_AUTO && j->range[0] < j->range[1])) ? 1 : 0;
+}
 
 void actua_mjs_body_set_pose(mjsBody* b, const double pos[3], const double quat[4]) {
     if (!b) return;

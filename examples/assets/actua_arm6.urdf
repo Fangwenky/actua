@@ -1,0 +1,259 @@
+<?xml version="1.0"?>
+<!-- Copyright 2026 Actua Contributors - SPDX-License-Identifier: Apache-2.0 -->
+<!-- Self-contained pure Apache-2.0 6-DOF desktop manipulator + 2-finger parallel gripper (URDF) -->
+<robot name="actua_arm6">
+  <mujoco>
+    <compiler balanceinertia="true" discardvisual="true" fusestatic="false"/>
+  </mujoco>
+
+  <material name="actua_dark">
+    <color rgba="0.18 0.22 0.28 1.0"/>
+  </material>
+  <material name="actua_slate">
+    <color rgba="0.30 0.36 0.44 1.0"/>
+  </material>
+  <material name="actua_silver">
+    <color rgba="0.72 0.76 0.80 1.0"/>
+  </material>
+  <material name="actua_teal">
+    <color rgba="0.12 0.68 0.78 1.0"/>
+  </material>
+  <material name="actua_pad">
+    <color rgba="0.88 0.45 0.15 1.0"/>
+  </material>
+
+  <!-- Fixed desktop pedestal base (bottom at z=0.001m for zero table penetration) -->
+  <link name="base_link">
+    <inertial>
+      <origin xyz="0 0 0.030" rpy="0 0 0"/>
+      <mass value="1.80"/>
+      <inertia ixx="0.0024" iyy="0.0024" izz="0.0038" ixy="0" ixz="0" iyz="0"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0.030" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.065" length="0.058"/></geometry>
+      <material name="actua_dark"/>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0.030" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.065" length="0.058"/></geometry>
+    </collision>
+  </link>
+
+  <!-- Joint 1: Shoulder Pan (Z-axis) -->
+  <joint name="shoulder_pan" type="revolute">
+    <parent link="base_link"/>
+    <child link="shoulder_link"/>
+    <origin xyz="0 0 0.060" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-3.14159" upper="3.14159" effort="25.0" velocity="3.14"/>
+    <dynamics damping="0.6" friction="0.02"/>
+  </joint>
+
+  <link name="shoulder_link">
+    <inertial>
+      <origin xyz="0 0 0.038" rpy="0 0 0"/>
+      <mass value="0.95"/>
+      <inertia ixx="0.0012" iyy="0.0012" izz="0.0011" ixy="0" ixz="0" iyz="0"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0.038" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.048" length="0.068"/></geometry>
+      <material name="actua_teal"/>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0.038" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.048" length="0.068"/></geometry>
+    </collision>
+  </link>
+
+  <!-- Joint 2: Shoulder Lift (Y-axis) -->
+  <joint name="shoulder_lift" type="revolute">
+    <parent link="shoulder_link"/>
+    <child link="upper_arm_link"/>
+    <origin xyz="0 0 0.078" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-2.0944" upper="2.0944" effort="25.0" velocity="3.14"/>
+    <dynamics damping="0.6" friction="0.02"/>
+  </joint>
+
+  <link name="upper_arm_link">
+    <inertial>
+      <origin xyz="0 0 0.125" rpy="0 0 0"/>
+      <mass value="0.85"/>
+      <inertia ixx="0.0044" iyy="0.0044" izz="0.0005" ixy="0" ixz="0" iyz="0"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0.125" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.032" length="0.236"/></geometry>
+      <material name="actua_silver"/>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0.125" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.032" length="0.236"/></geometry>
+    </collision>
+  </link>
+
+  <!-- Joint 3: Elbow (Y-axis) -->
+  <joint name="elbow" type="revolute">
+    <parent link="upper_arm_link"/>
+    <child link="forearm_link"/>
+    <origin xyz="0 0 0.250" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-2.5307" upper="2.5307" effort="20.0" velocity="3.14"/>
+    <dynamics damping="0.5" friction="0.02"/>
+  </joint>
+
+  <link name="forearm_link">
+    <inertial>
+      <origin xyz="0 0 0.110" rpy="0 0 0"/>
+      <mass value="0.62"/>
+      <inertia ixx="0.0025" iyy="0.0025" izz="0.0003" ixy="0" ixz="0" iyz="0"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0.110" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.026" length="0.206"/></geometry>
+      <material name="actua_slate"/>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0.110" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.026" length="0.206"/></geometry>
+    </collision>
+  </link>
+
+  <!-- Joint 4: Wrist 1 Pitch (Y-axis) -->
+  <joint name="wrist_1" type="revolute">
+    <parent link="forearm_link"/>
+    <child link="wrist_1_link"/>
+    <origin xyz="0 0 0.220" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-2.7925" upper="2.7925" effort="12.0" velocity="4.0"/>
+    <dynamics damping="0.35" friction="0.01"/>
+  </joint>
+
+  <link name="wrist_1_link">
+    <inertial>
+      <origin xyz="0 0 0.028" rpy="0 0 0"/>
+      <mass value="0.28"/>
+      <inertia ixx="0.00018" iyy="0.00018" izz="0.00010" ixy="0" ixz="0" iyz="0"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0.028" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.022" length="0.048"/></geometry>
+      <material name="actua_teal"/>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0.028" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.022" length="0.048"/></geometry>
+    </collision>
+  </link>
+
+  <!-- Joint 5: Wrist 2 Roll (Z-axis) -->
+  <joint name="wrist_2" type="revolute">
+    <parent link="wrist_1_link"/>
+    <child link="wrist_2_link"/>
+    <origin xyz="0 0 0.056" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-3.14159" upper="3.14159" effort="10.0" velocity="4.0"/>
+    <dynamics damping="0.30" friction="0.01"/>
+  </joint>
+
+  <link name="wrist_2_link">
+    <inertial>
+      <origin xyz="0 0 0.026" rpy="0 0 0"/>
+      <mass value="0.24"/>
+      <inertia ixx="0.00014" iyy="0.00014" izz="0.00009" ixy="0" ixz="0" iyz="0"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0.026" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.020" length="0.044"/></geometry>
+      <material name="actua_silver"/>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0.026" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.020" length="0.044"/></geometry>
+    </collision>
+  </link>
+
+  <!-- Joint 6: Wrist 3 Tool Pitch (Y-axis) -->
+  <joint name="wrist_3" type="revolute">
+    <parent link="wrist_2_link"/>
+    <child link="wrist_3_link"/>
+    <origin xyz="0 0 0.052" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-3.14159" upper="3.14159" effort="10.0" velocity="4.0"/>
+    <dynamics damping="0.25" friction="0.01"/>
+  </joint>
+
+  <!-- End-effector palm & gripper mount -->
+  <link name="wrist_3_link">
+    <inertial>
+      <origin xyz="0 0 0.015" rpy="0 0 0"/>
+      <mass value="0.22"/>
+      <inertia ixx="0.00020" iyy="0.00008" izz="0.00022" ixy="0" ixz="0" iyz="0"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0.015" rpy="0 0 0"/>
+      <geometry><box size="0.040 0.096 0.024"/></geometry>
+      <material name="actua_dark"/>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0.015" rpy="0 0 0"/>
+      <geometry><box size="0.040 0.096 0.024"/></geometry>
+    </collision>
+  </link>
+
+  <!-- Parallel-Jaw Gripper: Left Finger (prismatic +Y) -->
+  <joint name="finger_left_joint" type="prismatic">
+    <parent link="wrist_3_link"/>
+    <child link="gripper_left"/>
+    <origin xyz="0 0.008 0.030" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="0.002" upper="0.042" effort="30.0" velocity="0.20"/>
+    <dynamics damping="2.0" friction="0.05"/>
+  </joint>
+
+  <link name="gripper_left">
+    <inertial>
+      <origin xyz="0 0.006 0.035" rpy="0 0 0"/>
+      <mass value="0.06"/>
+      <inertia ixx="0.000028" iyy="0.000028" izz="0.000008" ixy="0" ixz="0" iyz="0"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0.006 0.035" rpy="0 0 0"/>
+      <geometry><box size="0.024 0.012 0.066"/></geometry>
+      <material name="actua_pad"/>
+    </visual>
+    <collision>
+      <origin xyz="0 0.006 0.035" rpy="0 0 0"/>
+      <geometry><box size="0.024 0.012 0.066"/></geometry>
+    </collision>
+  </link>
+
+  <!-- Parallel-Jaw Gripper: Right Finger (prismatic -Y) -->
+  <joint name="finger_right_joint" type="prismatic">
+    <parent link="wrist_3_link"/>
+    <child link="gripper_right"/>
+    <origin xyz="0 -0.008 0.030" rpy="0 0 0"/>
+    <axis xyz="0 -1 0"/>
+    <limit lower="0.002" upper="0.042" effort="30.0" velocity="0.20"/>
+    <dynamics damping="2.0" friction="0.05"/>
+  </joint>
+
+  <link name="gripper_right">
+    <inertial>
+      <origin xyz="0 -0.006 0.035" rpy="0 0 0"/>
+      <mass value="0.06"/>
+      <inertia ixx="0.000028" iyy="0.000028" izz="0.000008" ixy="0" ixz="0" iyz="0"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 -0.006 0.035" rpy="0 0 0"/>
+      <geometry><box size="0.024 0.012 0.066"/></geometry>
+      <material name="actua_pad"/>
+    </visual>
+    <collision>
+      <origin xyz="0 -0.006 0.035" rpy="0 0 0"/>
+      <geometry><box size="0.024 0.012 0.066"/></geometry>
+    </collision>
+  </link>
+</robot>

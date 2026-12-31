@@ -308,7 +308,7 @@ impl TimelineStore {
             let mut ev_cursor = 0usize;
 
             while cur_step < seg_node.step {
-                clear_expired_wrenches(cur_step, kernel, &mut active_wrenches)?;
+                clear_expired_wrenches(cur_step, kernel, &mut active_wrenches, &mut arbiter)?;
 
                 while ev_cursor < seg_events.len() && seg_events[ev_cursor].step <= cur_step {
                     let ev = &seg_events[ev_cursor];
@@ -413,7 +413,7 @@ impl TimelineStore {
         let mut staged_keyframes: Vec<KeyframeSnapshot> = Vec::new();
 
         for cur_step in start_step..end_step {
-            clear_expired_wrenches(cur_step, kernel, &mut active_wrenches)?;
+            clear_expired_wrenches(cur_step, kernel, &mut active_wrenches, &mut arbiter)?;
 
             // Apply all interventions scheduled for `cur_step`
             while ev_cursor < interventions.len() && interventions[ev_cursor].step <= cur_step {
@@ -907,17 +907,24 @@ fn clear_expired_wrenches(
     cur_step: u64,
     kernel: &mut dyn SimKernel,
     active_wrenches: &mut BTreeMap<String, u64>,
+    arbiter: &mut ArbiterState,
 ) -> Result<(), TimelineError> {
     let expired: Vec<String> = active_wrenches
         .iter()
         .filter(|&(_, &clear_step)| cur_step >= clear_step)
         .map(|(name, _)| name.clone())
         .collect();
+    if expired.is_empty() {
+        return Ok(());
+    }
     for name in expired {
         active_wrenches.remove(&name);
         if let Some(body) = kernel.resolve_body(&name) {
             kernel.apply_perturbation(&Perturbation::ClearWrench { body })?;
         }
+    }
+    if active_wrenches.is_empty() {
+        arbiter.recover_from_perturbation();
     }
     Ok(())
 }
@@ -948,7 +955,7 @@ pub fn replay_from_root(
     let dt_s = kernel.dt();
 
     for cur_step in 0..total_steps {
-        clear_expired_wrenches(cur_step, kernel, &mut active_wrenches)?;
+        clear_expired_wrenches(cur_step, kernel, &mut active_wrenches, &mut arbiter)?;
 
         while ev_cursor < sorted_events.len() && sorted_events[ev_cursor].step <= cur_step {
             let ev = &sorted_events[ev_cursor];
@@ -1017,6 +1024,9 @@ fn apply_intervention_event(
                     torque: *torque,
                 })?;
                 active_wrenches.insert(name.clone(), ev.step + (*duration_steps).max(1));
+                if *arbiter == ArbiterState::PolicyAutonomous {
+                    *arbiter = ArbiterState::PolicyUnderPerturbation;
+                }
             }
         }
         InterventionPayload::DragForce {
@@ -1044,6 +1054,9 @@ fn apply_intervention_event(
                         torque: [0.0; 3],
                     })?;
                     active_wrenches.insert(name.clone(), ev.step + 1);
+                    if *arbiter == ArbiterState::PolicyAutonomous {
+                        *arbiter = ArbiterState::PolicyUnderPerturbation;
+                    }
                 }
             }
         }

@@ -39,6 +39,8 @@ pub struct StudioSession {
     pub compare_branch_id: Option<String>,
     last_handoff_tick: Option<Instant>,
     takeover_started: Option<(u64, f64)>,
+    perturbation_clear_step: Option<u64>,
+    perturbation_settle_deadline: Option<Instant>,
 
     scene: SceneSpec,
     store: TimelineStore,
@@ -116,6 +118,8 @@ impl StudioSession {
             compare_branch_id: None,
             last_handoff_tick: None,
             takeover_started: None,
+            perturbation_clear_step: None,
+            perturbation_settle_deadline: None,
             scene,
             store,
             kernels,
@@ -242,6 +246,40 @@ impl StudioSession {
                 blend_duration_ms: total_ms.round() as u64,
                 reason: Some("handoff_blend_completed".to_string()),
             });
+        }
+        None
+    }
+
+    /// Automatically recover from `POLICY_UNDER_PERTURBATION` back to `POLICY_AUTONOMOUS`
+    /// once the active perturbation duration steps have completed or the settle window elapses.
+    pub fn poll_perturbation_recovery(&mut self) -> Option<ServerToClientMessage> {
+        if self.arbiter != ArbiterState::PolicyUnderPerturbation {
+            self.perturbation_clear_step = None;
+            self.perturbation_settle_deadline = None;
+            return None;
+        }
+        let step_done = self
+            .perturbation_clear_step
+            .is_some_and(|clear_s| self.current_step() >= clear_s);
+        let wall_done = !self.playing
+            && self
+                .perturbation_settle_deadline
+                .is_some_and(|dl| Instant::now() >= dl);
+        if step_done || wall_done {
+            self.perturbation_clear_step = None;
+            self.perturbation_settle_deadline = None;
+            if let Ok((prev, new_state)) =
+                self.transition_arbiter(ArbiterState::PolicyAutonomous, false)
+            {
+                return Some(ServerToClientMessage::ControlStateChange {
+                    prev_state: prev,
+                    new_state,
+                    sim_step: self.current_step(),
+                    reset_action_chunk: false,
+                    blend_duration_ms: 0,
+                    reason: Some("perturbation_recovered".to_string()),
+                });
+            }
         }
         None
     }
@@ -433,6 +471,8 @@ impl StudioSession {
             PlaybackAction::Pause => {
                 self.playing = false;
                 self.last_handoff_tick = None;
+                self.perturbation_clear_step = None;
+                self.perturbation_settle_deadline = None;
                 if let Ok((prev, new_state)) =
                     self.transition_arbiter(ArbiterState::HumanPausedEdit, false)
                 {
@@ -451,7 +491,14 @@ impl StudioSession {
                 self.playing = false;
                 let n = step.unwrap_or(1).max(1);
                 match self.step_active(n) {
-                    Ok(frame) => vec![frame],
+                    Ok(_) => {
+                        let mut msgs = Vec::new();
+                        if let Some(rec) = self.poll_perturbation_recovery() {
+                            msgs.push(rec);
+                        }
+                        msgs.push(self.build_pose_frame());
+                        msgs
+                    }
                     Err(_) => vec![],
                 }
             }
@@ -688,10 +735,21 @@ impl StudioSession {
                     Ok(s) => s,
                     Err(_) => return out,
                 };
+                let duration_steps = payload
+                    .as_ref()
+                    .and_then(|v| v.get("duration_steps"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(5)
+                    .max(1);
+                let new_clear_step = head_step.saturating_add(duration_steps);
+                self.perturbation_clear_step = Some(
+                    self.perturbation_clear_step
+                        .map_or(new_clear_step, |prev| prev.max(new_clear_step)),
+                );
                 let ev_payload = InterventionPayload::ApplyWrench {
                     force,
                     torque: [0.0; 3],
-                    duration_steps: 5,
+                    duration_steps,
                 };
                 let tl_ev = InterventionEvent {
                     event_id: 0,
@@ -717,6 +775,18 @@ impl StudioSession {
                     self.kernels.insert(active.clone(), k);
                     self.record_active_contacts(&active);
                 }
+                let remaining_steps = self
+                    .perturbation_clear_step
+                    .unwrap_or(new_clear_step)
+                    .saturating_sub(self.current_step());
+                let settle_dur =
+                    std::time::Duration::from_nanos(remaining_steps.saturating_mul(self.dt_ns))
+                        .max(std::time::Duration::from_millis(200));
+                let new_deadline = Instant::now() + settle_dur;
+                self.perturbation_settle_deadline = Some(
+                    self.perturbation_settle_deadline
+                        .map_or(new_deadline, |prev| prev.max(new_deadline)),
+                );
                 let t_s = self.current_time_s();
                 let op_id = format!("op_{:04}", self.next_evt_seq);
                 if let Some(bm) = self.branch_meta.get_mut(&active) {
@@ -901,6 +971,8 @@ impl StudioSession {
                 {
                     self.playing = false;
                     self.last_handoff_tick = None;
+                    self.perturbation_clear_step = None;
+                    self.perturbation_settle_deadline = None;
                     self.takeover_started = Some((step, self.current_time_s()));
                     out.push(ServerToClientMessage::ControlStateChange {
                         prev_state: prev,

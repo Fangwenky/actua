@@ -375,4 +375,236 @@ part = mesh("cube.stl") | mat("aluminum") | at(0, 0, 0.2m)
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn secondary_root_mesh_on_table_top_grounds_exact_resting_z_and_sweep() {
+        let base =
+            std::env::temp_dir().join(format!("actua-mcp-multiroot-z-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root1 = base.join("primary_root");
+        let root2 = base.join("secondary_root");
+        std::fs::create_dir_all(&root1).unwrap();
+        std::fs::create_dir_all(&root2).unwrap();
+
+        // Asymmetric centered OBJ box with z in [-0.04, +0.06] in the SECONDARY --root!
+        // If Pass 3 did not load the mesh before solving `on(table.top)`, bottom_extent would be 0.0
+        // and the box would penetrate `table` by 40mm (failing PHY-E001)!
+        let obj_box = "\
+v -0.05 -0.05 -0.04
+v  0.05 -0.05 -0.04
+v  0.05  0.05 -0.04
+v -0.05  0.05 -0.04
+v -0.05 -0.05  0.06
+v  0.05 -0.05  0.06
+v  0.05  0.05  0.06
+v -0.05  0.05  0.06
+f 1 3 2
+f 1 4 3
+f 5 6 7
+f 5 7 8
+f 1 2 6
+f 1 6 5
+f 3 4 8
+f 3 8 7
+f 1 5 8
+f 1 8 4
+f 2 3 7
+f 2 7 6
+";
+        std::fs::write(root2.join("offset_part.obj"), obj_box).unwrap();
+
+        let sb = Sandbox::new(vec![root1.clone(), root2.clone()]).unwrap();
+        let mut session = McpSession::new(sb);
+
+        let dsl = r#"
+world { gravity: -9.81 m/s^2, dt: 2ms, seed: 42 }
+param part_mu = 0.4 range(0.1 .. 0.9)
+floor = plane() | mat("concrete")
+table = box(1.0m, 1.0m, 0.75m) | static | mat("wood") | on(floor.top, at=(0, 0))
+part = mesh("offset_part.obj", unit="m") | mat("aluminum", mu=part_mu) | on(table.top)
+"#;
+        let def = session
+            .dispatch_tool("define", &json!({ "code": dsl, "strict": true }))
+            .unwrap();
+        assert_eq!(
+            def.json["committed"], true,
+            "secondary-root mesh with zero-offset on(table.top) must ground cleanly without PHY-E001: {}",
+            def.json
+        );
+        assert_eq!(def.json["rolled_back"], false);
+
+        // Verify exact resting Z height: table.top = 0.7501m, mesh bottom = -0.04m, clearance = 0.0001m -> ~0.7902m
+        let obs = session
+            .dispatch_tool("observe", &json!({ "detail": "state" }))
+            .unwrap();
+        let bodies = obs.json["bodies"].as_array().unwrap();
+        let part_body = bodies.iter().find(|b| b["name"] == "part").unwrap();
+        let z = part_body["pos"][2].as_f64().unwrap();
+        let expected_z = 0.75 + 0.0001 + 0.04 + 0.0001;
+        assert!(
+            (z - expected_z).abs() < 1e-3,
+            "expected exact grounded Z ~{expected_z:.4}m, got {z:.4}m"
+        );
+
+        // Also verify `simulate` sweep resolves the secondary-root mesh cleanly!
+        let sweep = session
+            .dispatch_tool(
+                "simulate",
+                &json!({
+                    "steps": 10,
+                    "sweep": [
+                        { "branch": "sw_lo", "params": { "part_mu": 0.2 } },
+                        { "branch": "sw_hi", "params": { "part_mu": 0.8 } }
+                    ]
+                }),
+            )
+            .unwrap();
+        assert_eq!(sweep.json["status"], "completed");
+        assert_eq!(sweep.json["runs"].as_array().unwrap().len(), 2);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn p0_1_p1_1_p2_1_mcp_blocks_nested_robot_xml_escapes_nul_bytes_and_invalid_files() {
+        let base = std::env::temp_dir().join(format!("actua-mcp-robot-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(root.join("meshes")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let tiny_obj = "\
+v 0 0 0
+v 0.1 0 0
+v 0 0.1 0
+v 0 0 0.1
+f 1 3 2
+f 1 2 4
+f 2 3 4
+f 3 1 4
+";
+        std::fs::write(outside.join("secret.xml"), "<mujoco><worldbody/></mujoco>").unwrap();
+        std::fs::write(outside.join("mug.obj"), tiny_obj).unwrap();
+        std::fs::write(root.join("meshes/ok.obj"), tiny_obj).unwrap();
+
+        // Prepare malicious robot XML files strictly INSIDE --root
+        std::fs::write(
+            root.join("inc_passwd.xml"),
+            "<mujoco><include file=\"/etc/passwd\"/><worldbody/></mujoco>",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("inc_outside.xml"),
+            format!(
+                "<mujoco><include file=\"{}\"/><worldbody/></mujoco>",
+                outside.join("secret.xml").display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("mesh_outside.urdf"),
+            format!(
+                "<robot name=\"r\"><link name=\"l\"><visual><geometry><mesh filename=\"{}\"/></geometry></visual></link></robot>",
+                outside.join("mug.obj").display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("xxe.xml"),
+            "<!DOCTYPE foo [ <!ENTITY x SYSTEM \"file:///etc/passwd\"> ]><mujoco><worldbody/></mujoco>",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("is_a_dir")).unwrap();
+        std::fs::write(root.join("bad_utf8.xml"), [0xFFu8, 0xFE, 0x80]).unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.join("mug.obj"), root.join("sym_mug.obj")).unwrap();
+            std::fs::write(
+                root.join("sym_mesh.xml"),
+                "<mujoco><asset><mesh name=\"m\" file=\"sym_mug.obj\"/></asset><worldbody/></mujoco>",
+            )
+            .unwrap();
+        }
+
+        // Valid robot XML with nested <include> + <mesh> strictly INSIDE --root
+        std::fs::write(
+            root.join("sub_link.xml"),
+            r#"<mujocoinclude>
+  <asset><mesh name="ok_mesh" file="meshes/ok.obj"/></asset>
+  <worldbody>
+    <body name="base_link" pos="0 0 0.2">
+      <joint name="j0" type="hinge" axis="0 0 1" range="-1.5 1.5"/>
+      <geom name="ok_geom" type="mesh" mesh="ok_mesh" mass="0.5"/>
+    </body>
+  </worldbody>
+</mujocoinclude>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("valid_nested.xml"),
+            "<mujoco><include file=\"sub_link.xml\"/></mujoco>",
+        )
+        .unwrap();
+
+        let sb = Sandbox::new(vec![root.clone()]).unwrap();
+        let mut session = McpSession::new(sb);
+
+        let mut evil_cases = vec![
+            ("inc_passwd.xml", "mjcf"),
+            ("inc_outside.xml", "mjcf"),
+            ("mesh_outside.urdf", "urdf"),
+            ("xxe.xml", "mjcf"),
+            ("is_a_dir", "mjcf"),
+            ("bad_utf8.xml", "mjcf"),
+        ];
+        #[cfg(unix)]
+        evil_cases.push(("sym_mesh.xml", "mjcf"));
+
+        for (fname, fmt) in evil_cases {
+            let dsl = format!(
+                "world {{ gravity: -9.81 m/s^2, dt: 2ms, seed: 1 }}\nfloor = plane() | mat(\"concrete\")\narm = robot(\"{fname}\", format=\"{fmt}\")\n"
+            );
+            let res = session
+                .dispatch_tool("define", &json!({ "code": dsl, "strict": true }))
+                .unwrap();
+            assert_eq!(
+                res.json["committed"], false,
+                "malicious/invalid robot '{fname}' must NOT commit: {}",
+                res.json
+            );
+            assert_eq!(res.json["rolled_back"], true);
+            assert!(
+                res.json["lints"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|d| d["code"] == "PHY-E006"),
+                "expected PHY-E006 for '{fname}', got {}",
+                res.json
+            );
+        }
+
+        // P1-1: DSL containing NUL byte in ee(site=...) must return clean rollback, never panic!
+        let nul_dsl = "world { gravity: -9.81 m/s^2, dt: 2ms, seed: 1 }\nfloor = plane() | mat(\"concrete\")\narm = robot(\"builtin://actua_arm6\", format=\"mjcf\") | ee(site=\"ee\0evil\")\n";
+        let nul_res = session
+            .dispatch_tool("define", &json!({ "code": nul_dsl, "strict": true }))
+            .unwrap();
+        assert_eq!(nul_res.json["committed"], false);
+        assert_eq!(nul_res.json["rolled_back"], true);
+
+        // Valid nested <include> + <mesh> inside --root commits cleanly via VFS!
+        let ok_dsl = "world { gravity: -9.81 m/s^2, dt: 2ms, seed: 1 }\nfloor = plane() | mat(\"concrete\")\narm = robot(\"valid_nested.xml\", format=\"mjcf\") | at(0, 0, 0.2m)\n";
+        let ok_res = session
+            .dispatch_tool("define", &json!({ "code": ok_dsl, "strict": true }))
+            .unwrap();
+        assert_eq!(
+            ok_res.json["committed"], true,
+            "valid nested robot inside --root must commit cleanly via VFS: {}",
+            ok_res.json
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
