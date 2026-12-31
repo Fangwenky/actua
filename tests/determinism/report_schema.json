@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Actua Determinism Verification Report",
+  "type": "object",
+  "required": ["mode", "platform", "passed"],
+  "properties": {
+    "mode": {
+      "type": "string",
+      "enum": ["self_test", "run", "replay"]
+    },
+    "passed": {
+      "type": "boolean"
+    },
+    "platform": {
+      "type": "object",
+      "required": [
+        "os",
+        "arch",
+        "platform_tag_prefix",
+        "execution_tier",
+        "bit_exact_authoritative",
+        "timestamp_utc"
+      ],
+      "properties": {
+        "os": { "type": "string" },
+        "os_release": { "type": "string" },
+        "arch": { "type": "string" },
+        "platform_tag_prefix": { "type": "string" },
+        "python_version": { "type": "string" },
+        "actua_version": { "type": "string" },
+        "execution_tier": { "type": "string", "enum": ["native", "wasm-preview"] },
+        "bit_exact_authoritative": { "type": "boolean" },
+        "precision_boundary_note": { "type": "string" },
+        "timestamp_utc": { "type": "string" }
+      }
+    },
+    "inputs": {
+      "type": "object",
+      "properties": {
+        "scene": { "type": ["string", "null"] },
+        "log": { "type": ["string", "null"] },
+        "bundle": { "type": ["string", "null"] },
+        "seed": { "type": "integer" },
+        "steps": { "type": ["integer", "null"] },
+        "duration_s": { "type": ["number", "null"] }
+      }
+    },
+    "result": {
+      "type": "object",
+      "required": [
+        "runs_requested",
+        "runs_executed",
+        "passed",
+        "bit_exact",
+        "baseline_sha256",
+        "divergent_runs_count",
+        "first_divergent_run_index"
+      ],
+      "properties": {
+        "runs_requested": { "type": "integer", "minimum": 2 },
+        "runs_executed": { "type": "integer", "minimum": 0 },
+        "passed": { "type": "boolean" },
+        "bit_exact": { "type": "boolean" },
+        "baseline_sha256": { "type": ["string", "null"] },
+        "baseline_reported_hash": { "type": ["string", "null"] },
+        "divergent_runs_count": { "type": "integer", "minimum": 0 },
+        "first_divergent_run_index": { "type": ["integer", "null"] },
+        "first_divergent_run_number": { "type": ["integer", "null"] },
+        "divergences": { "type": "array", "items": { "type": "object" } },
+        "timing_ms": {
+          "type": "object",
+          "properties": {
+            "min": { "type": "number" },
+            "median": { "type": "number" },
+            "max": { "type": "number" },
+            "total": { "type": "number" }
+          }
+        }
+      }
+    }
+  }
+}

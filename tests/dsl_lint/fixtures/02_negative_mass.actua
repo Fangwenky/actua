@@ -1,0 +1,17 @@
+# Negative Fixture 02: Negative Mass / Invalid Inertia (PHY-E002)
+# Expected: ERROR PHY-E002 (invalid_mass_inertia), strict rollback (committed=false, rolled_back=true)
+# bad_block declares mass(-2.5kg) <= 0 while placed cleanly on floor.top to isolate PHY-E002.
+
+world {
+  gravity: -9.81 m/s^2
+  dt: 2ms
+  integrator: "rk4"
+  seed: 42
+}
+
+floor = plane() | mat("concrete")
+
+bad_block = box(0.15m, 0.15m, 0.15m)
+  | mat("steel")
+  | mass(-2.5kg)
+  | on(floor.top, at=(0, 0))

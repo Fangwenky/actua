@@ -1,0 +1,24 @@
+# Negative Fixture 04: Oversized Timestep / Numerical Instability (PHY-E005)
+# Expected: ERROR PHY-E005 (numerical_instability), strict rollback (committed=false, rolled_back=true)
+# world.dt=500ms with stiff hinge kp=50000 on 0.1kg pendulum yields omega_max * dt >> 1.2 (CFL violation).
+
+world {
+  gravity: -9.81 m/s^2
+  dt: 500ms
+  integrator: "euler"
+  seed: 42
+}
+
+floor = plane() | mat("concrete")
+
+base = box(0.20m, 0.20m, 0.10m)
+  | static
+  | mat("steel")
+  | on(floor.top, at=(0, 0))
+
+pendulum = box(0.05m, 0.05m, 0.20m)
+  | mat("steel")
+  | mass(0.1kg)
+  | on(base.top, at=(0, 0))
+
+joint stiff_pivot: hinge(base.top, pendulum.bottom, axis=(0, 1, 0), limit=(-90deg, 90deg), kp=50000, kd=1)

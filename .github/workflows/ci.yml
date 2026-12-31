@@ -1,0 +1,172 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  rust-check:
+    name: Rust Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check for Rust workspace
+        id: check-cargo
+        shell: bash
+        run: |
+          if [[ -f "Cargo.toml" ]]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Found Cargo.toml; running full Rust workspace checks."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "Cargo.toml is not present yet (pending SimCore workspace PR); skipping rust-check cleanly."
+          fi
+
+      - name: Install Rust stable toolchain
+        if: steps.check-cargo.outputs.exists == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        if: steps.check-cargo.outputs.exists == 'true'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        if: steps.check-cargo.outputs.exists == 'true'
+        run: cargo fmt --check
+
+      - name: Run Clippy
+        if: steps.check-cargo.outputs.exists == 'true'
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Cargo tests
+        if: steps.check-cargo.outputs.exists == 'true'
+        run: cargo test --workspace
+
+  web-studio:
+    name: Web Studio Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check for Web Studio package
+        id: check-studio
+        shell: bash
+        run: |
+          if [[ -f "apps/studio/package.json" ]]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Found apps/studio/package.json; running Web Studio checks."
+            if [[ -f "apps/studio/package-lock.json" ]]; then
+              echo "has_lockfile=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "has_lockfile=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "has_lockfile=false" >> "$GITHUB_OUTPUT"
+            echo "apps/studio/package.json is not present yet (pending SimWeb PR); skipping web-studio cleanly."
+          fi
+
+      - name: Setup Node.js (with npm cache)
+        if: steps.check-studio.outputs.exists == 'true' && steps.check-studio.outputs.has_lockfile == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/studio/package-lock.json
+
+      - name: Setup Node.js (no lockfile fallback)
+        if: steps.check-studio.outputs.exists == 'true' && steps.check-studio.outputs.has_lockfile == 'false'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        if: steps.check-studio.outputs.exists == 'true'
+        working-directory: apps/studio
+        shell: bash
+        run: |
+          if [[ -f "package-lock.json" ]]; then
+            npm ci
+          else
+            echo "::warning::apps/studio/package-lock.json not found; falling back to npm install. Commit package-lock.json for reproducible builds."
+            npm install
+          fi
+
+      - name: Type-check Web Studio
+        if: steps.check-studio.outputs.exists == 'true'
+        working-directory: apps/studio
+        run: npx tsc --noEmit
+
+      - name: Build Web Studio
+        if: steps.check-studio.outputs.exists == 'true'
+        working-directory: apps/studio
+        run: npm run build
+
+      - name: Run Web Studio tests
+        if: steps.check-studio.outputs.exists == 'true'
+        working-directory: apps/studio
+        shell: bash
+        run: |
+          HAS_TEST_SCRIPT=$(node -e "
+            const pkg = require('./package.json');
+            const script = pkg.scripts && pkg.scripts.test ? pkg.scripts.test.trim() : '';
+            console.log(script.length > 0 ? 'true' : 'false');
+          ")
+          if [[ "$HAS_TEST_SCRIPT" == "true" ]]; then
+            npm test
+          else
+            echo "No 'test' script defined in apps/studio/package.json yet; skipping frontend unit tests."
+          fi
+
+  m1-gates:
+    name: M1 QA Gates
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install QA gate dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          pip install tiktoken pyyaml
+
+      - name: Validate workflow YAML
+        run: |
+          python3 -c "import yaml, pathlib; yaml.safe_load(pathlib.Path('.github/workflows/ci.yml').read_text(encoding='utf-8')); print('ci.yml YAML syntax valid')"
+
+      - name: Validate DSL lint negative fixtures and manifest
+        run: |
+          python3 tests/dsl_lint/validate_lint_fixtures.py --auto-detect
+
+      - name: Enforce MCP tools/list o200k_base token budget (< 1,000 tokens)
+        run: |
+          python3 tests/mcp_budget/check_mcp_budget.py \
+            --input tests/mcp_budget/tools_list_baseline.json \
+            --limit 1000 \
+            --strict-tokenizer \
+            --markdown-out /tmp/mcp_budget_report.md
+          cat /tmp/mcp_budget_report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run determinism regression harness self-test
+        run: |
+          python3 tests/determinism/verify_determinism.py --self-test --runs 100

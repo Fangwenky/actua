@@ -1,0 +1,23 @@
+# Negative Fixture 01: Initial Penetration (PHY-E001)
+# Expected: ERROR PHY-E001 (interpenetration), strict rollback (committed=false, rolled_back=true)
+# table spans z=[0.00m, 0.10m]; slider (height 0.20m) centered at z=0.18m has bottom at z=0.08m,
+# resulting in 20mm initial interpenetration (> 2mm PHY-E001 error threshold).
+
+world {
+  gravity: -9.81 m/s^2
+  dt: 2ms
+  integrator: "rk4"
+  seed: 42
+}
+
+floor = plane() | mat("concrete")
+
+table = box(1.00m, 1.00m, 0.10m)
+  | static
+  | mat("wood")
+  | at(0, 0, 0.05m)
+
+slider = box(0.20m, 0.20m, 0.20m)
+  | mat("aluminum")
+  | mass(0.5kg)
+  | at(0, 0, 0.18m)
