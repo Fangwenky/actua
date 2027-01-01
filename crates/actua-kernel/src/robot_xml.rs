@@ -8,7 +8,9 @@
 //! URI scheme escapes (`package://`, `file://`, etc.), include cycles, and memory DoS (> 16 MiB)
 //! BEFORE any XML ever reaches MuJoCo's `mj_parseXML` / `mj_parseXMLString`.
 
+use crate::collada::convert_dae_to_obj;
 use crate::lint::is_path_within_sandbox;
+use crate::types::UrdfMimicJoint;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -16,10 +18,12 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
 
-/// Maximum allowed size of any single URDF/MJCF XML or referenced nested asset (16 MiB).
+/// Maximum allowed size of any single URDF/MJCF XML text file (16 MiB).
 pub const MAX_ROBOT_XML_FILE_BYTES: usize = 16 * 1024 * 1024;
-/// Maximum total preloaded byte budget across root XML + all included XMLs + all assets (16 MiB).
-pub const MAX_ROBOT_XML_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum allowed size of any single referenced binary mesh/texture asset (32 MiB).
+pub const MAX_ROBOT_MESH_ASSET_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum total preloaded byte budget across root XML + all included XMLs + all assets (128 MiB).
+pub const MAX_ROBOT_XML_TOTAL_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum `<include>` / `<model>` nesting depth.
 pub const MAX_ROBOT_XML_INCLUDE_DEPTH: usize = 16;
 
@@ -55,7 +59,7 @@ pub enum RobotXmlError {
 }
 
 /// Sanitized URDF/MJCF root XML plus all validated nested XML/asset buffers keyed by flat VFS names.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SanitizedRobotXml {
     /// Rewritten root XML with all nested file references pointing to flat VFS keys
     /// and all `<compiler meshdir/assetdir/texturedir>` attributes removed.
@@ -63,6 +67,8 @@ pub struct SanitizedRobotXml {
     /// Preloaded nested XML includes and binary/text assets (meshes, textures, hfields, skins),
     /// keyed by flat, slash-free VFS filenames ready for `mj_addBufferVFS`.
     pub vfs_assets: BTreeMap<String, Vec<u8>>,
+    /// URDF `<mimic>` joint constraints extracted for MuJoCo `mjEQ_JOINT` conversion (G7d).
+    pub mimic_joints: Vec<UrdfMimicJoint>,
 }
 
 /// Load a robot URDF/MJCF file from disk, enforce sandbox confinement on the root file and ALL
@@ -101,10 +107,7 @@ pub fn load_and_sanitize_robot_xml(
             .filter_map(|r| fs::canonicalize(r).ok())
             .collect()
     } else {
-        canon_root
-            .parent()
-            .map(|p| vec![p.to_path_buf()])
-            .unwrap_or_default()
+        discover_default_package_roots(&canon_root)
     };
 
     if effective_roots.is_empty() {
@@ -130,15 +133,171 @@ pub fn load_and_sanitize_robot_xml(
         active_stack: HashSet::new(),
     };
 
-    let sanitized_root = ctx.process_xml_file(&canon_root, 0)?;
+    let sanitized_root = ctx.process_xml_file(&canon_root, 0, None)?;
 
     // Final defense-in-depth verification on the rewritten output before returning.
     verify_sanitized_xml(&sanitized_root, &ctx.vfs_assets)?;
 
+    let mimic_joints = extract_urdf_mimic_joints(&sanitized_root);
+
     Ok(SanitizedRobotXml {
         xml_content: sanitized_root,
         vfs_assets: ctx.vfs_assets,
+        mimic_joints,
     })
+}
+
+/// Discover default read-only root directory for a standalone robot file when `--root` is not set.
+/// Recognizes standard ROS package layouts (`<pkg>/urdf/robot.urdf` + `<pkg>/meshes/...`) up to
+/// 2 ancestor levels without ever escaping above the package root.
+fn discover_default_package_roots(canon_root: &Path) -> Vec<PathBuf> {
+    let Some(parent) = canon_root.parent() else {
+        return Vec::new();
+    };
+    let mut roots = vec![parent.to_path_buf()];
+    let parent_name = parent
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mut cur = parent;
+    for depth in 0..2 {
+        if cur.join("package.xml").is_file() {
+            if !roots.contains(&cur.to_path_buf()) {
+                roots.push(cur.to_path_buf());
+            }
+            break;
+        }
+        let Some(anc) = cur.parent() else {
+            break;
+        };
+        let is_std_subdir = depth == 0
+            && matches!(
+                parent_name.as_str(),
+                "urdf" | "robots" | "mjcf" | "xml" | "xacro"
+            );
+        if anc.join("package.xml").is_file()
+            || (is_std_subdir && (anc.join("meshes").is_dir() || anc.join("assets").is_dir()))
+        {
+            if !roots.contains(&anc.to_path_buf()) {
+                roots.push(anc.to_path_buf());
+            }
+            break;
+        }
+        cur = anc;
+    }
+    roots
+}
+
+/// Extract URDF `<mimic joint="..." multiplier="..." offset="..."/>` joint coupling declarations.
+pub fn extract_urdf_mimic_joints(xml: &str) -> Vec<UrdfMimicJoint> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    let bytes = xml.as_bytes();
+    let mut current_joint: Option<String> = None;
+
+    while pos < bytes.len() {
+        let Some(rel_lt) = xml[pos..].find('<') else {
+            break;
+        };
+        let lt = pos + rel_lt;
+        let rest = &xml[lt..];
+
+        if rest.starts_with("<!--") {
+            let Some(end) = rest.find("-->") else {
+                break;
+            };
+            pos = lt + end + 3;
+            continue;
+        }
+        if rest.starts_with("<![CDATA[") {
+            let Some(end) = rest.find("]]>") else {
+                break;
+            };
+            pos = lt + end + 3;
+            continue;
+        }
+        if rest.starts_with("<?") {
+            let Some(end) = rest.find("?>") else {
+                break;
+            };
+            pos = lt + end + 2;
+            continue;
+        }
+        if rest.starts_with("</") {
+            let Some(end) = rest.find('>') else {
+                break;
+            };
+            let close_name = rest[2..end].trim();
+            if local_tag_name(close_name) == "joint" {
+                current_joint = None;
+            }
+            pos = lt + end + 1;
+            continue;
+        }
+        if rest.starts_with("<!") {
+            break;
+        }
+
+        let Ok(parsed) = parse_start_tag(xml, lt, "<urdf>") else {
+            break;
+        };
+        pos = parsed.end_offset;
+        let tag_lower = local_tag_name(&parsed.name);
+
+        if tag_lower == "joint" && !parsed.self_closing {
+            current_joint = parsed
+                .attrs
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case("name"))
+                .and_then(|a| unescape_xml_attr(&a.raw_value, "<urdf>").ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+        } else if tag_lower == "mimic" {
+            if let Some(ref jname) = current_joint {
+                let mut mimic_joint: Option<String> = None;
+                let mut multiplier: f64 = 1.0;
+                let mut offset: f64 = 0.0;
+                for attr in &parsed.attrs {
+                    let aname = attr.name.to_ascii_lowercase();
+                    let Ok(val) = unescape_xml_attr(&attr.raw_value, "<urdf>") else {
+                        continue;
+                    };
+                    let trimmed = val.trim();
+                    match aname.as_str() {
+                        "joint" if !trimmed.is_empty() => mimic_joint = Some(trimmed.to_string()),
+                        "multiplier" => {
+                            if let Ok(v) = trimmed.parse::<f64>() {
+                                if v.is_finite() {
+                                    multiplier = v;
+                                }
+                            }
+                        }
+                        "offset" => {
+                            if let Ok(v) = trimmed.parse::<f64>() {
+                                if v.is_finite() {
+                                    offset = v;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(mj) = mimic_joint {
+                    if mj != *jname {
+                        out.push(UrdfMimicJoint {
+                            joint: jname.clone(),
+                            mimic_joint: mj,
+                            multiplier,
+                            offset,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    out
 }
 
 /// Defense-in-depth validator run before handing ANY XML to MuJoCo.
@@ -313,7 +472,7 @@ fn local_tag_name(raw: &str) -> String {
     local.to_ascii_lowercase()
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct CompilerDirs {
     assetdir: Option<PathBuf>,
     meshdir: Option<PathBuf>,
@@ -337,6 +496,7 @@ impl SanitizeCtx {
         &mut self,
         canon_path: &Path,
         depth: usize,
+        parent_dirs: Option<&CompilerDirs>,
     ) -> Result<String, RobotXmlError> {
         if depth > MAX_ROBOT_XML_INCLUDE_DEPTH {
             return Err(RobotXmlError::IncludeDepthExceeded {
@@ -350,7 +510,7 @@ impl SanitizeCtx {
             });
         }
 
-        let res = self.process_xml_file_inner(canon_path, depth);
+        let res = self.process_xml_file_inner(canon_path, depth, parent_dirs);
         self.active_stack.remove(canon_path);
         res
     }
@@ -359,9 +519,11 @@ impl SanitizeCtx {
         &mut self,
         canon_path: &Path,
         depth: usize,
+        parent_dirs: Option<&CompilerDirs>,
     ) -> Result<String, RobotXmlError> {
         let label = canon_path.display().to_string();
-        let raw_bytes = read_bounded_file(canon_path, &mut self.total_bytes)?;
+        let raw_bytes =
+            read_bounded_file(canon_path, MAX_ROBOT_XML_FILE_BYTES, &mut self.total_bytes)?;
         let xml = String::from_utf8(raw_bytes).map_err(|e| RobotXmlError::InvalidUtf8 {
             path: label.clone(),
             detail: e.to_string(),
@@ -370,12 +532,17 @@ impl SanitizeCtx {
 
         let xml_dir = canon_path.parent().unwrap_or_else(|| Path::new("."));
 
-        // Pass 1: Discover root tag type (URDF `<robot>` vs MJCF `<mujoco>`) and validate `<compiler>` dirs.
-        let (is_urdf, compiler_dirs) = self.collect_compiler_dirs(&xml, xml_dir, &label)?;
+        // Pass 1: Discover root tag type (URDF `<robot>` vs MJCF `<mujoco>`), whether URDF
+        // already declares `<mujoco>` and/or `<compiler>`, and validate/inherit `<compiler>` dirs (G6 + G7a).
+        let (is_urdf, has_mujoco_tag, has_compiler_tag, compiler_dirs) =
+            self.collect_compiler_dirs(&xml, xml_dir, &label, parent_dirs)?;
         let urdf_strippath = compiler_dirs.strippath.unwrap_or(is_urdf);
+        let mut urdf_mujoco_injected = !is_urdf || has_mujoco_tag;
+        let mut urdf_compiler_injected = !is_urdf || !has_mujoco_tag || has_compiler_tag;
 
-        // Pass 2: Rewrite tags, strip `<compiler meshdir/assetdir/texturedir>`, and preload all nested refs.
-        let mut out = String::with_capacity(xml.len() + 128);
+        // Pass 2: Rewrite tags, strip `<compiler meshdir/assetdir/texturedir>`, inject URDF
+        // `<mujoco><compiler .../>` (G7a) & missing `<mesh name="..."/>` (G1), and preload all nested refs.
+        let mut out = String::with_capacity(xml.len() + 256);
         let mut pos = 0;
         let bytes = xml.as_bytes();
         while pos < bytes.len() {
@@ -442,10 +609,26 @@ impl SanitizeCtx {
                 let mut rebuilt = String::new();
                 rebuilt.push('<');
                 rebuilt.push_str(&parsed.name);
+                let mut has_strippath = false;
+                let mut has_discardvisual = false;
+                let mut has_fusestatic = false;
+                let mut has_balanceinertia = false;
                 for attr in &parsed.attrs {
                     let aname = attr.name.to_ascii_lowercase();
                     if matches!(aname.as_str(), "meshdir" | "assetdir" | "texturedir") {
                         continue;
+                    }
+                    if is_urdf && aname == "strippath" {
+                        has_strippath = true;
+                        rebuilt.push_str(" strippath=\"false\"");
+                        continue;
+                    }
+                    if aname == "discardvisual" {
+                        has_discardvisual = true;
+                    } else if aname == "fusestatic" {
+                        has_fusestatic = true;
+                    } else if aname == "balanceinertia" {
+                        has_balanceinertia = true;
                     }
                     rebuilt.push(' ');
                     rebuilt.push_str(&attr.name);
@@ -453,6 +636,20 @@ impl SanitizeCtx {
                     rebuilt.push(attr.quote);
                     rebuilt.push_str(&attr.raw_value);
                     rebuilt.push(attr.quote);
+                }
+                if is_urdf {
+                    if !has_strippath {
+                        rebuilt.push_str(" strippath=\"false\"");
+                    }
+                    if !has_discardvisual {
+                        rebuilt.push_str(" discardvisual=\"false\"");
+                    }
+                    if !has_fusestatic {
+                        rebuilt.push_str(" fusestatic=\"false\"");
+                    }
+                    if !has_balanceinertia {
+                        rebuilt.push_str(" balanceinertia=\"true\"");
+                    }
                 }
                 if parsed.self_closing {
                     rebuilt.push_str("/>");
@@ -463,19 +660,39 @@ impl SanitizeCtx {
                 continue;
             }
 
+            let has_name_attr = parsed
+                .attrs
+                .iter()
+                .any(|a| a.name.eq_ignore_ascii_case("name"));
+            let mut inferred_asset_name: Option<String> = None;
+
             let mut touched = false;
-            let mut new_attrs: Vec<(String, char, String)> = Vec::with_capacity(parsed.attrs.len());
+            let mut new_attrs: Vec<(String, char, String)> =
+                Vec::with_capacity(parsed.attrs.len() + 1);
             for attr in &parsed.attrs {
                 let aname = attr.name.to_ascii_lowercase();
                 if let Some(ref_kind) = classify_file_attr(&tag_lower, &aname) {
                     let decoded = unescape_xml_attr(&attr.raw_value, &label)?;
                     let trimmed = decoded.trim();
                     if !trimmed.is_empty() {
+                        // G1: Preserve MuJoCo's implicit file-stem asset naming before rewriting `file="..."`
+                        // to flat VFS keys (applies to MJCF <mesh>/<texture>/<hfield>/<skin> lacking `name`).
+                        if !is_urdf
+                            && !has_name_attr
+                            && inferred_asset_name.is_none()
+                            && aname == "file"
+                            && matches!(tag_lower.as_str(), "mesh" | "texture" | "hfield" | "skin")
+                        {
+                            if let Some(stem) = extract_asset_stem(trimmed) {
+                                inferred_asset_name = Some(stem);
+                            }
+                        }
+
                         let vfs_key = match ref_kind {
                             RefKind::XmlInclude => {
                                 let target =
                                     self.resolve_nested_path(trimmed, xml_dir, xml_dir, false)?;
-                                self.preload_xml_include(&target, depth + 1)?
+                                self.preload_xml_include(&target, depth + 1, &compiler_dirs)?
                             }
                             RefKind::MeshAsset => {
                                 let base = compiler_dirs
@@ -524,6 +741,30 @@ impl SanitizeCtx {
                 new_attrs.push((attr.name.clone(), attr.quote, attr.raw_value.clone()));
             }
 
+            if let Some(stem) = inferred_asset_name {
+                new_attrs.push(("name".to_string(), '"', escape_xml_attr(&stem)));
+                touched = true;
+            }
+
+            // P2-3: If a URDF has `<mujoco/>` (self-closing) without `<compiler/>`, expand it to include `<compiler .../>`.
+            if !urdf_compiler_injected && tag_lower == "mujoco" && parsed.self_closing {
+                out.push('<');
+                out.push_str(&parsed.name);
+                for (name, quote, val) in new_attrs {
+                    out.push(' ');
+                    out.push_str(&name);
+                    out.push('=');
+                    out.push(quote);
+                    out.push_str(&val);
+                    out.push(quote);
+                }
+                out.push_str(
+                    "><compiler strippath=\"false\" discardvisual=\"false\" fusestatic=\"false\" balanceinertia=\"true\"/></mujoco>",
+                );
+                urdf_compiler_injected = true;
+                continue;
+            }
+
             if !touched {
                 out.push_str(&xml[lt..parsed.end_offset]);
             } else {
@@ -543,6 +784,20 @@ impl SanitizeCtx {
                     out.push('>');
                 }
             }
+
+            // G7a: Auto-inject MuJoCo compiler defaults into URDFs lacking a `<mujoco>` block.
+            if !urdf_mujoco_injected && tag_lower == "robot" && !parsed.self_closing {
+                out.push_str(
+                    "\n  <mujoco><compiler strippath=\"false\" discardvisual=\"false\" fusestatic=\"false\" balanceinertia=\"true\"/></mujoco>",
+                );
+                urdf_mujoco_injected = true;
+            } else if !urdf_compiler_injected && tag_lower == "mujoco" && !parsed.self_closing {
+                // P2-3: URDF has `<mujoco>...</mujoco>` without `<compiler/>`: inject `<compiler .../>` inside `<mujoco>`.
+                out.push_str(
+                    "\n    <compiler strippath=\"false\" discardvisual=\"false\" fusestatic=\"false\" balanceinertia=\"true\"/>",
+                );
+                urdf_compiler_injected = true;
+            }
         }
 
         Ok(out)
@@ -553,10 +808,13 @@ impl SanitizeCtx {
         xml: &str,
         xml_dir: &Path,
         label: &str,
-    ) -> Result<(bool, CompilerDirs), RobotXmlError> {
-        let mut dirs = CompilerDirs::default();
+        parent_dirs: Option<&CompilerDirs>,
+    ) -> Result<(bool, bool, bool, CompilerDirs), RobotXmlError> {
+        let mut dirs = parent_dirs.cloned().unwrap_or_default();
         let mut root_tag_seen = false;
         let mut is_urdf = false;
+        let mut has_mujoco_tag = false;
+        let mut has_compiler_tag = false;
 
         let mut pos = 0;
         let bytes = xml.as_bytes();
@@ -617,9 +875,12 @@ impl SanitizeCtx {
             if !root_tag_seen {
                 root_tag_seen = true;
                 is_urdf = tag_lower == "robot";
+            } else if tag_lower == "mujoco" {
+                has_mujoco_tag = true;
             }
 
             if tag_lower == "compiler" {
+                has_compiler_tag = true;
                 for attr in &parsed.attrs {
                     let aname = attr.name.to_ascii_lowercase();
                     let decoded = unescape_xml_attr(&attr.raw_value, label)?;
@@ -643,7 +904,7 @@ impl SanitizeCtx {
             }
         }
 
-        Ok((is_urdf, dirs))
+        Ok((is_urdf, has_mujoco_tag, has_compiler_tag, dirs))
     }
 
     fn resolve_compiler_dir(&self, raw: &str, xml_dir: &Path) -> Result<PathBuf, RobotXmlError> {
@@ -740,6 +1001,21 @@ impl SanitizeCtx {
             for root in &self.effective_roots {
                 candidates.push(root.join(pkg).join(rel));
                 candidates.push(root.join(rel));
+            }
+            // G7b: Also walk ancestors of xml_dir strictly inside effective_roots to locate
+            // matching ROS package roots (`<pkg>/` or directory containing `package.xml`).
+            let mut cur_anc = Some(xml_dir);
+            while let Some(anc) = cur_anc {
+                if !self.is_within_effective_roots(anc) {
+                    break;
+                }
+                candidates.push(anc.join(pkg).join(rel));
+                if anc.file_name().and_then(|s| s.to_str()) == Some(pkg)
+                    || anc.join("package.xml").is_file()
+                {
+                    candidates.push(anc.join(rel));
+                }
+                cur_anc = anc.parent();
             }
             candidates.push(base_dir.join(pkg).join(rel));
             candidates.push(base_dir.join(rel));
@@ -845,11 +1121,12 @@ impl SanitizeCtx {
         &mut self,
         canon_path: &Path,
         next_depth: usize,
+        parent_dirs: &CompilerDirs,
     ) -> Result<String, RobotXmlError> {
         if let Some(existing) = self.path_to_key.get(canon_path) {
             return Ok(existing.clone());
         }
-        let sanitized_child = self.process_xml_file(canon_path, next_depth)?;
+        let sanitized_child = self.process_xml_file(canon_path, next_depth, Some(parent_dirs))?;
         let ext = safe_extension(canon_path, "xml");
         let key = format!(
             "actua_vfs_{}_inc_{}.{}",
@@ -867,8 +1144,42 @@ impl SanitizeCtx {
         if let Some(existing) = self.path_to_key.get(canon_path) {
             return Ok(existing.clone());
         }
-        let data = read_bounded_file(canon_path, &mut self.total_bytes)?;
-        let ext = safe_extension(canon_path, "bin");
+        let raw_data = read_bounded_file(
+            canon_path,
+            MAX_ROBOT_MESH_ASSET_BYTES,
+            &mut self.total_bytes,
+        )?;
+        let raw_ext = safe_extension(canon_path, "bin");
+        // G7c: Convert Collada (.dae) visual meshes to Wavefront (.obj) in memory before MuJoCo VFS load.
+        let (data, ext) = if raw_ext == "dae" {
+            let label = canon_path.display().to_string();
+            let obj_bytes = convert_dae_to_obj(&raw_data, &label).map_err(|detail| {
+                RobotXmlError::MalformedXml {
+                    path: label.clone(),
+                    detail,
+                }
+            })?;
+            if obj_bytes.len() > MAX_ROBOT_MESH_ASSET_BYTES {
+                return Err(RobotXmlError::TooLarge {
+                    path: label,
+                    limit_bytes: MAX_ROBOT_MESH_ASSET_BYTES,
+                });
+            }
+            if obj_bytes.len() > raw_data.len() {
+                self.total_bytes = self
+                    .total_bytes
+                    .saturating_add(obj_bytes.len() - raw_data.len());
+                if self.total_bytes > MAX_ROBOT_XML_TOTAL_BYTES {
+                    return Err(RobotXmlError::TooLarge {
+                        path: label,
+                        limit_bytes: MAX_ROBOT_XML_TOTAL_BYTES,
+                    });
+                }
+            }
+            (obj_bytes, "obj".to_string())
+        } else {
+            (raw_data, raw_ext)
+        };
         let key = format!(
             "actua_vfs_{}_asset_{}.{}",
             self.key_prefix, self.next_asset_idx, ext
@@ -926,7 +1237,47 @@ fn safe_extension(path: &Path, default_ext: &str) -> String {
     }
 }
 
-fn read_bounded_file(path: &Path, total_bytes: &mut usize) -> Result<Vec<u8>, RobotXmlError> {
+fn extract_asset_stem(raw_path: &str) -> Option<String> {
+    let fname = raw_path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(raw_path)
+        .trim();
+    if fname.is_empty() {
+        return None;
+    }
+    let stem = match fname.rfind('.') {
+        Some(idx) if idx > 0 => &fname[..idx],
+        _ => fname,
+    };
+    let trimmed = stem.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn escape_xml_attr(val: &str) -> String {
+    let mut out = String::with_capacity(val.len());
+    for ch in val.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn read_bounded_file(
+    path: &Path,
+    per_file_limit: usize,
+    total_bytes: &mut usize,
+) -> Result<Vec<u8>, RobotXmlError> {
     let label = path.display().to_string();
     let meta = fs::metadata(path).map_err(|e| RobotXmlError::Io {
         path: label.clone(),
@@ -935,10 +1286,10 @@ fn read_bounded_file(path: &Path, total_bytes: &mut usize) -> Result<Vec<u8>, Ro
     if !meta.is_file() {
         return Err(RobotXmlError::NotAFile(label));
     }
-    if meta.len() > MAX_ROBOT_XML_FILE_BYTES as u64 {
+    if meta.len() > per_file_limit as u64 {
         return Err(RobotXmlError::TooLarge {
             path: label,
-            limit_bytes: MAX_ROBOT_XML_FILE_BYTES,
+            limit_bytes: per_file_limit,
         });
     }
     let file = fs::File::open(path).map_err(|e| RobotXmlError::Io {
@@ -946,16 +1297,16 @@ fn read_bounded_file(path: &Path, total_bytes: &mut usize) -> Result<Vec<u8>, Ro
         detail: e.to_string(),
     })?;
     let mut buf = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
-    file.take((MAX_ROBOT_XML_FILE_BYTES as u64) + 1)
+    file.take((per_file_limit as u64) + 1)
         .read_to_end(&mut buf)
         .map_err(|e| RobotXmlError::Io {
             path: label.clone(),
             detail: e.to_string(),
         })?;
-    if buf.len() > MAX_ROBOT_XML_FILE_BYTES {
+    if buf.len() > per_file_limit {
         return Err(RobotXmlError::TooLarge {
             path: label,
-            limit_bytes: MAX_ROBOT_XML_FILE_BYTES,
+            limit_bytes: per_file_limit,
         });
     }
     *total_bytes = total_bytes.saturating_add(buf.len());
@@ -1416,6 +1767,58 @@ f 3 1 4
             load_and_sanitize_robot_xml(&mesh_drive_rel, &roots),
             Err(RobotXmlError::SandboxViolation { .. })
         ));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn urdf_with_mujoco_block_lacking_compiler_tag_injects_compiler_defaults() {
+        let base = std::env::temp_dir().join(format!(
+            "actua-urdf-mujoco-no-compiler-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let urdf_open = base.join("with_mujoco_block.urdf");
+        fs::write(
+            &urdf_open,
+            r#"<robot name="demo">
+  <mujoco>
+    <option gravity="0 0 -9.81"/>
+  </mujoco>
+  <link name="base_link"/>
+</robot>"#,
+        )
+        .unwrap();
+        let san_open =
+            load_and_sanitize_robot_xml(&urdf_open, std::slice::from_ref(&base)).unwrap();
+        assert!(
+            san_open.xml_content.contains(
+                r#"<compiler strippath="false" discardvisual="false" fusestatic="false" balanceinertia="true"/>"#
+            ),
+            "expected <compiler .../> injected inside <mujoco>, got:\n{}",
+            san_open.xml_content
+        );
+        assert!(san_open
+            .xml_content
+            .contains(r#"<option gravity="0 0 -9.81"/>"#));
+
+        let urdf_self = base.join("with_self_closing_mujoco.urdf");
+        fs::write(
+            &urdf_self,
+            r#"<robot name="demo"><mujoco/><link name="base_link"/></robot>"#,
+        )
+        .unwrap();
+        let san_self =
+            load_and_sanitize_robot_xml(&urdf_self, std::slice::from_ref(&base)).unwrap();
+        assert!(
+            san_self.xml_content.contains(
+                r#"<mujoco><compiler strippath="false" discardvisual="false" fusestatic="false" balanceinertia="true"/></mujoco>"#
+            ),
+            "expected self-closing <mujoco/> expanded with <compiler .../>, got:\n{}",
+            san_self.xml_content
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -1,0 +1,21 @@
+Actua — Third-Party Robot Asset Attribution & License Notice
+============================================================
+
+Asset Directory: examples/robots/trs_so_arm100/
+License: Apache License, Version 2.0 (see LICENSE in this directory)
+
+Upstream Sources (Verbatim, Unmodified):
+1. MuJoCo MJCF model (`so_arm100.xml`) and 18 binary STL meshes (`assets/*.stl`):
+   - Repository: https://github.com/google-deepmind/mujoco_menagerie
+   - Path: `trs_so_arm100/`
+   - Pinned Commit: `75baad4273c9baa79bbafd158a96098831a96b3a`
+   - License: Apache-2.0 (Copyright TheRobotStudio & MuJoCo Menagerie Authors)
+   - Modifications: None (verbatim upstream XML and binary STL files).
+
+2. Official ROS URDF model (`so100.urdf`):
+   - Repository: https://github.com/TheRobotStudio/SO-ARM100
+   - Path: `Simulation/SO100/so100.urdf`
+   - Pinned Commit: `141aea7bcac2744d92998e30268c413202a56f96`
+   - License: Apache-2.0 (Copyright TheRobotStudio)
+   - Modifications: None (verbatim upstream URDF sharing the identical `assets/*.stl`
+     mesh files in this directory).

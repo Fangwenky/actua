@@ -39,6 +39,9 @@ impl SceneGeometry {
             indices: Vec::with_capacity(snapshot.geoms.len() * 128),
         };
         for geom in &snapshot.geoms {
+            if !geom.is_visual {
+                continue;
+            }
             emit_render_geom(geom, &snapshot.meshes, &mut out);
         }
         out
@@ -73,6 +76,11 @@ pub fn snapshot_from_scene(scene: &SceneSpec, bodies: &[BodyState]) -> RenderSna
                         half_size: [size[0] as f32, size[1] as f32],
                     },
                     rgba,
+                    metallic: 0.15,
+                    roughness: 0.55,
+                    group: 0,
+                    is_visual: true,
+                    is_collision: true,
                 });
             }
             GeometryPrimitive::Box { size } => {
@@ -91,6 +99,11 @@ pub fn snapshot_from_scene(scene: &SceneSpec, bodies: &[BodyState]) -> RenderSna
                         ],
                     },
                     rgba,
+                    metallic: 0.15,
+                    roughness: 0.55,
+                    group: 0,
+                    is_visual: true,
+                    is_collision: true,
                 });
             }
             GeometryPrimitive::Sphere { radius } => {
@@ -105,6 +118,11 @@ pub fn snapshot_from_scene(scene: &SceneSpec, bodies: &[BodyState]) -> RenderSna
                         radius: *radius as f32,
                     },
                     rgba,
+                    metallic: 0.15,
+                    roughness: 0.55,
+                    group: 0,
+                    is_visual: true,
+                    is_collision: true,
                 });
             }
             GeometryPrimitive::Cylinder { radius, height } => {
@@ -120,6 +138,11 @@ pub fn snapshot_from_scene(scene: &SceneSpec, bodies: &[BodyState]) -> RenderSna
                         half_height: (height * 0.5) as f32,
                     },
                     rgba,
+                    metallic: 0.15,
+                    roughness: 0.55,
+                    group: 0,
+                    is_visual: true,
+                    is_collision: true,
                 });
             }
             GeometryPrimitive::Ramp {
@@ -142,6 +165,7 @@ pub fn snapshot_from_scene(scene: &SceneSpec, bodies: &[BodyState]) -> RenderSna
                         [-hx, -hy, h],
                         [-hx, hy, h],
                     ],
+                    normals: Vec::new(),
                     indices: vec![
                         [0, 2, 1],
                         [0, 3, 2],
@@ -162,6 +186,11 @@ pub fn snapshot_from_scene(scene: &SceneSpec, bodies: &[BodyState]) -> RenderSna
                     quat,
                     primitive: RenderGeomPrimitive::Mesh { mesh_id },
                     rgba,
+                    metallic: 0.15,
+                    roughness: 0.55,
+                    group: 0,
+                    is_visual: true,
+                    is_collision: true,
                 });
             }
             GeometryPrimitive::Mesh {
@@ -175,6 +204,7 @@ pub fn snapshot_from_scene(scene: &SceneSpec, bodies: &[BodyState]) -> RenderSna
                         .iter()
                         .map(|v| [v[0] as f32, v[1] as f32, v[2] as f32])
                         .collect(),
+                    normals: Vec::new(),
                     indices: tri.triangles.clone(),
                 });
                 geoms.push(RenderGeom {
@@ -186,6 +216,11 @@ pub fn snapshot_from_scene(scene: &SceneSpec, bodies: &[BodyState]) -> RenderSna
                     quat,
                     primitive: RenderGeomPrimitive::Mesh { mesh_id },
                     rgba,
+                    metallic: 0.15,
+                    roughness: 0.55,
+                    group: 0,
+                    is_visual: true,
+                    is_collision: true,
                 });
             }
             _ => {}

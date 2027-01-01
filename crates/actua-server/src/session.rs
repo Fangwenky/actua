@@ -8,17 +8,20 @@ use crate::protocol::{
     mujoco_quat_to_studio, studio_quat_to_mujoco, AuthoritySource, CameraPipEncoding,
     ClientInterveneAction, ClientToServerMessage, ContactForceSample, ControlState,
     DatasetExportFormat, DragIkSource, GoalStatus, JointTelemetrySample, PerturbationOp,
-    PlaybackAction, PolicyClockMode, RigidBodyPose, ServerToClientMessage, SimEventRecord,
-    TakeoverSpan, TelemetrySnapshot, TimelineBranch, TimelineMarker, DEFAULT_HANDOFF_BLEND_MS,
-    MAX_CAMERA_PIP_B64_LENGTH, MAX_CAMERA_PIP_DIMENSION, MAX_DRAG_IK_LINEAR_VEL_M_S,
-    MAX_EXPORT_PATH_LEN, MAX_HUMAN_DIFF_METRIC_KEYS, MAX_HUMAN_DIFF_SUMMARY_LEN,
-    MAX_JOINT_TELEMETRY_COUNT, STUDIO_PROTOCOL_VERSION,
+    PlaybackAction, PolicyClockMode, PresetDescriptor, RigidBodyPose, ServerToClientMessage,
+    SimEventRecord, SitePoseCompact, TakeoverSpan, TelemetrySnapshot, TimelineBranch,
+    TimelineMarker, DEFAULT_HANDOFF_BLEND_MS, MAX_CAMERA_PIP_B64_LENGTH, MAX_CAMERA_PIP_DIMENSION,
+    MAX_DRAG_IK_LINEAR_VEL_M_S, MAX_EXPORT_PATH_LEN, MAX_HUMAN_DIFF_METRIC_KEYS,
+    MAX_HUMAN_DIFF_SUMMARY_LEN, MAX_JOINT_TELEMETRY_COUNT, MAX_UPLOAD_FILES,
+    MAX_UPLOAD_SINGLE_FILE_BYTES, MAX_UPLOAD_TOTAL_BYTES, STUDIO_PROTOCOL_VERSION,
 };
+use actua_dsl::{load_any_model, AutoStageOptions, LoadedModel};
 use actua_kernel::{
     blend_handoff_action, canonical_pair, compute_embodied_metrics, compute_spring_damper_force,
-    evaluate_goal_expression, validate_and_normalize_quat, GoalEvalContext, HandoffBlendCurve,
-    Perturbation, SceneSpec, SimKernel, SimStateBlob, SpringDamperParams, DEFAULT_SPRING_KD,
-    DEFAULT_SPRING_KP, DEFAULT_SPRING_MAX_FORCE_N,
+    encode_f32_le_b64, evaluate_goal_expression, validate_and_normalize_quat, CompiledSceneGraph,
+    GoalEvalContext, HandoffBlendCurve, Perturbation, RenderSnapshot, SanitizedRobotXml, SceneSpec,
+    SimKernel, SimStateBlob, SpringDamperParams, DEFAULT_SPRING_KD, DEFAULT_SPRING_KP,
+    DEFAULT_SPRING_MAX_FORCE_N,
 };
 use actua_mj::{DragIkConfig, DragIkTarget, MuJoCoKernel};
 use actua_render::{RgbdCamera, RgbdRenderer};
@@ -29,7 +32,7 @@ use actua_timeline::{
     InterventionPayload, PollHumanDiff, TimelineStore,
 };
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -90,6 +93,12 @@ pub struct StudioSession {
     /// so `TimelineStore` and dataset exporters retain exact multi-frame `HUMAN_TAKEOVER`
     /// and `HANDOFF_BLENDING` state spans.
     pending_control_transitions: HashMap<String, Vec<InterventionEvent>>,
+    // v0.2 / WS 0.4.0 compiled scene graph & hot-reload support
+    cached_scene_graph: CompiledSceneGraph,
+    cached_render_snapshot: Option<RenderSnapshot>,
+    standalone_mjcf: Option<SanitizedRobotXml>,
+    keyframe_override: Option<String>,
+    next_upload_seq: u64,
 }
 
 impl StudioSession {
@@ -99,10 +108,49 @@ impl StudioSession {
         dsl_source: impl Into<String>,
         scene: SceneSpec,
     ) -> Result<Self, String> {
+        let sid = scene_id.into();
+        let sname = scene_name.into();
         let dsl_str = dsl_source.into();
-        let mut kernel = MuJoCoKernel::from_scene(&scene).map_err(|e| e.to_string())?;
+        let kernel = MuJoCoKernel::from_scene(&scene).map_err(|e| e.to_string())?;
+        Self::from_compiled_parts(sid, sname, dsl_str, scene, kernel, None, None)
+    }
+
+    /// Construct a `StudioSession` from any `LoadedModel` produced by `actua_dsl::load_any_model`
+    /// (`.actua`, `.xml`/`.mjcf`, `.urdf`, `.stl`, `.obj`, `.glb`).
+    pub fn from_loaded_model(loaded: LoadedModel) -> Result<Self, String> {
+        let kernel = if let Some(ref mjcf) = loaded.standalone_mjcf {
+            MuJoCoKernel::from_sanitized_mjcf(
+                mjcf,
+                loaded.scene.clone(),
+                loaded.keyframe.as_deref(),
+            )
+            .map_err(|e| e.to_string())?
+        } else {
+            MuJoCoKernel::from_scene(&loaded.scene).map_err(|e| e.to_string())?
+        };
+        Self::from_compiled_parts(
+            loaded.scene_id,
+            loaded.scene_name,
+            loaded.dsl_source,
+            loaded.scene,
+            kernel,
+            loaded.standalone_mjcf,
+            loaded.keyframe,
+        )
+    }
+
+    fn from_compiled_parts(
+        scene_id: String,
+        scene_name: String,
+        dsl_str: String,
+        scene: SceneSpec,
+        mut kernel: MuJoCoKernel,
+        standalone_mjcf: Option<SanitizedRobotXml>,
+        keyframe_override: Option<String>,
+    ) -> Result<Self, String> {
         let prov = kernel.provenance();
-        let dt_ns = scene.world.dt_ns();
+        let dt_ns = ((kernel.dt() * 1_000_000_000.0).round().max(1.0)) as u64;
+        let cached_scene_graph = kernel.extract_scene_graph(&scene_id, &scene_name);
         let mut store = TimelineStore::new(128, 250);
         let root = store.register_root(dsl_str.clone(), scene.clone(), &prov);
         store
@@ -142,8 +190,8 @@ impl StudioSession {
 
         Ok(Self {
             session_id: format!("sess_{:x}", now_unix_ms() & 0xFFFF_FFFF),
-            scene_id: scene_id.into(),
-            scene_name: scene_name.into(),
+            scene_id,
+            scene_name,
             platform_tag: prov.platform_tag,
             duration_s: 5.0,
             dt_ns,
@@ -203,7 +251,319 @@ impl StudioSession {
                 );
                 m
             },
+            cached_scene_graph,
+            cached_render_snapshot: None,
+            standalone_mjcf,
+            keyframe_override,
+            next_upload_seq: 1,
         })
+    }
+
+    fn rebuild_fresh_kernel(&self) -> Result<MuJoCoKernel, String> {
+        if let Some(ref mjcf) = self.standalone_mjcf {
+            MuJoCoKernel::from_sanitized_mjcf(
+                mjcf,
+                self.scene.clone(),
+                self.keyframe_override.as_deref(),
+            )
+            .map_err(|e| e.to_string())
+        } else {
+            MuJoCoKernel::from_scene(&self.scene).map_err(|e| e.to_string())
+        }
+    }
+
+    /// Return the compiled scene graph (`schema_ver = "0.4.0"`), optionally filtering collision-only geoms.
+    pub fn scene_graph(&self, include_collision: bool) -> CompiledSceneGraph {
+        self.cached_scene_graph
+            .filtered_for_collision(include_collision)
+    }
+
+    /// Current compiled scene graph SHA-256 hash (`"sha256:..."`).
+    pub fn scene_graph_hash(&self) -> &str {
+        &self.cached_scene_graph.scene_graph_hash
+    }
+
+    /// Active model degrees of freedom (`nv`).
+    pub fn dof_count(&self) -> usize {
+        self.kernels
+            .get(&self.active_branch_id)
+            .map(|k| k.nv())
+            .unwrap_or(0)
+    }
+
+    /// Return built-in presets catalog matching SimArchitect §1.4.
+    pub fn list_presets(&self) -> Vec<PresetDescriptor> {
+        let base = self.discover_examples_root();
+        let defs = [
+            (
+                "franka_panda",
+                "Franka Emika Panda (7-DoF)",
+                "7-DoF industrial cobot arm + 2-finger tendon split gripper (Apache-2.0)",
+                "mjcf",
+                "robots/franka_emika_panda/panda.xml",
+                "Apache-2.0",
+            ),
+            (
+                "so_arm100",
+                "SO-ARM100 (6-DoF MJCF)",
+                "LeRobot desktop 5-DoF arm + 1-DoF jaw gripper MJCF (Apache-2.0)",
+                "mjcf",
+                "robots/trs_so_arm100/so_arm100.xml",
+                "Apache-2.0",
+            ),
+            (
+                "so100_urdf",
+                "SO-ARM100 (Official ROS URDF)",
+                "Official TheRobotStudio SO-100 ROS URDF with visual/collision meshes (Apache-2.0)",
+                "urdf",
+                "robots/trs_so_arm100/so100.urdf",
+                "Apache-2.0",
+            ),
+            (
+                "iso_flange_cad",
+                "ISO-9409-1-50-4-M6 Vision Flange CAD",
+                "Watertight eccentric robot vision flange & gusseted bracket STL (Apache-2.0)",
+                "mesh",
+                "assets/iso_flange_bracket.stl",
+                "Apache-2.0",
+            ),
+            (
+                "physics_ramp",
+                "Physics Lab Ramp",
+                "Actua DSL inclined ramp slider friction & bumper impact lab (Apache-2.0)",
+                "actua",
+                "scenario_a_ramp.actua",
+                "Apache-2.0",
+            ),
+        ];
+        defs.iter()
+            .map(|(id, name, desc, kind, rel, lic)| {
+                let available = base
+                    .as_ref()
+                    .map(|root| root.join(rel).is_file())
+                    .unwrap_or(false);
+                PresetDescriptor {
+                    id: (*id).to_string(),
+                    name: (*name).to_string(),
+                    description: (*desc).to_string(),
+                    kind: (*kind).to_string(),
+                    path: format!("examples/{rel}"),
+                    license: (*lic).to_string(),
+                    available,
+                }
+            })
+            .collect()
+    }
+
+    fn discover_examples_root(&self) -> Option<PathBuf> {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(ref root) = self.export_root {
+            candidates.push(root.join("examples"));
+            candidates.push(root.clone());
+        }
+        for r in &self.asset_search_roots {
+            candidates.push(r.join("examples"));
+            candidates.push(r.clone());
+            if let Some(p) = r.parent() {
+                candidates.push(p.join("examples"));
+                candidates.push(p.to_path_buf());
+                if let Some(gp) = p.parent() {
+                    candidates.push(gp.join("examples"));
+                    candidates.push(gp.to_path_buf());
+                }
+            }
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            candidates.push(cwd.join("examples"));
+            candidates.push(cwd);
+        }
+        // Workspace compile-time fallback for cargo tests / local runs
+        let manifest_examples = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("examples");
+        candidates.push(manifest_examples);
+
+        candidates.into_iter().find(|c| {
+            c.join("robots/franka_emika_panda/panda.xml").is_file()
+                || c.join("scenario_a_ramp.actua").is_file()
+        })
+    }
+
+    /// Hot-reload the live session from a built-in preset ID (`POST /api/load { "preset": ... }`).
+    pub fn load_preset(&mut self, preset_id: &str) -> Result<Vec<ServerToClientMessage>, String> {
+        let presets = self.list_presets();
+        let Some(desc) = presets.into_iter().find(|p| p.id == preset_id) else {
+            return Err(format!("unknown preset '{preset_id}'"));
+        };
+        let Some(examples_root) = self.discover_examples_root() else {
+            return Err("examples directory not found for preset loading".to_string());
+        };
+        let rel = desc.path.strip_prefix("examples/").unwrap_or(&desc.path);
+        let target = examples_root.join(rel);
+        if !target.is_file() {
+            return Err(format!(
+                "preset '{preset_id}' asset not found at '{}'",
+                target.display()
+            ));
+        }
+        let canon_examples =
+            fs::canonicalize(&examples_root).unwrap_or_else(|_| examples_root.clone());
+        let opts = AutoStageOptions {
+            sandbox_roots: vec![canon_examples],
+            ..AutoStageOptions::default()
+        };
+        let mut loaded = load_any_model(&target, &opts)?;
+        loaded.scene_id = desc.id;
+        loaded.scene_name = desc.name;
+        self.reload_from_loaded_model(loaded, "scene_switch")
+    }
+
+    /// Hot-reload the live session from sandboxed uploaded file buffers (`POST /api/load`).
+    ///
+    /// Enforces strict per-file (`<= 16 MiB`), total (`<= 32 MiB`), file count (`<= 128`),
+    /// anti-traversal, anti-symlink, and anti-XXE sandboxing before compiling.
+    pub fn load_uploaded_files(
+        &mut self,
+        files: Vec<(String, Vec<u8>)>,
+        entry_override: Option<String>,
+    ) -> Result<Vec<ServerToClientMessage>, String> {
+        if files.is_empty() {
+            return Err("upload must contain at least one file".to_string());
+        }
+        if files.len() > MAX_UPLOAD_FILES {
+            return Err(format!(
+                "upload exceeds maximum file count ({MAX_UPLOAD_FILES})"
+            ));
+        }
+        let mut total_bytes = 0usize;
+        let mut seen_filenames_ci: HashSet<String> = HashSet::with_capacity(files.len());
+        for (fname, bytes) in &files {
+            validate_upload_relative_path(fname)?;
+            let norm_ci = fname.to_ascii_lowercase();
+            if !seen_filenames_ci.insert(norm_ci) {
+                return Err(format!(
+                    "duplicate upload filename '{fname}' (case-insensitive collision)"
+                ));
+            }
+            if bytes.len() > MAX_UPLOAD_SINGLE_FILE_BYTES {
+                return Err(format!(
+                    "uploaded file '{fname}' exceeds 16 MiB limit ({} bytes)",
+                    bytes.len()
+                ));
+            }
+            total_bytes = total_bytes.saturating_add(bytes.len());
+            if total_bytes > MAX_UPLOAD_TOTAL_BYTES {
+                return Err(format!(
+                    "total upload payload exceeds 32 MiB limit ({total_bytes} bytes)"
+                ));
+            }
+        }
+        if let Some(ref entry) = entry_override {
+            validate_upload_relative_path(entry)?;
+        }
+
+        let seq = self.next_upload_seq;
+        self.next_upload_seq += 1;
+        let sandbox_dir = std::env::temp_dir().join(format!(
+            "actua-upload-{}-{}-{seq}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let _ = fs::remove_dir_all(&sandbox_dir);
+        fs::create_dir_all(&sandbox_dir)
+            .map_err(|e| format!("failed to create upload sandbox: {e}"))?;
+
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = TempDirGuard(sandbox_dir.clone());
+        let canon_sandbox = fs::canonicalize(&sandbox_dir)
+            .map_err(|e| format!("failed to canonicalize upload sandbox: {e}"))?;
+
+        let mut written_paths: Vec<(String, PathBuf)> = Vec::with_capacity(files.len());
+        for (fname, bytes) in files {
+            let dest = canon_sandbox.join(&fname);
+            if !dest.starts_with(&canon_sandbox) {
+                return Err(format!("upload path '{fname}' escapes sandbox"));
+            }
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to stage upload subdirectory: {e}"))?;
+            }
+            fs::write(&dest, bytes)
+                .map_err(|e| format!("failed to stage uploaded file '{fname}': {e}"))?;
+            written_paths.push((fname, dest));
+        }
+
+        let entry_path = if let Some(entry_name) = entry_override {
+            written_paths
+                .iter()
+                .find(|(n, _)| n == &entry_name)
+                .map(|(_, p)| p.clone())
+                .ok_or_else(|| format!("entry file '{entry_name}' not found in uploaded files"))?
+        } else {
+            // Auto-select primary entry file (.actua > .xml/.mjcf > .urdf > mesh)
+            let priority = |name: &str| -> u8 {
+                let l = name.to_ascii_lowercase();
+                if l.ends_with(".actua") {
+                    0
+                } else if l.ends_with(".xml") || l.ends_with(".mjcf") {
+                    1
+                } else if l.ends_with(".urdf") {
+                    2
+                } else if l.ends_with(".stl") || l.ends_with(".obj") || l.ends_with(".glb") {
+                    3
+                } else {
+                    9
+                }
+            };
+            written_paths
+                .iter()
+                .min_by_key(|(n, _)| priority(n))
+                .map(|(_, p)| p.clone())
+                .ok_or_else(|| "no loadable entry file in upload".to_string())?
+        };
+
+        let opts = AutoStageOptions {
+            sandbox_roots: vec![canon_sandbox.clone()],
+            cache_dir: Some(canon_sandbox.join(".actua-cache")),
+            ..AutoStageOptions::default()
+        };
+        let loaded = load_any_model(&entry_path, &opts)?;
+        self.reload_from_loaded_model(loaded, "scene_switch")
+    }
+
+    /// Atomically hot-reload the live session with `loaded` and return WS broadcast frames
+    /// starting with `scene_graph_invalidated`.
+    pub fn reload_from_loaded_model(
+        &mut self,
+        loaded: LoadedModel,
+        reason: &str,
+    ) -> Result<Vec<ServerToClientMessage>, String> {
+        let mut new_sess = Self::from_loaded_model(loaded)?;
+        new_sess.session_id = self.session_id.clone();
+        new_sess.export_root = self.export_root.clone();
+        new_sess.asset_search_roots = self.asset_search_roots.clone();
+        new_sess.next_upload_seq = self.next_upload_seq;
+        *self = new_sess;
+
+        let mut bcast = vec![
+            ServerToClientMessage::SceneGraphInvalidated {
+                scene_graph_hash: self.cached_scene_graph.scene_graph_hash.clone(),
+                scene_graph_url: "/api/scene-graph".to_string(),
+                reason: reason.to_string(),
+                sim_step: self.current_step(),
+            },
+            self.build_session_hello(),
+            self.build_timeline_sync(),
+            self.build_pose_frame(),
+        ];
+        bcast.extend(self.build_embodied_stream_frames());
+        Ok(bcast)
     }
 
     /// Configure the `--root` sandbox directory allowed for `export_dataset` writes.
@@ -256,6 +616,10 @@ impl StudioSession {
             duration_s: self.duration_s,
             control_state: self.control_state,
             active_branch_id: self.active_branch_id.clone(),
+            scene_graph_url: Some("/api/scene-graph".to_string()),
+            scene_graph_hash: Some(self.cached_scene_graph.scene_graph_hash.clone()),
+            coordinate_frame: Some("mujoco_z_up".to_string()),
+            dof_count: Some(self.dof_count()),
         }
     }
 
@@ -379,13 +743,20 @@ impl StudioSession {
         let Some(kernel) = self.kernels.get(&self.active_branch_id) else {
             return Vec::new();
         };
-        let snap = kernel.render_snapshot();
+        let snap = self
+            .cached_render_snapshot
+            .get_or_insert_with(RenderSnapshot::default);
+        kernel.update_render_snapshot(snap);
         if snap.cameras.is_empty() {
             return Vec::new();
         }
         let step = self.current_step();
         let sim_time_ns = step * self.dt_ns;
         let renderer = self.rgbd_renderer.get_or_insert_with(RgbdRenderer::new);
+        let snap = self
+            .cached_render_snapshot
+            .as_ref()
+            .expect("cached_render_snapshot initialized above");
         let mut out = Vec::with_capacity(snap.cameras.len() * 2);
 
         for ext in &snap.cameras {
@@ -401,7 +772,7 @@ impl StudioSession {
             cam.width = cam.width.clamp(1, MAX_CAMERA_PIP_DIMENSION);
             cam.height = cam.height.clamp(1, MAX_CAMERA_PIP_DIMENSION);
             cam.render_seg = false;
-            let frame = renderer.render_rgbd(&snap, &cam);
+            let frame = renderer.render_rgbd(snap, &cam);
 
             let rgb_b64 = encode_base64(&frame.to_rgb_png());
             if !rgb_b64.is_empty() && rgb_b64.len() <= MAX_CAMERA_PIP_B64_LENGTH {
@@ -483,6 +854,13 @@ impl StudioSession {
             .and_then(|e| e.robot.as_ref())
             .and_then(|r| r.ee_site.as_deref())
             .map(|s| format!("{robot_ent}.{s}"))
+            .or_else(|| {
+                self.cached_scene_graph
+                    .sites
+                    .iter()
+                    .find(|s| s.is_ee)
+                    .map(|s| s.name.clone())
+            })
             .unwrap_or_else(|| format!("{robot_ent}.ee"));
 
         // Auto-engage HUMAN_TAKEOVER with reset_action_chunk=true when operator drags EE gizmo (PRD §4.3)
@@ -1054,6 +1432,13 @@ impl StudioSession {
     }
 
     pub fn build_embodied_stream_frames(&mut self) -> Vec<ServerToClientMessage> {
+        self.build_embodied_stream_frames_with_pip(true)
+    }
+
+    pub fn build_embodied_stream_frames_with_pip(
+        &mut self,
+        include_camera_pip: bool,
+    ) -> Vec<ServerToClientMessage> {
         if !self.has_embodied_stream() {
             return Vec::new();
         }
@@ -1061,7 +1446,9 @@ impl StudioSession {
         if let Some(jtf) = self.build_joint_telemetry_frame() {
             msgs.push(jtf);
         }
-        msgs.extend(self.build_camera_pip_frames());
+        if include_camera_pip {
+            msgs.extend(self.build_camera_pip_frames());
+        }
         msgs.push(self.build_policy_status());
         msgs
     }
@@ -1071,6 +1458,32 @@ impl StudioSession {
         let bodies = self.collect_rigid_body_poses();
         let (contacts, telemetry) = self.collect_contacts_and_telemetry();
         let goals = self.collect_goals();
+
+        let (body_poses_f32_b64, joint_qpos_f32_b64, ee_sites) =
+            if let Some(k) = self.kernels.get(&self.active_branch_id) {
+                let bp = encode_f32_le_b64(&k.body_poses_f32());
+                let jq = encode_f32_le_b64(&k.joint_qpos_f32());
+                let ee_names: BTreeSet<&str> = self
+                    .cached_scene_graph
+                    .sites
+                    .iter()
+                    .filter(|s| s.is_ee)
+                    .map(|s| s.name.as_str())
+                    .collect();
+                let sites: Vec<SitePoseCompact> = k
+                    .site_states()
+                    .into_iter()
+                    .filter(|s| ee_names.contains(s.name.as_str()))
+                    .map(|s| SitePoseCompact {
+                        name: s.name,
+                        pos: s.pos,
+                        quat_wxyz: s.quat,
+                    })
+                    .collect();
+                (Some(bp), Some(jq), Some(sites))
+            } else {
+                (None, None, None)
+            };
 
         ServerToClientMessage::PoseFrame {
             sim_step: step,
@@ -1083,6 +1496,10 @@ impl StudioSession {
             contacts,
             telemetry,
             goals: Some(goals),
+            scene_graph_hash: Some(self.cached_scene_graph.scene_graph_hash.clone()),
+            body_poses_f32_b64,
+            joint_qpos_f32_b64,
+            ee_sites,
         }
     }
 
@@ -1214,7 +1631,7 @@ impl StudioSession {
             .store
             .branch_events(branch)
             .map_err(|e| e.to_string())?;
-        let mut k = MuJoCoKernel::from_scene(&self.scene).map_err(|e| e.to_string())?;
+        let mut k = self.rebuild_fresh_kernel()?;
         let rep = replay_from_root(
             branch,
             head_id,
@@ -1427,7 +1844,90 @@ impl StudioSession {
                 )],
                 Vec::new(),
             ),
+            ClientToServerMessage::SetJointTargets { targets } => {
+                (Vec::new(), self.handle_set_joint_targets(&targets))
+            }
+            ClientToServerMessage::ResetHome => (Vec::new(), self.handle_reset_home()),
         }
+    }
+
+    fn handle_set_joint_targets(
+        &mut self,
+        targets: &BTreeMap<String, f64>,
+    ) -> Vec<ServerToClientMessage> {
+        if targets.is_empty() || targets.values().any(|v| !v.is_finite()) {
+            return Vec::new();
+        }
+        let active = self.active_branch_id.clone();
+        let head_step = match self.ensure_kernel_at_head(&active) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+
+        let applied = {
+            let Some(k) = self.kernels.get_mut(&active) else {
+                return Vec::new();
+            };
+            match k.set_joint_targets(targets) {
+                Ok(a) => a,
+                Err(_) => return Vec::new(),
+            }
+        };
+
+        // Record applied actuator controls cleanly in TimelineStore & step 1 tick so physics responds immediately.
+        let mut tl_events = self.drain_control_transitions(&active, head_step);
+        for (name, val) in &applied {
+            if self
+                .kernels
+                .get(&active)
+                .and_then(|k| k.resolve_actuator(name))
+                .is_some()
+            {
+                self.last_human_joint_targets.insert(name.clone(), *val);
+                tl_events.push(InterventionEvent {
+                    event_id: 0,
+                    step: head_step,
+                    actor: ActorKind::HumanTeleop,
+                    kind: InterventionKind::ActionCmd,
+                    entity: None,
+                    payload: InterventionPayload::SetControl {
+                        actuator: name.clone(),
+                        value: *val,
+                    },
+                });
+            }
+        }
+        if let Some(mut k) = self.kernels.remove(&active) {
+            if self
+                .store
+                .advance_branch(&active, 1, tl_events, &mut k)
+                .is_ok()
+            {
+                self.branch_step_cursor
+                    .insert(active.clone(), head_step + 1);
+            }
+            self.kernels.insert(active.clone(), k);
+            self.record_active_contacts(&active);
+        }
+
+        let mut out = vec![self.build_pose_frame()];
+        if let Some(jtf) = self.build_joint_telemetry_frame() {
+            out.push(jtf);
+        }
+        out
+    }
+
+    fn handle_reset_home(&mut self) -> Vec<ServerToClientMessage> {
+        self.playing = false;
+        let active = self.active_branch_id.clone();
+        if let Some(k) = self.kernels.get_mut(&active) {
+            let _ = k.reset_to_home();
+        }
+        let mut out = vec![self.build_pose_frame()];
+        if let Some(jtf) = self.build_joint_telemetry_frame() {
+            out.push(jtf);
+        }
+        out
     }
 
     fn handle_playback(
@@ -2637,6 +3137,51 @@ fn resolve_sandboxed_export_path(root: &Path, raw_out: &str) -> Result<PathBuf, 
     Ok(resolved)
 }
 
+fn validate_upload_relative_path(raw: &str) -> Result<(), String> {
+    if raw.is_empty() || raw.len() > 256 {
+        return Err("invalid upload filename length".to_string());
+    }
+    if raw != raw.trim() {
+        return Err(format!(
+            "upload path '{raw}' must not have leading or trailing whitespace"
+        ));
+    }
+    if raw.contains('\0')
+        || raw.contains('\\')
+        || raw.contains(':')
+        || raw.starts_with('/')
+        || raw.ends_with('/')
+    {
+        return Err(format!("unsafe upload path '{raw}' rejected"));
+    }
+    for segment in raw.split('/') {
+        if segment.is_empty() {
+            return Err(format!("empty path segment in upload '{raw}' rejected"));
+        }
+        if segment != segment.trim() {
+            return Err(format!(
+                "path component with leading/trailing whitespace in upload '{raw}' rejected"
+            ));
+        }
+        if segment.ends_with('.') {
+            return Err(format!(
+                "path component with trailing dot in upload '{raw}' rejected"
+            ));
+        }
+    }
+    let p = Path::new(raw);
+    if p.is_absolute() || p.has_root() {
+        return Err(format!("absolute upload path '{raw}' rejected"));
+    }
+    for comp in p.components() {
+        match comp {
+            Component::Normal(_) => {}
+            _ => return Err(format!("path traversal in upload '{raw}' rejected")),
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2704,5 +3249,89 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_file(&outside);
+    }
+
+    #[test]
+    fn upload_filename_validation_rejects_whitespace_trailing_dots_and_case_duplicates() {
+        // Leading/trailing whitespace on whole path or component
+        for bad in [
+            " mesh.stl",
+            "mesh.stl ",
+            "dir /mesh.stl",
+            "dir/ mesh.stl",
+            "mesh.stl.",
+            "dir./mesh.stl",
+            "dir//mesh.stl",
+            "dir/",
+        ] {
+            assert!(
+                validate_upload_relative_path(bad).is_err(),
+                "expected upload path '{bad}' to be rejected"
+            );
+        }
+        assert!(validate_upload_relative_path("assets/Mesh_01.stl").is_ok());
+
+        // Case-insensitive duplicate filename collision rejected (macOS/Windows safety)
+        let mut sess = StudioSession::from_scene("s", "s", "", SceneSpec::default()).unwrap();
+        let err = sess
+            .load_uploaded_files(
+                vec![
+                    ("Mesh.stl".to_string(), vec![0u8; 4]),
+                    ("mesh.stl".to_string(), vec![0u8; 4]),
+                ],
+                None,
+            )
+            .expect_err("case-insensitive duplicate upload filenames must be rejected");
+        assert!(
+            err.contains("duplicate upload filename"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn embodied_stream_pip_throttling_and_cached_render_snapshot_reuse() {
+        let panda_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("examples/robots/franka_emika_panda/panda.xml");
+        let loaded = load_any_model(&panda_path, &AutoStageOptions::default()).unwrap();
+        let mut sess = StudioSession::from_loaded_model(loaded).unwrap();
+
+        // Throttled tick (include_camera_pip=false) omits CameraPipFrame and keeps telemetry fast
+        let throttled = sess.build_embodied_stream_frames_with_pip(false);
+        assert!(
+            !throttled
+                .iter()
+                .any(|m| matches!(m, ServerToClientMessage::CameraPipFrame { .. })),
+            "throttled embodied tick must skip CameraPipFrame"
+        );
+        assert!(sess.cached_render_snapshot.is_none());
+
+        // Full tick (include_camera_pip=true) populates cached_render_snapshot and reuses mesh buffers
+        let full1 = sess.build_embodied_stream_frames_with_pip(true);
+        assert!(full1
+            .iter()
+            .any(|m| matches!(m, ServerToClientMessage::CameraPipFrame { .. })));
+        let mesh_ptr_1 = sess
+            .cached_render_snapshot
+            .as_ref()
+            .unwrap()
+            .meshes
+            .as_ptr();
+        let mesh_count_1 = sess.cached_render_snapshot.as_ref().unwrap().meshes.len();
+        assert!(mesh_count_1 >= 50);
+
+        sess.step_active(4).unwrap();
+        let _full2 = sess.build_embodied_stream_frames_with_pip(true);
+        let mesh_ptr_2 = sess
+            .cached_render_snapshot
+            .as_ref()
+            .unwrap()
+            .meshes
+            .as_ptr();
+        assert_eq!(
+            mesh_ptr_1, mesh_ptr_2,
+            "cached RenderSnapshot must reuse static mesh Vec without reallocation across frames"
+        );
     }
 }

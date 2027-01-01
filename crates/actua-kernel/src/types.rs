@@ -337,6 +337,19 @@ pub struct RobotActuatorSpec {
     pub ctrl_range: Option<[f64; 2]>,
 }
 
+/// URDF `<mimic>` joint constraint mapped to MuJoCo `mjEQ_JOINT` equality.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UrdfMimicJoint {
+    /// Mimicking joint name (slave).
+    pub joint: String,
+    /// Target joint name being mimicked (master).
+    pub mimic_joint: String,
+    /// Linear multiplier (`q_joint = multiplier * q_mimic + offset`).
+    pub multiplier: f64,
+    /// Constant offset in radians (hinge) or meters (slide).
+    pub offset: f64,
+}
+
 /// Imported URDF/MJCF robot assembly specification with Actua semantic bindings.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RobotSpec {
@@ -377,6 +390,9 @@ pub struct RobotSpec {
     /// Per-group or robot-wide actuator declarations.
     #[serde(default)]
     pub actuators: Vec<RobotActuatorSpec>,
+    /// URDF `<mimic>` joint constraints extracted from robot XML (G7d).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mimic_joints: Vec<UrdfMimicJoint>,
 }
 
 fn default_identity_quat() -> [f64; 4] {

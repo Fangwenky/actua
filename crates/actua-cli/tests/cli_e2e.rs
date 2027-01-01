@@ -766,3 +766,90 @@ fn cli_m3_export_actuabundle_isolated_offline_replay_and_takeover_trace() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn v02_universal_loader_and_fetch_robot_cli() {
+    let root = workspace_root();
+
+    // 1. `actua fetch-robot --list` lists all 4 pinned Apache-2.0 robots
+    let list_out = Command::new(actua_bin())
+        .args(["fetch-robot", "--list"])
+        .output()
+        .expect("run actua fetch-robot --list");
+    assert!(
+        list_out.status.success(),
+        "fetch-robot --list failed: {}",
+        String::from_utf8_lossy(&list_out.stderr)
+    );
+    let list_stdout = String::from_utf8_lossy(&list_out.stdout);
+    for name in [
+        "franka_emika_panda",
+        "universal_robots_ur5e",
+        "robotstudio_so101",
+        "trs_so_arm100",
+    ] {
+        assert!(
+            list_stdout.contains(name),
+            "expected '{name}' in fetch-robot --list output:\n{list_stdout}"
+        );
+    }
+
+    // 2. Direct zero-boilerplate `actua eval` on Franka Panda MJCF
+    let panda = root.join("examples/robots/franka_emika_panda/panda.xml");
+    let eval_panda = Command::new(actua_bin())
+        .args(["eval", panda.to_str().unwrap(), "--json"])
+        .output()
+        .expect("run actua eval panda.xml");
+    assert!(
+        eval_panda.status.success(),
+        "actua eval panda.xml failed: stderr={}",
+        String::from_utf8_lossy(&eval_panda.stderr)
+    );
+    let panda_json: Value = serde_json::from_slice(&eval_panda.stdout).unwrap();
+    assert!(
+        panda_json["entities"].as_array().unwrap().len() >= 2,
+        "expected floor + robot entities from auto-staged panda.xml"
+    );
+
+    // 3. Direct zero-boilerplate `actua eval` on official SO-ARM100 ROS URDF
+    let urdf = root.join("examples/robots/trs_so_arm100/so100.urdf");
+    let eval_urdf = Command::new(actua_bin())
+        .args(["eval", urdf.to_str().unwrap(), "--json"])
+        .output()
+        .expect("run actua eval so100.urdf");
+    assert!(
+        eval_urdf.status.success(),
+        "actua eval so100.urdf failed: stderr={}",
+        String::from_utf8_lossy(&eval_urdf.stderr)
+    );
+
+    // 4. Direct zero-boilerplate `actua run` on watertight ISO flange STL (copied to tmp to keep examples/ clean)
+    let tmp = std::env::temp_dir().join(format!("actua_v02_cli_stl_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let stl_copy = tmp.join("iso_flange_bracket.stl");
+    std::fs::copy(
+        root.join("examples/assets/iso_flange_bracket.stl"),
+        &stl_copy,
+    )
+    .unwrap();
+    let run_stl = Command::new(actua_bin())
+        .args([
+            "run",
+            stl_copy.to_str().unwrap(),
+            "--steps",
+            "100",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run actua run iso_flange_bracket.stl");
+    assert!(
+        run_stl.status.success(),
+        "actua run iso_flange_bracket.stl failed: stderr={}",
+        String::from_utf8_lossy(&run_stl.stderr)
+    );
+    let stl_json: Value = serde_json::from_slice(&run_stl.stdout).unwrap();
+    assert_eq!(stl_json["steps"], 100);
+    let _ = std::fs::remove_dir_all(&tmp);
+}

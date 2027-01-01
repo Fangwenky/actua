@@ -62,6 +62,7 @@ async fn ws_studio_handshake_stream_perturb_fork_and_200ms_handoff() {
             supports_human_perturb: true,
             supports_drag_ik: Some(true),
             supports_dataset_export: Some(true),
+            supports_scene_graph: Some(true),
         },
     };
     ws.send(Message::Text(serde_json::to_string(&hello).unwrap()))
@@ -918,6 +919,7 @@ async fn ws_0_2_0_embodied_camera_pip_joint_telemetry_and_policy_status() {
                 supports_human_perturb: true,
                 supports_drag_ik: None,
                 supports_dataset_export: None,
+                supports_scene_graph: None,
             },
         })
         .unwrap(),
@@ -925,11 +927,11 @@ async fn ws_0_2_0_embodied_camera_pip_joint_telemetry_and_policy_status() {
     .await
     .unwrap();
 
-    // Expect M1 4-frame handshake first (backward-compatible M2 client receiving WS 0.3.0)
+    // Expect M1 4-frame handshake first (backward-compatible M2 client receiving WS 0.4.0)
     match recv_msg(&mut ws).await {
         ServerToClientMessage::SessionHello { protocol_ver, .. } => {
             assert_eq!(protocol_ver, STUDIO_PROTOCOL_VERSION);
-            assert_eq!(protocol_ver, "0.3.0");
+            assert_eq!(protocol_ver, "0.4.0");
         }
         other => panic!("expected SessionHello, got {other:?}"),
     }
@@ -1071,6 +1073,7 @@ async fn ws_0_3_0_spring_drag_ik_takeover_human_diff_and_sandboxed_export() {
                 supports_human_perturb: true,
                 supports_drag_ik: Some(true),
                 supports_dataset_export: Some(true),
+                supports_scene_graph: Some(true),
             },
         })
         .unwrap(),
@@ -1380,6 +1383,7 @@ box_a = box(0.2m, 0.2m, 0.2m) | mass(1.0 kg) | mat("wood") | on(floor.top, at=(0
                 supports_human_perturb: true,
                 supports_drag_ik: Some(true),
                 supports_dataset_export: Some(true),
+                supports_scene_graph: Some(true),
             },
         })
         .unwrap(),
@@ -1574,6 +1578,7 @@ box_a = box(0.2m, 0.2m, 0.2m) | mass(1.0 kg) | mat("wood") | on(floor.top, at=(0
                 supports_human_perturb: true,
                 supports_drag_ik: Some(true),
                 supports_dataset_export: Some(true),
+                supports_scene_graph: Some(true),
             },
         })
         .unwrap(),
@@ -1670,6 +1675,7 @@ async fn p1_1_ws_export_preserves_multi_frame_human_takeover_and_200ms_handoff_b
                 supports_human_perturb: true,
                 supports_drag_ik: Some(true),
                 supports_dataset_export: Some(true),
+                supports_scene_graph: Some(true),
             },
         })
         .unwrap(),

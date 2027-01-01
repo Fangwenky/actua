@@ -714,6 +714,7 @@ mod tests {
         let snap = RenderSnapshot {
             meshes: vec![RenderMesh {
                 vertices: vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+                normals: Vec::new(),
                 indices: vec![[0, 1, 2]],
             }],
             geoms: vec![
@@ -726,6 +727,11 @@ mod tests {
                     pos: [0.0, 0.0, 0.0],
                     quat: [1.0, 0.0, 0.0, 0.0],
                     rgba: [0.8, 0.2, 0.2, 1.0],
+                    metallic: 0.15,
+                    roughness: 0.55,
+                    group: 0,
+                    is_visual: true,
+                    is_collision: true,
                 },
                 RenderGeom {
                     geom_id: 1,
@@ -738,6 +744,11 @@ mod tests {
                     pos: [0.0, 0.0, 0.0],
                     quat: [1.0, 0.0, 0.0, 0.0],
                     rgba: [0.2, 0.7, 0.3, 1.0],
+                    metallic: 0.15,
+                    roughness: 0.55,
+                    group: 0,
+                    is_visual: true,
+                    is_collision: true,
                 },
             ],
             cameras: vec![],

@@ -8,13 +8,26 @@
 //! actuators, and mounts moving wrist/link cameras directly onto the live robot kinematic tree.
 
 use actua_kernel::{
-    verify_sanitized_xml, EntitySpec, GeometryPrimitive, KernelError, RobotActuatorSpec, SceneSpec,
+    extract_urdf_mimic_joints, verify_sanitized_xml, EntitySpec, GeometryPrimitive, KernelError,
+    RobotActuatorSpec, SceneSpec,
 };
 use actua_mujoco_sys as sys;
 use glam::{DQuat, DVec3};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr;
+
+/// Keyframe joint/actuator values extracted from a robot's `<keyframe>` block before `mjs_attach`.
+#[derive(Debug, Clone, Default)]
+pub struct ExtractedRobotKeyframe {
+    /// Local joint name -> scalar `qpos` value (for 1-DoF hinge/slide joints).
+    pub joint_qpos: Vec<(String, f64)>,
+    /// Local actuator name -> `ctrl` value.
+    pub actuator_ctrl: Vec<(String, f64)>,
+}
+
+/// All named keyframes extracted from an attached robot (`robot_entity_name -> key_name -> values`).
+pub type AttachedRobotKeyframes = HashMap<String, HashMap<String, ExtractedRobotKeyframe>>;
 
 fn to_cstring(label: &str, value: &str) -> Result<CString, KernelError> {
     CString::new(value)
@@ -128,6 +141,7 @@ pub fn default_home_pose() -> HashMap<&'static str, f64> {
 }
 
 /// Attach all URDF/MJCF robot assemblies, synthesize semantic `ee` sites and actuators,
+/// register URDF `<mimic>` equality constraints (G7d), extract native `<keyframe>` tables (G5),
 /// and attach robot-mounted cameras directly onto the live `mjSpec`.
 ///
 /// # Safety
@@ -136,7 +150,7 @@ pub unsafe fn attach_robots_and_cameras(
     spec: *mut sys::mjSpec,
     vfs: *mut sys::mjVFS,
     scene: &SceneSpec,
-) -> Result<(), KernelError> {
+) -> Result<AttachedRobotKeyframes, KernelError> {
     let world_body = unsafe { sys::mjs_findBody(spec, c"world".as_ptr()) };
     if world_body.is_null() {
         return Err(KernelError::Compile(
@@ -146,6 +160,7 @@ pub unsafe fn attach_robots_and_cameras(
 
     let empty_vfs: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut loaded_vfs_keys: HashSet<String> = HashSet::new();
+    let mut robot_keyframes: AttachedRobotKeyframes = HashMap::new();
 
     // 1. Attach each robot assembly into worldbody via a positioned mjsFrame + mjs_attach.
     for (robot_idx, entity) in scene.entities.iter().enumerate() {
@@ -258,6 +273,13 @@ pub unsafe fn attach_robots_and_cameras(
             )));
         }
 
+        // G5: Extract native `<keyframe>` qpos/ctrl tables from `robot_spec` before attaching
+        // so keyframes work cleanly even when combined with other scene bodies (tables, props).
+        let extracted_keys = unsafe { extract_spec_keyframes(robot_spec) };
+        if !extracted_keys.is_empty() {
+            robot_keyframes.insert(entity.name.clone(), extracted_keys);
+        }
+
         let frame = unsafe { sys::mjs_addFrame(world_body, ptr::null_mut()) };
         if frame.is_null() {
             unsafe { sys::mj_deleteSpec(robot_spec) };
@@ -312,9 +334,10 @@ pub unsafe fn attach_robots_and_cameras(
             )));
         }
 
-        // 2. Ensure semantic `ee` site and `wrist_cam_mount` site exist on the robot.
+        // 2. Ensure semantic `ee` site, URDF `<mimic>` equalities (G7d), and actuators (G4) exist.
         unsafe {
             ensure_robot_sites(spec, entity, &prefix)?;
+            ensure_urdf_mimic_equalities(spec, entity, robot_xml, &prefix)?;
             ensure_robot_actuators(spec, entity, &prefix)?;
         }
     }
@@ -335,6 +358,149 @@ pub unsafe fn attach_robots_and_cameras(
         }
     }
 
+    Ok(robot_keyframes)
+}
+
+unsafe fn extract_spec_keyframes(
+    robot_spec: *mut sys::mjSpec,
+) -> HashMap<String, ExtractedRobotKeyframe> {
+    // 1. Collect ordered joints with their qpos slot widths (matching MuJoCo compilation order).
+    let mut joint_slots: Vec<(Option<String>, usize)> = Vec::new();
+    let mut j_elem = unsafe { sys::mjs_firstElement(robot_spec, sys::mjOBJ_JOINT) };
+    while !j_elem.is_null() {
+        let jnt = unsafe { sys::mjs_asJoint(j_elem) };
+        let jtype = unsafe { sys::actua_mjs_joint_get_type(jnt) };
+        let width = match jtype {
+            sys::mjJNT_FREE => 7,
+            sys::mjJNT_BALL => 4,
+            sys::mjJNT_HINGE | sys::mjJNT_SLIDE => 1,
+            _ => 0,
+        };
+        let nptr = unsafe { sys::actua_mjs_element_name(j_elem) };
+        let name = if !nptr.is_null() && width == 1 {
+            Some(unsafe { CStr::from_ptr(nptr).to_string_lossy().into_owned() })
+        } else {
+            None
+        };
+        joint_slots.push((name, width));
+        j_elem = unsafe { sys::mjs_nextElement(robot_spec, j_elem) };
+    }
+
+    // 2. Collect ordered actuator names.
+    let mut act_names: Vec<String> = Vec::new();
+    let mut a_elem = unsafe { sys::mjs_firstElement(robot_spec, sys::mjOBJ_ACTUATOR) };
+    while !a_elem.is_null() {
+        let nptr = unsafe { sys::actua_mjs_element_name(a_elem) };
+        let name = if nptr.is_null() {
+            format!("actuator_{}", act_names.len())
+        } else {
+            unsafe { CStr::from_ptr(nptr).to_string_lossy().into_owned() }
+        };
+        act_names.push(name);
+        a_elem = unsafe { sys::mjs_nextElement(robot_spec, a_elem) };
+    }
+
+    // 3. Extract each `<key name="..." qpos="..." ctrl="..."/>`.
+    let mut out = HashMap::new();
+    let mut k_elem = unsafe { sys::mjs_firstElement(robot_spec, sys::mjOBJ_KEY) };
+    while !k_elem.is_null() {
+        let nptr = unsafe { sys::actua_mjs_element_name(k_elem) };
+        let kname = if nptr.is_null() {
+            format!("key_{}", out.len())
+        } else {
+            unsafe { CStr::from_ptr(nptr).to_string_lossy().into_owned() }
+        };
+        let key = unsafe { sys::mjs_asKey(k_elem) };
+        let mut qlen: i32 = 0;
+        let qptr = unsafe { sys::actua_mjs_key_qpos(key, &mut qlen) };
+        let mut joint_qpos = Vec::new();
+        if !qptr.is_null() && qlen > 0 {
+            let qslice = unsafe { std::slice::from_raw_parts(qptr, qlen as usize) };
+            let mut cursor = 0usize;
+            for (jname_opt, width) in &joint_slots {
+                if *width == 1 && cursor < qslice.len() {
+                    if let Some(ref jname) = jname_opt {
+                        let val = qslice[cursor];
+                        if val.is_finite() {
+                            joint_qpos.push((jname.clone(), val));
+                        }
+                    }
+                }
+                cursor += *width;
+            }
+        }
+
+        let mut clen: i32 = 0;
+        let cptr = unsafe { sys::actua_mjs_key_ctrl(key, &mut clen) };
+        let mut actuator_ctrl = Vec::new();
+        if !cptr.is_null() && clen > 0 {
+            let cslice = unsafe { std::slice::from_raw_parts(cptr, clen as usize) };
+            for (idx, aname) in act_names.iter().enumerate() {
+                if idx < cslice.len() && cslice[idx].is_finite() {
+                    actuator_ctrl.push((aname.clone(), cslice[idx]));
+                }
+            }
+        }
+
+        out.insert(
+            kname,
+            ExtractedRobotKeyframe {
+                joint_qpos,
+                actuator_ctrl,
+            },
+        );
+        k_elem = unsafe { sys::mjs_nextElement(robot_spec, k_elem) };
+    }
+    out
+}
+
+unsafe fn ensure_urdf_mimic_equalities(
+    spec: *mut sys::mjSpec,
+    entity: &EntitySpec,
+    robot_xml: &str,
+    prefix: &str,
+) -> Result<(), KernelError> {
+    let mut mimics = entity
+        .robot
+        .as_ref()
+        .map(|r| r.mimic_joints.clone())
+        .unwrap_or_default();
+    if mimics.is_empty() && robot_xml.contains("<mimic") {
+        mimics = extract_urdf_mimic_joints(robot_xml);
+    }
+    for m in mimics {
+        let j1 = format!("{prefix}{}", m.joint);
+        let j2 = format!("{prefix}{}", m.mimic_joint);
+        let c_j1 = to_cstring("mimic joint1", &j1)?;
+        let c_j2 = to_cstring("mimic joint2", &j2)?;
+        let e1 = unsafe { sys::mjs_findElement(spec, sys::mjOBJ_JOINT, c_j1.as_ptr()) };
+        let e2 = unsafe { sys::mjs_findElement(spec, sys::mjOBJ_JOINT, c_j2.as_ptr()) };
+        if e1.is_null() || e2.is_null() {
+            continue;
+        }
+        let eq_name = format!("{prefix}mimic_{}", m.joint);
+        let c_eq_name = to_cstring("mimic equality name", &eq_name)?;
+        let existing =
+            unsafe { sys::mjs_findElement(spec, sys::mjOBJ_EQUALITY, c_eq_name.as_ptr()) };
+        if !existing.is_null() {
+            continue;
+        }
+        let eq = unsafe { sys::mjs_addEquality(spec, ptr::null()) };
+        if eq.is_null() {
+            continue;
+        }
+        let eq_elem = unsafe { sys::actua_mjs_equality_element(eq) };
+        unsafe {
+            sys::mjs_setName(eq_elem, c_eq_name.as_ptr());
+            sys::actua_mjs_equality_configure_joint(
+                eq,
+                c_j1.as_ptr(),
+                c_j2.as_ptr(),
+                m.offset,
+                m.multiplier,
+            );
+        }
+    }
     Ok(())
 }
 
@@ -355,34 +521,84 @@ unsafe fn ensure_robot_sites(
     if !existing_ee.is_null() {
         ee_host_body = unsafe { sys::mjs_getParent(existing_ee) };
     } else {
-        // Locate target EE body from explicit `ee(body=...)` or common link names.
-        let mut candidate_bodies: Vec<String> = Vec::new();
-        if let Some(body_name) = robot_spec.and_then(|r| r.ee_body.as_deref()) {
-            candidate_bodies.push(format!("{prefix}{body_name}"));
-        }
-        for fallback in ["wrist_3_link", "ee_link", "tool0", "flange", "end_effector"] {
-            candidate_bodies.push(format!("{prefix}{fallback}"));
-        }
-        for cand in &candidate_bodies {
-            let c_name = to_cstring("robot ee body name", cand)?;
-            let b = unsafe { sys::mjs_findBody(spec, c_name.as_ptr()) };
-            if !b.is_null() {
-                ee_host_body = b;
+        // G5: First check well-known built-in end-effector sites (e.g. UR5e `attachment_site`,
+        // SO-101 `gripperframe`, ROS `tool0`) and alias `<prefix>ee` at the same pose.
+        let mut native_ee_pose: Option<([f64; 3], [f64; 4])> = None;
+        for native_site in [
+            "attachment_site",
+            "gripperframe",
+            "grip_site",
+            "tool0",
+            "tcp",
+            "ee_site",
+        ] {
+            let full = format!("{prefix}{native_site}");
+            let c_full = to_cstring("robot native ee site", &full)?;
+            let se = unsafe { sys::mjs_findElement(spec, sys::mjOBJ_SITE, c_full.as_ptr()) };
+            if !se.is_null() {
+                ee_host_body = unsafe { sys::mjs_getParent(se) };
+                let sptr = unsafe { sys::mjs_asSite(se) };
+                let mut sp = [0.0f64; 3];
+                let mut sq = [1.0, 0.0, 0.0, 0.0];
+                unsafe {
+                    sys::actua_mjs_site_get_pose(sptr, sp.as_mut_ptr(), sq.as_mut_ptr());
+                }
+                native_ee_pose = Some((sp, sq));
                 break;
             }
         }
+
         if ee_host_body.is_null() {
-            // Fallback to the last body with this robot's prefix.
+            // G5: Locate target EE palm/wrist body (NEVER attaching to movable gripper fingers!).
+            let mut candidate_bodies: Vec<String> = Vec::new();
+            if let Some(body_name) = robot_spec.and_then(|r| r.ee_body.as_deref()) {
+                candidate_bodies.push(format!("{prefix}{body_name}"));
+            }
+            for fallback in [
+                "hand",
+                "Fixed_Jaw",
+                "gripper_link",
+                "wrist_roll_follower",
+                "wrist_3_link",
+                "ee_link",
+                "tool0",
+                "flange",
+                "link7",
+                "end_effector",
+            ] {
+                candidate_bodies.push(format!("{prefix}{fallback}"));
+            }
+            for cand in &candidate_bodies {
+                let c_name = to_cstring("robot ee body name", cand)?;
+                let b = unsafe { sys::mjs_findBody(spec, c_name.as_ptr()) };
+                if !b.is_null() {
+                    ee_host_body = b;
+                    break;
+                }
+            }
+        }
+
+        if ee_host_body.is_null() {
+            // Fallback to the last non-finger body with this robot's prefix.
+            let mut last_any: *mut sys::mjsBody = ptr::null_mut();
             let mut elem = unsafe { sys::mjs_firstElement(spec, sys::mjOBJ_BODY) };
             while !elem.is_null() {
                 let nptr = unsafe { sys::actua_mjs_element_name(elem) };
                 if !nptr.is_null() {
                     let name = unsafe { CStr::from_ptr(nptr).to_string_lossy() };
-                    if name.starts_with(prefix) {
-                        ee_host_body = unsafe { sys::mjs_asBody(elem) };
+                    if let Some(local) = name.strip_prefix(prefix) {
+                        let b = unsafe { sys::mjs_asBody(elem) };
+                        last_any = b;
+                        let lower = local.to_ascii_lowercase();
+                        if !lower.contains("finger") && !lower.contains("moving_jaw") {
+                            ee_host_body = b;
+                        }
                     }
                 }
                 elem = unsafe { sys::mjs_nextElement(spec, elem) };
+            }
+            if ee_host_body.is_null() {
+                ee_host_body = last_any;
             }
         }
 
@@ -390,11 +606,15 @@ unsafe fn ensure_robot_sites(
             let site = unsafe { sys::mjs_addSite(ee_host_body, ptr::null()) };
             if !site.is_null() {
                 let selem = unsafe { sys::actua_mjs_site_element(site) };
-                let off = robot_spec.map(|r| r.ee_offset).unwrap_or([0.0, 0.0, 0.065]);
-                let id_quat = [1.0, 0.0, 0.0, 0.0];
+                let (off, q) = native_ee_pose.unwrap_or_else(|| {
+                    (
+                        robot_spec.map(|r| r.ee_offset).unwrap_or([0.0, 0.0, 0.065]),
+                        [1.0, 0.0, 0.0, 0.0],
+                    )
+                });
                 unsafe {
                     sys::mjs_setName(selem, c_ee_full.as_ptr());
-                    sys::actua_mjs_site_set_pose(site, off.as_ptr(), id_quat.as_ptr());
+                    sys::actua_mjs_site_set_pose(site, off.as_ptr(), q.as_ptr());
                 }
             }
         }
@@ -455,15 +675,53 @@ unsafe fn ensure_robot_actuators(
         .cloned()
         .unwrap_or_default();
 
-    // Collect existing actuator names so we never duplicate.
+    // G4: Collect existing actuator names AND every joint/tendon already driven by a native actuator
+    // (including joints coupled via fixed tendons such as Franka Panda's `tendon="split"`).
     let mut existing_acts: HashSet<String> = HashSet::new();
+    let mut actuated_joints: HashSet<String> = HashSet::new();
+    let mut actuated_tendons: HashSet<String> = HashSet::new();
+
     let mut a_elem = unsafe { sys::mjs_firstElement(spec, sys::mjOBJ_ACTUATOR) };
     while !a_elem.is_null() {
         let nptr = unsafe { sys::actua_mjs_element_name(a_elem) };
         if !nptr.is_null() {
             existing_acts.insert(unsafe { CStr::from_ptr(nptr).to_string_lossy().into_owned() });
         }
+        let act = unsafe { sys::mjs_asActuator(a_elem) };
+        let trntype = unsafe { sys::actua_mjs_actuator_trntype(act) };
+        let tptr = unsafe { sys::actua_mjs_actuator_target(act) };
+        if !tptr.is_null() {
+            let target = unsafe { CStr::from_ptr(tptr).to_string_lossy().into_owned() };
+            if trntype == sys::mjTRN_JOINT || trntype == sys::mjTRN_JOINTINPARENT {
+                actuated_joints.insert(target);
+            } else if trntype == sys::mjTRN_TENDON {
+                actuated_tendons.insert(target);
+            }
+        }
         a_elem = unsafe { sys::mjs_nextElement(spec, a_elem) };
+    }
+
+    if !actuated_tendons.is_empty() {
+        let mut t_elem = unsafe { sys::mjs_firstElement(spec, sys::mjOBJ_TENDON) };
+        while !t_elem.is_null() {
+            let nptr = unsafe { sys::actua_mjs_element_name(t_elem) };
+            if !nptr.is_null() {
+                let tname = unsafe { CStr::from_ptr(nptr).to_string_lossy().into_owned() };
+                if actuated_tendons.contains(&tname) {
+                    let tend = unsafe { sys::mjs_asTendon(t_elem) };
+                    let wcount = unsafe { sys::actua_mjs_tendon_wrap_count(tend) };
+                    for wi in 0..wcount {
+                        let jptr = unsafe { sys::actua_mjs_tendon_wrap_joint_name(tend, wi) };
+                        if !jptr.is_null() {
+                            actuated_joints.insert(unsafe {
+                                CStr::from_ptr(jptr).to_string_lossy().into_owned()
+                            });
+                        }
+                    }
+                }
+            }
+            t_elem = unsafe { sys::mjs_nextElement(spec, t_elem) };
+        }
     }
 
     // Collect all non-free joints belonging to this robot.
@@ -493,7 +751,10 @@ unsafe fn ensure_robot_actuators(
 
     for (full_jname, local_jname, jnt_range) in robot_joints {
         let act_name = format!("{full_jname}_act");
-        if existing_acts.contains(&act_name) {
+        if existing_acts.contains(&act_name)
+            || actuated_joints.contains(&full_jname)
+            || actuated_joints.contains(&local_jname)
+        {
             continue;
         }
         let matched =
