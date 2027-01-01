@@ -102,6 +102,16 @@ pub struct mjsEquality {
 }
 
 #[repr(C)]
+pub struct mjsTendon {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct mjsKey {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
 pub struct mjsMaterial {
     _private: [u8; 0],
 }
@@ -194,6 +204,10 @@ pub const mjOBJ_EQUALITY: c_int = 17;
 pub const mjOBJ_TENDON: c_int = 18;
 pub const mjOBJ_ACTUATOR: c_int = 19;
 pub const mjOBJ_SENSOR: c_int = 20;
+pub const mjOBJ_NUMERIC: c_int = 21;
+pub const mjOBJ_TEXT: c_int = 22;
+pub const mjOBJ_TUPLE: c_int = 23;
+pub const mjOBJ_KEY: c_int = 24;
 
 // mjtGeom enum values
 pub const mjGEOM_PLANE: c_int = 0;
@@ -215,6 +229,11 @@ pub const mjJNT_HINGE: c_int = 3;
 // mjtTrn enum values (verified against MuJoCo 4.2.0 <mujoco/mjtype.h> with C _Static_assert)
 pub const mjTRN_JOINT: c_int = 0;
 pub const mjTRN_JOINTINPARENT: c_int = 1;
+pub const mjTRN_TENDON: c_int = 3;
+
+// mjtEq & mjtWrap enum values (verified against MuJoCo 4.2.0 <mujoco/mjtype.h> with C _Static_assert)
+pub const mjEQ_JOINT: c_int = 2;
+pub const mjWRAP_JOINT: c_int = 1;
 
 // mjtIntegrator enum values
 pub const mjINT_EULER: c_int = 0;
@@ -353,6 +372,9 @@ extern "C" {
     pub fn mjs_asCamera(element: *mut mjsElement) -> *mut mjsCamera;
     pub fn mjs_asFrame(element: *mut mjsElement) -> *mut mjsFrame;
     pub fn mjs_asActuator(element: *mut mjsElement) -> *mut mjsActuator;
+    pub fn mjs_asEquality(element: *mut mjsElement) -> *mut mjsEquality;
+    pub fn mjs_asTendon(element: *mut mjsElement) -> *mut mjsTendon;
+    pub fn mjs_asKey(element: *mut mjsElement) -> *mut mjsKey;
     pub fn mjs_attach(
         parent: *mut mjsElement,
         child: *const mjsElement,
@@ -495,7 +517,11 @@ extern "C" {
     pub fn actua_mj_model_neq(m: *const mjModel) -> c_int;
     pub fn actua_mj_model_nmesh(m: *const mjModel) -> c_int;
     pub fn actua_mj_model_nmeshvert(m: *const mjModel) -> c_int;
+    pub fn actua_mj_model_nmeshnormal(m: *const mjModel) -> c_int;
     pub fn actua_mj_model_nmeshface(m: *const mjModel) -> c_int;
+    pub fn actua_mj_model_nmat(m: *const mjModel) -> c_int;
+    pub fn actua_mj_model_ntendon(m: *const mjModel) -> c_int;
+    pub fn actua_mj_model_nkey(m: *const mjModel) -> c_int;
     pub fn actua_mj_model_nsensor(m: *const mjModel) -> c_int;
     pub fn actua_mj_model_nsensordata(m: *const mjModel) -> c_int;
 
@@ -508,22 +534,36 @@ extern "C" {
 
     pub fn actua_mj_model_body_mass(m: *mut mjModel) -> *mut f64;
     pub fn actua_mj_model_body_inertia(m: *mut mjModel) -> *mut f64;
+    pub fn actua_mj_model_body_parentid(m: *const mjModel) -> *const c_int;
+    pub fn actua_mj_model_body_dofnum(m: *const mjModel) -> *const c_int;
+    pub fn actua_mj_model_body_weldid(m: *const mjModel) -> *const c_int;
     pub fn actua_mj_model_body_jntnum(m: *const mjModel) -> *const c_int;
     pub fn actua_mj_model_body_jntadr(m: *const mjModel) -> *const c_int;
+    pub fn actua_mj_model_qpos0(m: *const mjModel) -> *const f64;
     pub fn actua_mj_model_jnt_type(m: *const mjModel) -> *const c_int;
     pub fn actua_mj_model_jnt_bodyid(m: *const mjModel) -> *const c_int;
     pub fn actua_mj_model_jnt_qposadr(m: *const mjModel) -> *const c_int;
     pub fn actua_mj_model_jnt_dofadr(m: *const mjModel) -> *const c_int;
+    pub fn actua_mj_model_jnt_axis(m: *const mjModel) -> *const f64;
     pub fn actua_mj_model_jnt_limited_at(m: *const mjModel, idx: c_int) -> c_int;
     pub fn actua_mj_model_jnt_range(m: *const mjModel) -> *const f64;
     pub fn actua_mj_model_geom_type(m: *const mjModel) -> *const c_int;
     pub fn actua_mj_model_geom_bodyid(m: *const mjModel) -> *const c_int;
     pub fn actua_mj_model_geom_dataid(m: *const mjModel) -> *const c_int;
+    pub fn actua_mj_model_geom_group(m: *const mjModel) -> *const c_int;
+    pub fn actua_mj_model_geom_contype(m: *const mjModel) -> *const c_int;
+    pub fn actua_mj_model_geom_conaffinity(m: *const mjModel) -> *const c_int;
+    pub fn actua_mj_model_geom_matid(m: *const mjModel) -> *const c_int;
     pub fn actua_mj_model_geom_size(m: *mut mjModel) -> *mut f64;
     pub fn actua_mj_model_geom_friction(m: *mut mjModel) -> *mut f64;
     pub fn actua_mj_model_geom_rgba(m: *const mjModel) -> *const c_float;
     pub fn actua_mj_model_geom_pos(m: *const mjModel) -> *const f64;
     pub fn actua_mj_model_geom_quat(m: *const mjModel) -> *const f64;
+    pub fn actua_mj_model_mat_rgba(m: *const mjModel) -> *const c_float;
+    pub fn actua_mj_model_mat_metallic(m: *const mjModel) -> *const c_float;
+    pub fn actua_mj_model_mat_roughness(m: *const mjModel) -> *const c_float;
+    pub fn actua_mj_model_mat_specular(m: *const mjModel) -> *const c_float;
+    pub fn actua_mj_model_mat_shininess(m: *const mjModel) -> *const c_float;
     pub fn actua_mj_model_site_bodyid(m: *const mjModel) -> *const c_int;
     pub fn actua_mj_model_site_pos(m: *const mjModel) -> *const f64;
     pub fn actua_mj_model_site_quat(m: *const mjModel) -> *const f64;
@@ -533,10 +573,20 @@ extern "C" {
     pub fn actua_mj_model_cam_quat(m: *const mjModel) -> *const f64;
     pub fn actua_mj_model_mesh_vertadr(m: *const mjModel) -> *const c_int;
     pub fn actua_mj_model_mesh_vertnum(m: *const mjModel) -> *const c_int;
+    pub fn actua_mj_model_mesh_normaladr(m: *const mjModel) -> *const c_int;
+    pub fn actua_mj_model_mesh_normalnum(m: *const mjModel) -> *const c_int;
     pub fn actua_mj_model_mesh_faceadr(m: *const mjModel) -> *const c_int;
     pub fn actua_mj_model_mesh_facenum(m: *const mjModel) -> *const c_int;
     pub fn actua_mj_model_mesh_vert(m: *const mjModel) -> *const c_float;
+    pub fn actua_mj_model_mesh_normal(m: *const mjModel) -> *const c_float;
     pub fn actua_mj_model_mesh_face(m: *const mjModel) -> *const c_int;
+    pub fn actua_mj_model_mesh_facenormal(m: *const mjModel) -> *const c_int;
+    pub fn actua_mj_model_key_qpos(m: *const mjModel) -> *const f64;
+    pub fn actua_mj_model_key_ctrl(m: *const mjModel) -> *const f64;
+    pub fn actua_mj_model_tendon_adr(m: *const mjModel) -> *const c_int;
+    pub fn actua_mj_model_tendon_num(m: *const mjModel) -> *const c_int;
+    pub fn actua_mj_model_wrap_type(m: *const mjModel) -> *const c_int;
+    pub fn actua_mj_model_wrap_objid(m: *const mjModel) -> *const c_int;
     pub fn actua_mj_model_actuator_trntype(m: *const mjModel) -> *const c_int;
     pub fn actua_mj_model_actuator_trnid(m: *const mjModel) -> *const c_int;
     pub fn actua_mj_model_actuator_forcelimited_at(m: *const mjModel, idx: c_int) -> c_int;
@@ -575,6 +625,7 @@ extern "C" {
     pub fn actua_mj_data_qfrc_actuator(d: *const mjData) -> *const f64;
     pub fn actua_mj_data_actuator_force(d: *const mjData) -> *const f64;
     pub fn actua_mj_data_sensordata(d: *const mjData) -> *const f64;
+    pub fn actua_mj_data_ten_length(d: *const mjData) -> *const f64;
     pub fn actua_mj_warn_inertia_idx() -> c_int;
     pub fn actua_mj_warn_contactfull_idx() -> c_int;
     pub fn actua_mj_warn_cnstrfull_idx() -> c_int;
@@ -607,6 +658,22 @@ extern "C" {
     pub fn actua_mjs_site_element(s: *mut mjsSite) -> *mut mjsElement;
     pub fn actua_mjs_camera_element(c: *mut mjsCamera) -> *mut mjsElement;
     pub fn actua_mjs_actuator_element(a: *mut mjsActuator) -> *mut mjsElement;
+    pub fn actua_mjs_equality_element(eq: *mut mjsEquality) -> *mut mjsElement;
+    pub fn actua_mjs_tendon_element(t: *mut mjsTendon) -> *mut mjsElement;
+    pub fn actua_mjs_key_element(k: *mut mjsKey) -> *mut mjsElement;
+    pub fn actua_mjs_actuator_trntype(a: *const mjsActuator) -> c_int;
+    pub fn actua_mjs_actuator_target(a: *const mjsActuator) -> *const c_char;
+    pub fn actua_mjs_tendon_wrap_count(t: *const mjsTendon) -> c_int;
+    pub fn actua_mjs_tendon_wrap_joint_name(t: *const mjsTendon, idx: c_int) -> *const c_char;
+    pub fn actua_mjs_key_qpos(k: *const mjsKey, out_len: *mut c_int) -> *const f64;
+    pub fn actua_mjs_key_ctrl(k: *const mjsKey, out_len: *mut c_int) -> *const f64;
+    pub fn actua_mjs_equality_configure_joint(
+        eq: *mut mjsEquality,
+        joint1: *const c_char,
+        joint2: *const c_char,
+        offset: f64,
+        multiplier: f64,
+    );
     pub fn actua_mjs_element_name(e: *mut mjsElement) -> *const c_char;
     pub fn actua_mjs_frame_set_pose(f: *mut mjsFrame, pos: *const f64, quat: *const f64);
     pub fn actua_mjs_site_set_pose(s: *mut mjsSite, pos: *const f64, quat: *const f64);
@@ -650,6 +717,15 @@ extern "C" {
         jacr: *mut f64,
         site: c_int,
     ) -> c_int;
+
+    pub fn actua_mj_geom_distance(
+        m: *const mjModel,
+        d: *mut mjData,
+        geom1: c_int,
+        geom2: c_int,
+        distmax: f64,
+        fromto: *mut f64,
+    ) -> f64;
 }
 
 /// Safe helper returning the linked MuJoCo integer version (e.g. `420` for 4.2.0).

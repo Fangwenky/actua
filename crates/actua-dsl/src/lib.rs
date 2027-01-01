@@ -7,6 +7,7 @@
 pub mod ast;
 pub mod compiler;
 pub mod lexer;
+pub mod loader;
 pub mod materials;
 pub mod parser;
 
@@ -16,6 +17,9 @@ pub const ACTUA_GBNF: &str = include_str!("../actua.gbnf");
 pub use compiler::{
     compile_dsl, compile_program, convert_to_si, look_at_quat, patch_dsl, CompileError,
     CompileOptions,
+};
+pub use loader::{
+    detect_model_kind, load_any_model, AutoStageOptions, LoadedModel, ModelInputKind,
 };
 pub use materials::{builtin_materials, lookup_material};
 pub use parser::{parse_dsl, ParseError};

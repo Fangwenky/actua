@@ -1,18 +1,19 @@
 // Copyright 2026 Actua Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Exact wire-compatible Rust mirror of `apps/studio/src/protocol/types.ts` (v0.1.0, v0.2.0, and M3 v0.3.0).
+//! Exact wire-compatible Rust mirror of `apps/studio/src/protocol/types.ts` (v0.1.0–v0.3.0 & v0.4.0).
 //!
 //! Note on quaternion layout:
 //! - MuJoCo / `actua-kernel` uses `[w, x, y, z]`
-//! - Web Studio (`types.ts` / Three.js) uses `[x, y, z, w]`
+//! - Web Studio legacy `RigidBodyPose` (`0.1.0–0.3.0`) uses `[x, y, z, w]`
+//! - Web Studio v0.4.0 `GET /api/scene-graph`, `body_poses_f32_b64`, and `ee_sites` use MuJoCo native Z-up `[w, x, y, z]`!
 //!
-//! Use `mujoco_quat_to_studio` and `studio_quat_to_mujoco` at the protocol boundary.
+//! Use `mujoco_quat_to_studio` and `studio_quat_to_mujoco` at the legacy protocol boundary.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const STUDIO_PROTOCOL_VERSION: &str = "0.3.0";
+pub const STUDIO_PROTOCOL_VERSION: &str = "0.4.0";
 pub const DEFAULT_HANDOFF_BLEND_MS: u64 = 200;
 pub const MIN_HANDOFF_BLEND_MS: u64 = 100;
 pub const MAX_HANDOFF_BLEND_MS: u64 = 500;
@@ -24,6 +25,9 @@ pub const MAX_HUMAN_DIFF_METRIC_KEYS: usize = 32;
 pub const MAX_HUMAN_DIFF_SUMMARY_LEN: usize = 2048;
 pub const MAX_EXPORT_PATH_LEN: usize = 1024;
 pub const MAX_DRAG_IK_LINEAR_VEL_M_S: f64 = 5.0;
+pub const MAX_UPLOAD_SINGLE_FILE_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_UPLOAD_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_UPLOAD_FILES: usize = 128;
 
 /// Validate `camera_id` matches Studio regex `/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/`.
 pub fn is_safe_camera_id(id: &str) -> bool {
@@ -314,6 +318,26 @@ pub struct JointTelemetrySample {
     pub limit_max_rad: f64,
 }
 
+/// Compact site pose in MuJoCo native Z-up coordinates (WS `0.4.0`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SitePoseCompact {
+    pub name: String,
+    pub pos: Vec3,
+    pub quat_wxyz: [f64; 4],
+}
+
+/// Built-in Studio model preset metadata returned by `GET /api/presets`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresetDescriptor {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub kind: String,
+    pub path: String,
+    pub license: String,
+    pub available: bool,
+}
+
 // ---- SERVER -> STUDIO MESSAGES ----
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -331,6 +355,14 @@ pub enum ServerToClientMessage {
         duration_s: f64,
         control_state: ControlState,
         active_branch_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scene_graph_url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scene_graph_hash: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        coordinate_frame: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dof_count: Option<usize>,
     },
     PoseFrame {
         sim_step: u64,
@@ -345,6 +377,14 @@ pub enum ServerToClientMessage {
         telemetry: TelemetrySnapshot,
         #[serde(skip_serializing_if = "Option::is_none")]
         goals: Option<BTreeMap<String, GoalStatus>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scene_graph_hash: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body_poses_f32_b64: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        joint_qpos_f32_b64: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ee_sites: Option<Vec<SitePoseCompact>>,
     },
     TimelineSync {
         active_branch_id: String,
@@ -437,6 +477,13 @@ pub enum ServerToClientMessage {
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+    /// v0.4.0: broadcast when the compiled scene graph topology changes (e.g. `POST /api/load` or structural edit).
+    SceneGraphInvalidated {
+        scene_graph_hash: String,
+        scene_graph_url: String,
+        reason: String,
+        sim_step: u64,
+    },
 }
 
 // ---- STUDIO -> SERVER MESSAGES ----
@@ -450,6 +497,8 @@ pub struct ClientCapabilities {
     pub supports_drag_ik: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_dataset_export: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_scene_graph: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -536,6 +585,12 @@ pub enum ClientToServerMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         out: Option<String>,
     },
+    /// v0.4.0: dynamic N-DoF joint target command (finite-checked & limit-clamped).
+    SetJointTargets {
+        targets: BTreeMap<String, f64>,
+    },
+    /// v0.4.0: reset simulation cleanly to keyframe `"home"` (or initial `qpos`/`ctrl`).
+    ResetHome,
 }
 
 fn default_studio_quat() -> StudioQuat {

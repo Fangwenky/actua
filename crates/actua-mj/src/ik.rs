@@ -476,9 +476,11 @@ impl MuJoCoKernel {
                 jstates
                     .iter()
                     .filter(|j| {
+                        let lower = j.name.to_ascii_lowercase();
                         j.kind == JointKind::Hinge
-                            && !j.name.contains("finger")
-                            && !j.name.contains("gripper")
+                            && !lower.contains("finger")
+                            && !lower.contains("gripper")
+                            && !lower.contains("jaw")
                             && robot_prefix
                                 .as_deref()
                                 .is_none_or(|p| j.name.starts_with(p))
@@ -496,7 +498,8 @@ impl MuJoCoKernel {
             let js = jstates.iter().find(|j| j.name == jname);
             let act = astates
                 .iter()
-                .find(|a| a.joint == jname || a.name.ends_with(&jname));
+                .find(|a| a.joint == jname)
+                .or_else(|| astates.iter().find(|a| a.name.ends_with(&jname)));
             let (mut lo, mut hi) = js
                 .filter(|j| j.limited && j.range[1] > j.range[0])
                 .map(|j| (j.range[0], j.range[1]))

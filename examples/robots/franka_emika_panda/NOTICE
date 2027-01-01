@@ -1,0 +1,31 @@
+Actua — Third-Party Robot Asset Attribution & Modification Notice (Apache-2.0 §4(b))
+====================================================================================
+
+Asset Directory: examples/robots/franka_emika_panda/
+License: Apache License, Version 2.0 (see LICENSE in this directory)
+
+Upstream Source:
+- Repository: https://github.com/google-deepmind/mujoco_menagerie
+- Path: `franka_emika_panda/`
+- Pinned Commit: `75baad4273c9baa79bbafd158a96098831a96b3a`
+- Original Authors / Attribution: Franka Emika GmbH (Franka ROS / Panda CAD) &
+  MuJoCo Menagerie Authors (Google DeepMind)
+- License: Apache-2.0
+
+Notice of Modifications (per Apache License 2.0 Section 4(b)):
+1. Unmodified Physics, Kinematics, Actuators, Collision Meshes & XML:
+   - `panda.xml` is verbatim and byte-for-byte identical to upstream commit `75baad4273c9baa79bbafd158a96098831a96b3a`.
+   - All 11 collision meshes (`assets/link0.stl`, `assets/link1.stl`, `assets/link2.stl`,
+     `assets/link3.stl`, `assets/link4.stl`, `assets/link6.stl`, `assets/link7.stl`,
+     `assets/hand.stl`, `assets/link5_collision_0.obj`, `assets/link5_collision_1.obj`,
+     `assets/link5_collision_2.obj`) are verbatim and byte-for-byte identical to upstream.
+   - All inertias, joint limits, tendons (`split`), equality constraints, actuators,
+     and keyframes (`home`) are 100% unmodified.
+2. Visual-Only Mesh Compression:
+   - The 56 visual-only ASCII `.obj` files (`assets/link*_*.obj`, `assets/link1.obj`,
+     `assets/link2.obj`, `assets/hand_*.obj`, `assets/finger_*.obj`) were compressed from
+     ~32.6 MB to ~4.4 MB using boundary-locked Garland-Heckbert QEM decimation with
+     35-degree crease-preserving smooth vertex normals (`vn`) and compact ASCII decimal
+     formatting so the full robot renders smoothly while keeping repository size minimal.
+   - To fetch the full unmodified 32.7 MB upstream visual meshes locally, run:
+     `actua fetch-robot franka_emika_panda`

@@ -114,17 +114,31 @@ pub struct JointState {
     pub range: [f64; 2],
 }
 
-/// Live state of a single actuator.
+/// Live state of a single actuator (joint or tendon transmission).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActuatorState {
     pub name: String,
     pub joint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tendon: Option<String>,
     pub ctrl: f64,
     pub force: f64,
     pub force_limited: bool,
     pub force_range: [f64; 2],
     pub ctrl_limited: bool,
     pub ctrl_range: [f64; 2],
+}
+
+fn default_metallic() -> f32 {
+    0.15
+}
+
+fn default_roughness() -> f32 {
+    0.55
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Renderable collision/visual primitive exported directly from the live physics kernel.
@@ -150,12 +164,24 @@ pub struct RenderGeom {
     pub quat: [f64; 4],
     pub primitive: RenderGeomPrimitive,
     pub rgba: [f32; 4],
+    #[serde(default = "default_metallic")]
+    pub metallic: f32,
+    #[serde(default = "default_roughness")]
+    pub roughness: f32,
+    #[serde(default)]
+    pub group: i32,
+    #[serde(default = "default_true")]
+    pub is_visual: bool,
+    #[serde(default = "default_true")]
+    pub is_collision: bool,
 }
 
 /// Indexed triangle mesh asset referenced by `RenderGeomPrimitive::Mesh`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RenderMesh {
     pub vertices: Vec<[f32; 3]>,
+    #[serde(default)]
+    pub normals: Vec<[f32; 3]>,
     pub indices: Vec<[u32; 3]>,
 }
 

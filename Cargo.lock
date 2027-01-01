@@ -37,6 +37,7 @@ dependencies = [
  "actua-timeline",
  "hex",
  "serde_json",
+ "sha2",
  "tokio",
 ]
 

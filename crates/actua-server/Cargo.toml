@@ -8,6 +8,7 @@ rust-version.workspace = true
 description = "Local HTTP + WebSocket simulation server aligned 1:1 with Actua Web Studio (apps/studio) protocol"
 
 [dependencies]
+actua-dsl.workspace = true
 actua-kernel.workspace = true
 actua-mj.workspace = true
 actua-mujoco-sys.workspace = true
@@ -19,9 +20,6 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
-
-[dev-dependencies]
-actua-dsl.workspace = true
 
 [lints]
 workspace = true

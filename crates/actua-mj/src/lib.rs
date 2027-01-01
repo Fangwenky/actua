@@ -15,14 +15,15 @@
 pub mod ik;
 pub mod mjcf;
 pub mod robot;
+pub mod scene_graph;
 
 pub use ik::{DragIkConfig, DragIkSolution, DragIkTarget};
 
 use actua_kernel::{
     ActuatorState, BodyState, CameraExtrinsics, ContactRecord, EnergySnapshot, EntityHandle,
     GeometryPrimitive, JointKind, JointState, KernelError, KernelProvenance, Perturbation,
-    RenderGeom, RenderGeomPrimitive, RenderMesh, RenderSnapshot, SceneSpec, SimKernel,
-    SimStateBlob, SiteState, StaticStabilityReport, StructuralOp,
+    RenderGeom, RenderGeomPrimitive, RenderSnapshot, SceneSpec, SimKernel, SimStateBlob, SiteState,
+    StaticStabilityReport, StructuralOp,
 };
 use actua_mujoco_sys as sys;
 use glam::{DMat3, DQuat, DVec3};
@@ -68,6 +69,11 @@ pub struct MuJoCoKernel {
     baseline_body_mass: Vec<f64>,
     baseline_body_inertia: Vec<f64>,
     model_params_dirty: bool,
+
+    // G5: Native robot keyframes and captured home qpos/ctrl for steady startup & reset_home
+    robot_keyframes: robot::AttachedRobotKeyframes,
+    home_qpos: Vec<f64>,
+    home_ctrl: Vec<f64>,
 }
 
 // Safety: MuJoCoKernel exclusively owns its mjSpec/mjModel/mjData/mjVFS pointers.
@@ -99,12 +105,157 @@ impl MuJoCoKernel {
         let mut kernel = Self::from_mjcf_with_scene(&xml, scene.clone())?;
         kernel.apply_initial_velocities_and_joints()?;
         kernel.forward()?;
+        kernel.capture_home_state();
         Ok(kernel)
     }
 
     /// Compile raw MJCF XML directly into a live `MuJoCoKernel`.
     pub fn from_mjcf(xml: &str) -> Result<Self, KernelError> {
-        Self::from_mjcf_with_scene(xml, SceneSpec::default())
+        let mut kernel = Self::from_mjcf_with_scene(xml, SceneSpec::default())?;
+        kernel.forward()?;
+        kernel.capture_home_state();
+        Ok(kernel)
+    }
+
+    /// Compile a sandbox-sanitized standalone MJCF scene (with preloaded VFS assets) directly
+    /// into a live `MuJoCoKernel`, applying `keyframe` (defaults to `"home"` if present).
+    pub fn from_sanitized_mjcf(
+        sanitized: &actua_kernel::SanitizedRobotXml,
+        scene: SceneSpec,
+        keyframe: Option<&str>,
+    ) -> Result<Self, KernelError> {
+        actua_kernel::verify_sanitized_xml(&sanitized.xml_content, &sanitized.vfs_assets).map_err(
+            |e| KernelError::Compile(format!("PHY-E006: MJCF rejected by XML sandbox: {e}")),
+        )?;
+
+        unsafe {
+            let vfs = sys::actua_mj_vfs_create();
+            for (vfs_key, bytes) in &sanitized.vfs_assets {
+                let c_key = CString::new(vfs_key.as_str()).map_err(|e| {
+                    sys::actua_mj_vfs_destroy(vfs);
+                    KernelError::Compile(format!("VFS key contains interior NUL: {e}"))
+                })?;
+                let len = i32::try_from(bytes.len()).map_err(|_| {
+                    sys::actua_mj_vfs_destroy(vfs);
+                    KernelError::Compile(format!("VFS asset '{vfs_key}' exceeds buffer limit"))
+                })?;
+                let rc = sys::mj_addBufferVFS(
+                    vfs,
+                    c_key.as_ptr(),
+                    bytes.as_ptr() as *const std::ffi::c_void,
+                    len,
+                );
+                if rc != 0 {
+                    sys::actua_mj_vfs_destroy(vfs);
+                    return Err(KernelError::Compile(format!(
+                        "mj_addBufferVFS failed for '{vfs_key}' (rc={rc})"
+                    )));
+                }
+            }
+
+            let root_key = c"actua_vfs_standalone_root.xml";
+            let root_len = i32::try_from(sanitized.xml_content.len()).map_err(|_| {
+                sys::actua_mj_vfs_destroy(vfs);
+                KernelError::Compile("root MJCF exceeds buffer limit".to_string())
+            })?;
+            let rc_root = sys::mj_addBufferVFS(
+                vfs,
+                root_key.as_ptr(),
+                sanitized.xml_content.as_ptr() as *const std::ffi::c_void,
+                root_len,
+            );
+            if rc_root != 0 {
+                sys::actua_mj_vfs_destroy(vfs);
+                return Err(KernelError::Compile(format!(
+                    "mj_addBufferVFS failed for standalone root (rc={rc_root})"
+                )));
+            }
+
+            let mut err_buf = [0 as c_char; 2048];
+            let spec = sys::mj_parseXML(
+                root_key.as_ptr(),
+                vfs,
+                err_buf.as_mut_ptr(),
+                err_buf.len() as i32,
+            );
+            if spec.is_null() {
+                let msg = CStr::from_ptr(err_buf.as_ptr())
+                    .to_string_lossy()
+                    .into_owned();
+                sys::actua_mj_vfs_destroy(vfs);
+                return Err(KernelError::Compile(format!("mj_parseXML: {msg}")));
+            }
+
+            let model = sys::mj_compile(spec, vfs);
+            if model.is_null() {
+                let err_ptr = sys::mjs_getError(spec);
+                let msg = if err_ptr.is_null() {
+                    "unknown mj_compile error".to_string()
+                } else {
+                    CStr::from_ptr(err_ptr).to_string_lossy().into_owned()
+                };
+                sys::mj_deleteSpec(spec);
+                sys::actua_mj_vfs_destroy(vfs);
+                return Err(KernelError::Compile(format!("mj_compile: {msg}")));
+            }
+
+            let data = sys::mj_makeData(model);
+            if data.is_null() {
+                sys::mj_deleteModel(model);
+                sys::mj_deleteSpec(spec);
+                sys::actua_mj_vfs_destroy(vfs);
+                return Err(KernelError::Compile(
+                    "mj_makeData returned null".to_string(),
+                ));
+            }
+
+            // Apply requested keyframe (defaulting to "home" when present).
+            let target_kf = keyframe.unwrap_or("home");
+            if let Ok(c_kf) = CString::new(target_kf) {
+                let kid = sys::mj_name2id(model, sys::mjOBJ_KEY, c_kf.as_ptr());
+                if kid >= 0 {
+                    sys::mj_resetDataKeyframe(model, data, kid);
+                }
+            }
+
+            let mut kernel = Self {
+                spec,
+                model,
+                data,
+                vfs,
+                scene,
+                next_handle: 1,
+                body_name_to_handle: HashMap::new(),
+                body_handle_to_name: HashMap::new(),
+                body_handle_to_id: HashMap::new(),
+                body_id_to_name: Vec::new(),
+                geom_name_to_handle: HashMap::new(),
+                geom_handle_to_name: HashMap::new(),
+                geom_handle_to_id: HashMap::new(),
+                geom_id_to_name: Vec::new(),
+                joint_name_to_handle: HashMap::new(),
+                joint_handle_to_name: HashMap::new(),
+                joint_handle_to_id: HashMap::new(),
+                act_name_to_handle: HashMap::new(),
+                act_handle_to_name: HashMap::new(),
+                act_handle_to_id: HashMap::new(),
+                eq_name_to_handle: HashMap::new(),
+                eq_handle_to_name: HashMap::new(),
+                eq_handle_to_id: HashMap::new(),
+                baseline_geom_friction: Vec::new(),
+                baseline_body_mass: Vec::new(),
+                baseline_body_inertia: Vec::new(),
+                model_params_dirty: false,
+                robot_keyframes: HashMap::new(),
+                home_qpos: Vec::new(),
+                home_ctrl: Vec::new(),
+            };
+            kernel.rebuild_name_tables();
+            kernel.capture_baseline_model_params();
+            kernel.forward()?;
+            kernel.capture_home_state();
+            Ok(kernel)
+        }
     }
 
     fn from_mjcf_with_scene(xml: &str, scene: SceneSpec) -> Result<Self, KernelError> {
@@ -132,11 +283,14 @@ impl MuJoCoKernel {
                 return Err(KernelError::Compile(format!("mj_parseXMLString: {msg}")));
             }
 
-            if let Err(err) = robot::attach_robots_and_cameras(spec, vfs, &scene) {
-                sys::mj_deleteSpec(spec);
-                sys::actua_mj_vfs_destroy(vfs);
-                return Err(err);
-            }
+            let robot_keyframes = match robot::attach_robots_and_cameras(spec, vfs, &scene) {
+                Ok(kfs) => kfs,
+                Err(err) => {
+                    sys::mj_deleteSpec(spec);
+                    sys::actua_mj_vfs_destroy(vfs);
+                    return Err(err);
+                }
+            };
 
             let model = sys::mj_compile(spec, vfs);
             if model.is_null() {
@@ -189,6 +343,9 @@ impl MuJoCoKernel {
                 baseline_body_mass: Vec::new(),
                 baseline_body_inertia: Vec::new(),
                 model_params_dirty: false,
+                robot_keyframes,
+                home_qpos: Vec::new(),
+                home_ctrl: Vec::new(),
             };
             kernel.rebuild_name_tables();
             kernel.capture_baseline_model_params();
@@ -463,6 +620,144 @@ impl MuJoCoKernel {
         }
     }
 
+    fn capture_home_state(&mut self) {
+        unsafe {
+            let nq = self.nq();
+            let nu = self.nu();
+            self.home_qpos = if nq > 0 {
+                std::slice::from_raw_parts(sys::actua_mj_data_qpos(self.data), nq).to_vec()
+            } else {
+                Vec::new()
+            };
+            self.home_ctrl = if nu > 0 {
+                std::slice::from_raw_parts(sys::actua_mj_data_ctrl(self.data), nu).to_vec()
+            } else {
+                Vec::new()
+            };
+        }
+    }
+
+    /// Reset `mjData` cleanly to the captured home keyframe (`qpos`, `ctrl`, zero `qvel`, `mj_forward`).
+    pub fn reset_to_home(&mut self) -> Result<(), KernelError> {
+        unsafe {
+            sys::mj_resetData(self.model, self.data);
+            let nq = self.nq();
+            if self.home_qpos.len() == nq && nq > 0 {
+                let dst = std::slice::from_raw_parts_mut(sys::actua_mj_data_qpos(self.data), nq);
+                dst.copy_from_slice(&self.home_qpos);
+            }
+            let nu = self.nu();
+            if self.home_ctrl.len() == nu && nu > 0 {
+                let dst = std::slice::from_raw_parts_mut(sys::actua_mj_data_ctrl(self.data), nu);
+                dst.copy_from_slice(&self.home_ctrl);
+            }
+        }
+        self.forward()
+    }
+
+    /// Exact signed distance between two geoms via MuJoCo `mj_geomDistance`.
+    pub fn geom_distance(&mut self, geom1: i32, geom2: i32, distmax: f64) -> (f64, [f64; 6]) {
+        let mut fromto = [0.0f64; 6];
+        let d = unsafe {
+            sys::actua_mj_geom_distance(
+                self.model,
+                self.data,
+                geom1,
+                geom2,
+                distmax,
+                fromto.as_mut_ptr(),
+            )
+        };
+        (d, fromto)
+    }
+
+    /// Number of keyframes in the compiled MuJoCo model.
+    pub fn nkey(&self) -> usize {
+        unsafe { sys::actua_mj_model_nkey(self.model).max(0) as usize }
+    }
+
+    /// Apply dynamic N-DoF joint (or actuator/tendon) targets with finite checks and limit clamping.
+    ///
+    /// Returns the list of `(actuator_or_joint_name, clamped_value)` pairs applied.
+    pub fn set_joint_targets(
+        &mut self,
+        targets: &std::collections::BTreeMap<String, f64>,
+    ) -> Result<Vec<(String, f64)>, KernelError> {
+        let jstates = self.joint_states();
+        let astates = self.actuator_states();
+        let mut applied = Vec::new();
+
+        for (raw_name, &raw_val) in targets {
+            if !raw_val.is_finite() {
+                return Err(KernelError::Backend(format!(
+                    "non-finite target value for '{raw_name}': {raw_val}"
+                )));
+            }
+
+            // 1. Try matching a scalar hinge/slide joint (exact name or unprefixed suffix)
+            let matched_joint = jstates.iter().find(|j| j.name == *raw_name).or_else(|| {
+                let suffix = format!(".{raw_name}");
+                jstates.iter().find(|j| j.name.ends_with(&suffix))
+            });
+
+            if let Some(js) = matched_joint {
+                let mut val = raw_val;
+                if js.limited && js.range[1] > js.range[0] {
+                    val = val.clamp(js.range[0], js.range[1]);
+                }
+                if let Some(act) = astates.iter().find(|a| a.joint == js.name) {
+                    if act.ctrl_limited && act.ctrl_range[1] > act.ctrl_range[0] {
+                        val = val.clamp(act.ctrl_range[0], act.ctrl_range[1]);
+                    }
+                    if let Some(ah) = self.resolve_actuator(&act.name) {
+                        self.apply_perturbation(&Perturbation::SetControl {
+                            actuator: ah,
+                            value: val,
+                        })?;
+                        applied.push((act.name.clone(), val));
+                        continue;
+                    }
+                }
+                // Unactuated joint: apply directly to qpos
+                if let Some(jh) = self.resolve_joint(&js.name) {
+                    self.apply_perturbation(&Perturbation::SetJointQpos {
+                        joint: jh,
+                        value: val,
+                    })?;
+                    applied.push((js.name.clone(), val));
+                }
+                continue;
+            }
+
+            // 2. Try matching an actuator directly by name or tendon name (e.g. Panda `actuator8` / `split`)
+            let matched_act = astates
+                .iter()
+                .find(|a| a.name == *raw_name || a.tendon.as_deref() == Some(raw_name.as_str()))
+                .or_else(|| {
+                    let suffix = format!(".{raw_name}");
+                    astates.iter().find(|a| {
+                        a.name.ends_with(&suffix)
+                            || a.tendon.as_deref().is_some_and(|t| t.ends_with(&suffix))
+                    })
+                });
+
+            if let Some(act) = matched_act {
+                let mut val = raw_val;
+                if act.ctrl_limited && act.ctrl_range[1] > act.ctrl_range[0] {
+                    val = val.clamp(act.ctrl_range[0], act.ctrl_range[1]);
+                }
+                if let Some(ah) = self.resolve_actuator(&act.name) {
+                    self.apply_perturbation(&Perturbation::SetControl {
+                        actuator: ah,
+                        value: val,
+                    })?;
+                    applied.push((act.name.clone(), val));
+                }
+            }
+        }
+        Ok(applied)
+    }
+
     fn apply_initial_velocities_and_joints(&mut self) -> Result<(), KernelError> {
         let updates: Vec<(EntityHandle, [f64; 3], [f64; 3])> = self
             .scene
@@ -485,8 +780,17 @@ impl MuJoCoKernel {
             })?;
         }
 
-        // Apply initial robot joint poses (`pose("home")` and per-joint overrides) and matching
-        // position/PD actuator `ctrl` targets so robots start in smooth static equilibrium.
+        // Build lookup from full joint name -> bound actuator name (handles native actuator names
+        // such as Panda's `panda.actuator1` -> `panda.joint1` and SO-ARM100's `so100.Rotation` -> `so100.Rotation`).
+        let joint_to_actuator: HashMap<String, String> = self
+            .actuator_states()
+            .into_iter()
+            .filter(|a| !a.joint.is_empty())
+            .map(|a| (a.joint, a.name))
+            .collect();
+
+        // G5: Apply native `<keyframe name="home">` (both `qpos` and `ctrl`!) or explicit pose overrides
+        // so real robots (Panda, SO-ARM100, UR5e) start in rock-steady static equilibrium with zero arm fling.
         struct RobotInitPose {
             name: String,
             pose_name: Option<String>,
@@ -517,13 +821,46 @@ impl MuJoCoKernel {
             overrides,
         } in robot_inits
         {
+            let mut explicit_ctrl_acts: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             let mut targets: HashMap<String, f64> = HashMap::new();
-            if pose_name.as_deref() == Some("home") {
+
+            // Check native `<keyframe>` extracted from the robot's XML first (e.g. "home" or requested name)
+            let requested_key = pose_name.as_deref().unwrap_or("home");
+            let native_kf = self
+                .robot_keyframes
+                .get(&rname)
+                .and_then(|kfs| kfs.get(requested_key))
+                .cloned();
+
+            if let Some(kf) = native_kf {
+                for (local_j, q) in kf.joint_qpos {
+                    targets.insert(local_j, q);
+                }
+                for (local_a, c_val) in kf.actuator_ctrl {
+                    let full_a = format!("{rname}.{local_a}");
+                    if let Some(a_handle) = self
+                        .resolve_actuator(&full_a)
+                        .or_else(|| self.resolve_actuator(&local_a))
+                    {
+                        let _ = self.apply_perturbation(&Perturbation::SetControl {
+                            actuator: a_handle,
+                            value: c_val,
+                        });
+                        explicit_ctrl_acts.insert(full_a);
+                        explicit_ctrl_acts.insert(local_a);
+                    }
+                }
+            } else if pose_name.as_deref() == Some("home") {
                 for (j, q) in robot::default_home_pose() {
                     targets.insert(j.to_string(), q);
                 }
             }
+
+            let mut override_keys: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             for (j, q) in overrides {
+                override_keys.insert(j.clone());
                 targets.insert(j, q);
             }
 
@@ -540,14 +877,32 @@ impl MuJoCoKernel {
                         joint: j_handle,
                         value: q_val,
                     });
-                    if let Some(a_handle) = self
+                    // Sync bound actuator ctrl unless keyframe already provided an explicit ctrl
+                    // (explicit per-joint overrides always update ctrl too).
+                    let bound_act_name = joint_to_actuator
+                        .get(&full_j)
+                        .or_else(|| joint_to_actuator.get(&local_j))
+                        .cloned();
+                    let is_override = override_keys.contains(&local_j);
+                    if let Some(aname) = bound_act_name {
+                        if is_override || !explicit_ctrl_acts.contains(&aname) {
+                            if let Some(a_handle) = self.resolve_actuator(&aname) {
+                                let _ = self.apply_perturbation(&Perturbation::SetControl {
+                                    actuator: a_handle,
+                                    value: q_val,
+                                });
+                            }
+                        }
+                    } else if let Some(a_handle) = self
                         .resolve_actuator(&full_j)
                         .or_else(|| self.resolve_actuator(&local_j))
                     {
-                        let _ = self.apply_perturbation(&Perturbation::SetControl {
-                            actuator: a_handle,
-                            value: q_val,
-                        });
+                        if is_override || !explicit_ctrl_acts.contains(&full_j) {
+                            let _ = self.apply_perturbation(&Perturbation::SetControl {
+                                actuator: a_handle,
+                                value: q_val,
+                            });
+                        }
                     }
                 }
             }
@@ -1575,10 +1930,10 @@ impl SimKernel for MuJoCoKernel {
                     CStr::from_ptr(nptr).to_string_lossy().into_owned()
                 };
                 let ttype = *trntype.add(id);
-                let jid = *trnid.add(id * 2);
+                let target_id = *trnid.add(id * 2);
                 let is_joint_trn = ttype == sys::mjTRN_JOINT || ttype == sys::mjTRN_JOINTINPARENT;
-                let jptr = if is_joint_trn && jid >= 0 {
-                    sys::mj_id2name(self.model, sys::mjOBJ_JOINT, jid)
+                let jptr = if is_joint_trn && target_id >= 0 {
+                    sys::mj_id2name(self.model, sys::mjOBJ_JOINT, target_id)
                 } else {
                     ptr::null()
                 };
@@ -1586,6 +1941,16 @@ impl SimKernel for MuJoCoKernel {
                     String::new()
                 } else {
                     CStr::from_ptr(jptr).to_string_lossy().into_owned()
+                };
+                let tendon = if ttype == sys::mjTRN_TENDON && target_id >= 0 {
+                    let tptr = sys::mj_id2name(self.model, sys::mjOBJ_TENDON, target_id);
+                    if tptr.is_null() {
+                        Some(format!("tendon_{target_id}"))
+                    } else {
+                        Some(CStr::from_ptr(tptr).to_string_lossy().into_owned())
+                    }
+                } else {
+                    None
                 };
                 let force_limited =
                     sys::actua_mj_model_actuator_forcelimited_at(self.model, id as i32) != 0;
@@ -1596,6 +1961,7 @@ impl SimKernel for MuJoCoKernel {
                 out.push(ActuatorState {
                     name,
                     joint,
+                    tendon,
                     ctrl: *ctrl.add(id),
                     force: *aforce.add(id),
                     force_limited,
@@ -1610,54 +1976,26 @@ impl SimKernel for MuJoCoKernel {
 
     fn render_snapshot(&self) -> RenderSnapshot {
         unsafe {
-            // 1. Export compiled mesh assets
+            // 1. Export compiled mesh assets with smooth / 35°-crease vertex normals (G3)
             let nmesh = sys::actua_mj_model_nmesh(self.model).max(0) as usize;
             let mut meshes = Vec::with_capacity(nmesh);
-            if nmesh > 0 {
-                let vadr = sys::actua_mj_model_mesh_vertadr(self.model);
-                let vnum = sys::actua_mj_model_mesh_vertnum(self.model);
-                let fadr = sys::actua_mj_model_mesh_faceadr(self.model);
-                let fnum = sys::actua_mj_model_mesh_facenum(self.model);
-                let verts = sys::actua_mj_model_mesh_vert(self.model);
-                let faces = sys::actua_mj_model_mesh_face(self.model);
-                for mid in 0..nmesh {
-                    let va = (*vadr.add(mid)).max(0) as usize;
-                    let vn = (*vnum.add(mid)).max(0) as usize;
-                    let fa = (*fadr.add(mid)).max(0) as usize;
-                    let fnm = (*fnum.add(mid)).max(0) as usize;
-                    let mut mv = Vec::with_capacity(vn);
-                    for i in 0..vn {
-                        let base = (va + i) * 3;
-                        mv.push([*verts.add(base), *verts.add(base + 1), *verts.add(base + 2)]);
-                    }
-                    let mut mf = Vec::with_capacity(fnm);
-                    for i in 0..fnm {
-                        let base = (fa + i) * 3;
-                        let a = (*faces.add(base)).max(0) as u32;
-                        let b = (*faces.add(base + 1)).max(0) as u32;
-                        let c = (*faces.add(base + 2)).max(0) as u32;
-                        mf.push([a, b, c]);
-                    }
-                    meshes.push(RenderMesh {
-                        vertices: mv,
-                        indices: mf,
-                    });
-                }
+            for mid in 0..nmesh {
+                meshes.push(scene_graph::extract_render_mesh(self.model, mid));
             }
 
-            // 2. Export live world-space geoms directly from mjData.geom_xpos/geom_xmat
+            // 2. Export live world-space geoms with accurate material RGBA/PBR & visual/collision tags (G3)
             let ngeom = sys::actua_mj_model_ngeom(self.model).max(0) as usize;
+            let classified = scene_graph::classify_all_geoms(self.model);
             let mut geoms = Vec::with_capacity(ngeom);
             if ngeom > 0 {
                 let gtype = sys::actua_mj_model_geom_type(self.model);
                 let gbody = sys::actua_mj_model_geom_bodyid(self.model);
                 let gdata = sys::actua_mj_model_geom_dataid(self.model);
                 let gsize = sys::actua_mj_model_geom_size(self.model);
-                let grgba = sys::actua_mj_model_geom_rgba(self.model);
                 let gxpos = sys::actua_mj_data_geom_xpos(self.data);
                 let gxmat = sys::actua_mj_data_geom_xmat(self.data);
 
-                for gid in 0..ngeom {
+                for (gid, &cls) in classified.iter().enumerate().take(ngeom) {
                     let gt = *gtype.add(gid);
                     let sx = *gsize.add(gid * 3) as f32;
                     let sy = *gsize.add(gid * 3 + 1) as f32;
@@ -1700,12 +2038,6 @@ impl SimKernel for MuJoCoKernel {
                     ];
                     let m = std::slice::from_raw_parts(gxmat.add(gid * 9), 9);
                     let quat = xmat_row_major_to_quat_wxyz(m);
-                    let rgba = [
-                        *grgba.add(gid * 4),
-                        *grgba.add(gid * 4 + 1),
-                        *grgba.add(gid * 4 + 2),
-                        *grgba.add(gid * 4 + 3),
-                    ];
                     let name = self
                         .geom_id_to_name
                         .get(gid)
@@ -1724,7 +2056,12 @@ impl SimKernel for MuJoCoKernel {
                         pos,
                         quat,
                         primitive,
-                        rgba,
+                        rgba: cls.rgba,
+                        metallic: cls.metallic,
+                        roughness: cls.roughness,
+                        group: cls.group,
+                        is_visual: cls.is_visual,
+                        is_collision: cls.is_collision,
                     });
                 }
             }

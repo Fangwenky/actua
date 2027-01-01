@@ -29,8 +29,11 @@ _Static_assert(mjOBJ_GEOM == 5, "mjOBJ_GEOM ABI mismatch");
 _Static_assert(mjOBJ_SITE == 6, "mjOBJ_SITE ABI mismatch");
 _Static_assert(mjOBJ_CAMERA == 7, "mjOBJ_CAMERA ABI mismatch");
 _Static_assert(mjOBJ_MESH == 10, "mjOBJ_MESH ABI mismatch");
+_Static_assert(mjOBJ_EQUALITY == 17, "mjOBJ_EQUALITY ABI mismatch");
+_Static_assert(mjOBJ_TENDON == 18, "mjOBJ_TENDON ABI mismatch");
 _Static_assert(mjOBJ_ACTUATOR == 19, "mjOBJ_ACTUATOR ABI mismatch");
 _Static_assert(mjOBJ_SENSOR == 20, "mjOBJ_SENSOR ABI mismatch");
+_Static_assert(mjOBJ_KEY == 24, "mjOBJ_KEY ABI mismatch");
 _Static_assert(mjGEOM_PLANE == 0, "mjGEOM_PLANE ABI mismatch");
 _Static_assert(mjGEOM_SPHERE == 2, "mjGEOM_SPHERE ABI mismatch");
 _Static_assert(mjGEOM_CAPSULE == 3, "mjGEOM_CAPSULE ABI mismatch");
@@ -46,6 +49,9 @@ _Static_assert(mjLIMITED_FALSE == 0, "mjLIMITED_FALSE ABI mismatch");
 _Static_assert(mjLIMITED_TRUE == 1, "mjLIMITED_TRUE ABI mismatch");
 _Static_assert(mjTRN_JOINT == 0, "mjTRN_JOINT ABI mismatch");
 _Static_assert(mjTRN_JOINTINPARENT == 1, "mjTRN_JOINTINPARENT ABI mismatch");
+_Static_assert(mjTRN_TENDON == 3, "mjTRN_TENDON ABI mismatch");
+_Static_assert(mjEQ_JOINT == 2, "mjEQ_JOINT ABI mismatch");
+_Static_assert(mjWRAP_JOINT == 1, "mjWRAP_JOINT ABI mismatch");
 #else
 typedef char actua_assert_warn_inertia[(mjWARN_INERTIA == 0) ? 1 : -1];
 typedef char actua_assert_warn_contactfull[(mjWARN_CONTACTFULL == 1) ? 1 : -1];
@@ -117,7 +123,11 @@ int actua_mj_model_ncam(const mjModel* m) { return (int)m->ncam; }
 int actua_mj_model_neq(const mjModel* m) { return (int)m->neq; }
 int actua_mj_model_nmesh(const mjModel* m) { return (int)m->nmesh; }
 int actua_mj_model_nmeshvert(const mjModel* m) { return (int)m->nmeshvert; }
+int actua_mj_model_nmeshnormal(const mjModel* m) { return (int)m->nmeshnormal; }
 int actua_mj_model_nmeshface(const mjModel* m) { return (int)m->nmeshface; }
+int actua_mj_model_nmat(const mjModel* m) { return (int)m->nmat; }
+int actua_mj_model_ntendon(const mjModel* m) { return (int)m->ntendon; }
+int actua_mj_model_nkey(const mjModel* m) { return (int)m->nkey; }
 int actua_mj_model_nsensor(const mjModel* m) { return (int)m->nsensor; }
 int actua_mj_model_nsensordata(const mjModel* m) { return (int)m->nsensordata; }
 
@@ -140,12 +150,17 @@ int actua_mj_model_iterations(const mjModel* m) { return m->opt.iterations; }
 
 double* actua_mj_model_body_mass(mjModel* m) { return m->body_mass; }
 double* actua_mj_model_body_inertia(mjModel* m) { return m->body_inertia; }
+const int* actua_mj_model_body_parentid(const mjModel* m) { return m->body_parentid; }
+const int* actua_mj_model_body_dofnum(const mjModel* m) { return m->body_dofnum; }
+const int* actua_mj_model_body_weldid(const mjModel* m) { return m->body_weldid; }
 const int* actua_mj_model_body_jntnum(const mjModel* m) { return m->body_jntnum; }
 const int* actua_mj_model_body_jntadr(const mjModel* m) { return m->body_jntadr; }
+const double* actua_mj_model_qpos0(const mjModel* m) { return m->qpos0; }
 const int* actua_mj_model_jnt_type(const mjModel* m) { return m->jnt_type; }
 const int* actua_mj_model_jnt_bodyid(const mjModel* m) { return m->jnt_bodyid; }
 const int* actua_mj_model_jnt_qposadr(const mjModel* m) { return m->jnt_qposadr; }
 const int* actua_mj_model_jnt_dofadr(const mjModel* m) { return m->jnt_dofadr; }
+const double* actua_mj_model_jnt_axis(const mjModel* m) { return m->jnt_axis; }
 int actua_mj_model_jnt_limited_at(const mjModel* m, int idx) {
     if (m == NULL || idx < 0 || idx >= m->njnt) return 0;
     return m->jnt_limited[idx] ? 1 : 0;
@@ -154,11 +169,20 @@ const double* actua_mj_model_jnt_range(const mjModel* m) { return m->jnt_range; 
 const int* actua_mj_model_geom_type(const mjModel* m) { return m->geom_type; }
 const int* actua_mj_model_geom_bodyid(const mjModel* m) { return m->geom_bodyid; }
 const int* actua_mj_model_geom_dataid(const mjModel* m) { return m->geom_dataid; }
+const int* actua_mj_model_geom_group(const mjModel* m) { return m->geom_group; }
+const int* actua_mj_model_geom_contype(const mjModel* m) { return m->geom_contype; }
+const int* actua_mj_model_geom_conaffinity(const mjModel* m) { return m->geom_conaffinity; }
+const int* actua_mj_model_geom_matid(const mjModel* m) { return m->geom_matid; }
 double* actua_mj_model_geom_size(mjModel* m) { return m->geom_size; }
 double* actua_mj_model_geom_friction(mjModel* m) { return m->geom_friction; }
 const float* actua_mj_model_geom_rgba(const mjModel* m) { return m->geom_rgba; }
 const double* actua_mj_model_geom_pos(const mjModel* m) { return m->geom_pos; }
 const double* actua_mj_model_geom_quat(const mjModel* m) { return m->geom_quat; }
+const float* actua_mj_model_mat_rgba(const mjModel* m) { return m->mat_rgba; }
+const float* actua_mj_model_mat_metallic(const mjModel* m) { return m->mat_metallic; }
+const float* actua_mj_model_mat_roughness(const mjModel* m) { return m->mat_roughness; }
+const float* actua_mj_model_mat_specular(const mjModel* m) { return m->mat_specular; }
+const float* actua_mj_model_mat_shininess(const mjModel* m) { return m->mat_shininess; }
 const int* actua_mj_model_site_bodyid(const mjModel* m) { return m->site_bodyid; }
 const double* actua_mj_model_site_pos(const mjModel* m) { return m->site_pos; }
 const double* actua_mj_model_site_quat(const mjModel* m) { return m->site_quat; }
@@ -168,10 +192,20 @@ const double* actua_mj_model_cam_pos(const mjModel* m) { return m->cam_pos; }
 const double* actua_mj_model_cam_quat(const mjModel* m) { return m->cam_quat; }
 const int* actua_mj_model_mesh_vertadr(const mjModel* m) { return m->mesh_vertadr; }
 const int* actua_mj_model_mesh_vertnum(const mjModel* m) { return m->mesh_vertnum; }
+const int* actua_mj_model_mesh_normaladr(const mjModel* m) { return m->mesh_normaladr; }
+const int* actua_mj_model_mesh_normalnum(const mjModel* m) { return m->mesh_normalnum; }
 const int* actua_mj_model_mesh_faceadr(const mjModel* m) { return m->mesh_faceadr; }
 const int* actua_mj_model_mesh_facenum(const mjModel* m) { return m->mesh_facenum; }
 const float* actua_mj_model_mesh_vert(const mjModel* m) { return m->mesh_vert; }
+const float* actua_mj_model_mesh_normal(const mjModel* m) { return m->mesh_normal; }
 const int* actua_mj_model_mesh_face(const mjModel* m) { return m->mesh_face; }
+const int* actua_mj_model_mesh_facenormal(const mjModel* m) { return m->mesh_facenormal; }
+const double* actua_mj_model_key_qpos(const mjModel* m) { return m->key_qpos; }
+const double* actua_mj_model_key_ctrl(const mjModel* m) { return m->key_ctrl; }
+const int* actua_mj_model_tendon_adr(const mjModel* m) { return m->tendon_adr; }
+const int* actua_mj_model_tendon_num(const mjModel* m) { return m->tendon_num; }
+const int* actua_mj_model_wrap_type(const mjModel* m) { return m->wrap_type; }
+const int* actua_mj_model_wrap_objid(const mjModel* m) { return m->wrap_objid; }
 const int* actua_mj_model_actuator_trntype(const mjModel* m) { return m->actuator_trntype; }
 const int* actua_mj_model_actuator_trnid(const mjModel* m) { return m->actuator_trnid; }
 int actua_mj_model_actuator_forcelimited_at(const mjModel* m, int idx) {
@@ -217,6 +251,7 @@ const double* actua_mj_data_cam_xmat(const mjData* d) { return d->cam_xmat; }
 const double* actua_mj_data_qfrc_actuator(const mjData* d) { return d->qfrc_actuator; }
 const double* actua_mj_data_actuator_force(const mjData* d) { return d->actuator_force; }
 const double* actua_mj_data_sensordata(const mjData* d) { return d->sensordata; }
+const double* actua_mj_data_ten_length(const mjData* d) { return d->ten_length; }
 
 int actua_mj_data_solver_niter_max(const mjData* d) {
     int max_iter = 0;
@@ -292,6 +327,71 @@ mjsElement* actua_mjs_joint_element(mjsJoint* j) { return j ? j->element : NULL;
 mjsElement* actua_mjs_site_element(mjsSite* s) { return s ? s->element : NULL; }
 mjsElement* actua_mjs_camera_element(mjsCamera* c) { return c ? c->element : NULL; }
 mjsElement* actua_mjs_actuator_element(mjsActuator* a) { return a ? a->element : NULL; }
+mjsElement* actua_mjs_equality_element(mjsEquality* eq) { return eq ? eq->element : NULL; }
+mjsElement* actua_mjs_tendon_element(mjsTendon* t) { return t ? t->element : NULL; }
+mjsElement* actua_mjs_key_element(mjsKey* k) { return k ? k->element : NULL; }
+
+int actua_mjs_actuator_trntype(const mjsActuator* a) {
+    return a ? (int)a->trntype : -1;
+}
+
+const char* actua_mjs_actuator_target(const mjsActuator* a) {
+    if (!a || !a->target) return NULL;
+    return mjs_getString(a->target);
+}
+
+int actua_mjs_tendon_wrap_count(const mjsTendon* t) {
+    if (!t) return 0;
+    return mjs_getWrapNum(t);
+}
+
+const char* actua_mjs_tendon_wrap_joint_name(const mjsTendon* t, int idx) {
+    if (!t || idx < 0) return NULL;
+    int n = mjs_getWrapNum(t);
+    if (idx >= n) return NULL;
+    mjsWrap* w = mjs_getWrap(t, idx);
+    if (!w || w->type != mjWRAP_JOINT) return NULL;
+    mjsElement* target = mjs_getWrapTarget(w);
+    if (!target) return NULL;
+    mjString* name = mjs_getName(target);
+    return name ? mjs_getString(name) : NULL;
+}
+
+const double* actua_mjs_key_qpos(const mjsKey* k, int* out_len) {
+    if (!k || !k->qpos) {
+        if (out_len) *out_len = 0;
+        return NULL;
+    }
+    return mjs_getDouble(k->qpos, out_len);
+}
+
+const double* actua_mjs_key_ctrl(const mjsKey* k, int* out_len) {
+    if (!k || !k->ctrl) {
+        if (out_len) *out_len = 0;
+        return NULL;
+    }
+    return mjs_getDouble(k->ctrl, out_len);
+}
+
+void actua_mjs_equality_configure_joint(
+    mjsEquality* eq,
+    const char* joint1,
+    const char* joint2,
+    double offset,
+    double multiplier
+) {
+    if (!eq || !joint1 || !joint2) return;
+    eq->type = mjEQ_JOINT;
+    eq->objtype = mjOBJ_JOINT;
+    eq->active = 1;
+    mjs_setString(eq->name1, joint1);
+    mjs_setString(eq->name2, joint2);
+    for (int i = 0; i < mjNEQDATA; ++i) {
+        eq->data[i] = 0.0;
+    }
+    eq->data[0] = offset;
+    eq->data[1] = multiplier;
+}
 
 const char* actua_mjs_element_name(mjsElement* e) {
     if (!e) return NULL;
@@ -463,4 +563,18 @@ int actua_mj_jac_site(
     }
     mj_jacSite(m, d, jacp, jacr, site);
     return 1;
+}
+
+double actua_mj_geom_distance(
+    const mjModel* m,
+    mjData* d,
+    int geom1,
+    int geom2,
+    double distmax,
+    double fromto[6]
+) {
+    if (m == NULL || d == NULL || geom1 < 0 || geom1 >= m->ngeom || geom2 < 0 || geom2 >= m->ngeom) {
+        return distmax;
+    }
+    return (double)mj_geomDistance(m, d, geom1, geom2, (mjtNum)distmax, fromto);
 }

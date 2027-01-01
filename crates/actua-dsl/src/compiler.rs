@@ -887,11 +887,13 @@ fn compile_entity(
                         Ok(sanitized) => {
                             r.xml_content = Some(sanitized.xml_content);
                             r.vfs_assets = sanitized.vfs_assets;
+                            r.mimic_joints = sanitized.mimic_joints;
                             r.load_error = None;
                         }
                         Err(err) => {
                             r.xml_content = None;
                             r.vfs_assets.clear();
+                            r.mimic_joints.clear();
                             r.load_error = Some(err.to_string());
                         }
                     }

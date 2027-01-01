@@ -3,11 +3,14 @@
 
 //! `actua` CLI binary exposing `eval`, `lint`, `run`, `replay`, `serve`, `mcp`, `bridge`, `rollout`, and `depth-fixture`.
 
+mod fetch_robot;
+mod robot_manifests;
+
 use actua_bridge::{
     load_rollout_log, record_rollout, replay_rollout_detached, save_rollout_log, spawn_tcp_bridge,
     spawn_uds_bridge, BridgeConfig, ClockMode, DepthWireFormat,
 };
-use actua_dsl::{compile_dsl, CompileOptions};
+use actua_dsl::{compile_dsl, load_any_model, AutoStageOptions, CompileOptions, LoadedModel};
 use actua_kernel::{
     blend_handoff_action, lint_scene_static, lint_zero_step_kernel, HandoffBlendCurve, LintConfig,
     LintSeverity, Perturbation, RenderGeomPrimitive, SceneSpec, SimKernel, DEFAULT_SPRING_KD,
@@ -49,6 +52,7 @@ fn main() -> ExitCode {
         "replay" => cmd_run_or_replay("replay", &args[1..]),
         "export" => cmd_export(&args[1..]),
         "serve" => cmd_serve(&args[1..]),
+        "fetch-robot" => fetch_robot::cmd_fetch_robot(&args[1..]),
         "mcp" => cmd_mcp(&args[1..]),
         "bridge" => cmd_bridge(&args[1..]),
         "rollout" => cmd_rollout(&args[1..]),
@@ -69,12 +73,13 @@ fn print_usage() {
     println!(
         "actua {} — Agent-native deterministic physics & embodied AI simulation CLI\n\n\
          USAGE:\n  \
-           actua eval <file.actua> [--json] [--format <json|text>]\n  \
-           actua lint [--strict|--no-strict] [--json] [--format <json|text>] <file.actua>\n  \
-           actua run [<file.actua> | --scene <file.actua> | --bundle <file.actuabundle>] [--log <events.json>] [--seed <n>] [--steps <n>] [--duration <sec> | --duration-s <sec>] [--summary] [--json] [--format <json|text>] [--render <dir>] [--export <path>] [--determinism-runs <n>]\n  \
-           actua replay [<file.actua> | --scene <file.actua> | --bundle <file.actuabundle>] [--log <events.json>] [--seed <n>] [--steps <n>] [--duration-s <sec>] [--format <json|text>]\n  \
+           actua eval <file.actua|xml|urdf|stl|obj|glb> [--json] [--format <json|text>]\n  \
+           actua lint [--strict|--no-strict] [--json] [--format <json|text>] <file.actua|xml|urdf|stl|obj|glb>\n  \
+           actua run [<file> | --scene <file> | --bundle <file.actuabundle>] [--log <events.json>] [--seed <n>] [--steps <n>] [--duration <sec> | --duration-s <sec>] [--summary] [--json] [--format <json|text>] [--render <dir>] [--export <path>] [--determinism-runs <n>]\n  \
+           actua replay [<file> | --scene <file> | --bundle <file.actuabundle>] [--log <events.json>] [--seed <n>] [--steps <n>] [--duration-s <sec>] [--format <json|text>]\n  \
            actua export [<file.actua> | --scene <file.actua> | --bundle <file.actuabundle>] [--rollout <rollout.json>] [--log <events.json>] [--seed <n>] [--steps <n>] [--duration-s <sec>] [--adversarial-demo] [--simulate-handoff] [--include-cameras] --format <actuabundle|lerobot|rlds> (--out <path> | --output <path>) [--format-output <json|text>]\n  \
-           actua serve <file.actua> [--host 127.0.0.1] [--port 7310] [--root <dir>]\n  \
+           actua serve <file.actua|xml|urdf|stl|obj|glb> [--host 127.0.0.1] [--port 7310] [--root <dir>]\n  \
+           actua fetch-robot (<name> [--dir <path>] | --list)\n  \
            actua mcp [--root <dir>]...\n  \
            actua bridge <file.actua> [--uds <sock>] [--tcp <host:port>] [--clock lockstep|paced] [--hz <rate>] [--depth-format Depth16|Depth32Float] [--record-log <path>] [--max-connections <n>]\n  \
            actua rollout <file.actua> [--vla-url <http://...>] [--steps <n>] [--seed <n>] [--chunk-size <n>] [--simulate-handoff] [--takeover-trace <path>] [--blend-ms <ms>] [--record-log <path>] [--replay-log <path>] [--render-cam <name>] [--render-out <path>] [--format <json|text>]\n  \
@@ -93,39 +98,27 @@ fn parse_format(val: &str) -> Result<OutputFormat, String> {
     }
 }
 
-fn compile_from_file(
-    path: &Path,
-    seed_override: Option<u64>,
-) -> Result<(String, SceneSpec), String> {
-    let src = fs::read_to_string(path)
-        .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
+fn load_model_from_file(path: &Path, seed_override: Option<u64>) -> Result<LoadedModel, String> {
     let base_dir = path.parent().map(Path::to_path_buf);
     let cache_dir = base_dir
         .as_ref()
         .map(|d| d.join(".actua-cache"))
         .unwrap_or_else(|| PathBuf::from(".actua-cache"));
-    let sandbox_roots: Vec<PathBuf> = base_dir
-        .as_ref()
-        .and_then(|d| {
-            let p = if d.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                d.as_path()
-            };
-            fs::canonicalize(p).ok()
-        })
-        .into_iter()
-        .collect();
-    let opts = CompileOptions {
-        seed_override,
-        base_dir,
+    let opts = AutoStageOptions {
+        sandbox_roots: Vec::new(),
         cache_dir: Some(cache_dir),
-        sandbox_roots,
-        load_meshes: true,
-        ..Default::default()
+        seed_override,
+        ..AutoStageOptions::default()
     };
-    let scene = compile_dsl(&src, &opts).map_err(|e| e.to_string())?;
-    Ok((src, scene))
+    load_any_model(path, &opts)
+}
+
+fn compile_from_file(
+    path: &Path,
+    seed_override: Option<u64>,
+) -> Result<(String, SceneSpec), String> {
+    let loaded = load_model_from_file(path, seed_override)?;
+    Ok((loaded.dsl_source, loaded.scene))
 }
 
 fn cmd_eval(args: &[String]) -> ExitCode {
@@ -584,9 +577,9 @@ fn cmd_run_or_replay(mode: &str, args: &[String]) -> ExitCode {
     }
 
     let mut interventions: Vec<InterventionEvent> = Vec::new();
-    let (src, scene) = {
+    let loaded = {
         let path = scene_file.as_deref().unwrap_or("");
-        match compile_from_file(Path::new(path), seed_override) {
+        match load_model_from_file(Path::new(path), seed_override) {
             Ok(x) => x,
             Err(e) => {
                 eprintln!("{mode} compile error: {e}");
@@ -594,6 +587,8 @@ fn cmd_run_or_replay(mode: &str, args: &[String]) -> ExitCode {
             }
         }
     };
+    let src = loaded.dsl_source.clone();
+    let scene = loaded.scene.clone();
 
     if let Some(ref lpath) = log_file {
         let raw = match fs::read_to_string(lpath) {
@@ -612,7 +607,11 @@ fn cmd_run_or_replay(mode: &str, args: &[String]) -> ExitCode {
         }
     }
 
-    let mut kernel = match MuJoCoKernel::from_scene(&scene) {
+    let mut kernel = match if let Some(ref mjcf) = loaded.standalone_mjcf {
+        MuJoCoKernel::from_sanitized_mjcf(mjcf, scene.clone(), loaded.keyframe.as_deref())
+    } else {
+        MuJoCoKernel::from_scene(&scene)
+    } {
         Ok(k) => k,
         Err(e) => {
             eprintln!("{mode} kernel error: {e}");
@@ -908,7 +907,7 @@ fn cmd_serve(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
 
-    let (src, scene) = match compile_from_file(Path::new(&file), None) {
+    let loaded = match load_model_from_file(Path::new(&file), None) {
         Ok(x) => x,
         Err(e) => {
             eprintln!("serve compile error: {e}");
@@ -916,12 +915,7 @@ fn cmd_serve(args: &[String]) -> ExitCode {
         }
     };
 
-    let scene_name = Path::new(&file)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("actua_scene")
-        .to_string();
-    let mut session = match StudioSession::from_scene(scene_name.clone(), scene_name, src, scene) {
+    let mut session = match StudioSession::from_loaded_model(loaded) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("serve init error: {e}");
@@ -956,8 +950,9 @@ fn cmd_serve(args: &[String]) -> ExitCode {
         match spawn_server(&bind, session).await {
             Ok(srv) => {
                 println!(
-                    "actua-server listening on {} (health: http://{}/health)",
+                    "actua-server listening on {} (health: http://{}/health, scene-graph: http://{}/api/scene-graph)",
                     srv.ws_url(),
+                    srv.addr,
                     srv.addr
                 );
                 let _ = tokio::signal::ctrl_c().await;

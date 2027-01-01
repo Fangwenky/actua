@@ -104,15 +104,39 @@ pub fn scene_to_mjcf(scene: &SceneSpec) -> String {
                             );
                         }
                     }
+                    if let Some(ref tri) = mesh {
+                        if tri.vertices.len() >= 4 && !tri.triangles.is_empty() {
+                            let vstr = format_vertices(&tri.vertices);
+                            let fstr = format_faces(&tri.triangles);
+                            let _ = writeln!(
+                                assets_xml,
+                                "    <mesh name=\"{}_visual_mesh\" vertex=\"{}\" face=\"{}\"/>",
+                                xml_escape(&entity.name),
+                                vstr,
+                                fstr
+                            );
+                        }
+                    }
                 } else if let Some(ref tri) = mesh {
                     if tri.vertices.len() >= 4 {
                         let vstr = format_vertices(&tri.vertices);
-                        let _ = writeln!(
-                            assets_xml,
-                            "    <mesh name=\"{}_raw_mesh\" vertex=\"{}\"/>",
-                            xml_escape(&entity.name),
-                            vstr
-                        );
+                        if !tri.triangles.is_empty() {
+                            let fstr = format_faces(&tri.triangles);
+                            let _ = writeln!(
+                                assets_xml,
+                                "    <mesh name=\"{}_raw_mesh\" vertex=\"{}\" face=\"{}\"/>",
+                                xml_escape(&entity.name),
+                                vstr,
+                                fstr
+                            );
+                        } else {
+                            let _ = writeln!(
+                                assets_xml,
+                                "    <mesh name=\"{}_raw_mesh\" vertex=\"{}\"/>",
+                                xml_escape(&entity.name),
+                                vstr
+                            );
+                        }
                     }
                 }
             }
@@ -502,8 +526,22 @@ fn write_body_recursive<'a>(
                 "{inner}<geom name=\"{name}_geom\" type=\"mesh\" mesh=\"{name}_ramp_mesh\" {common_attrs}/>"
             );
         }
-        GeometryPrimitive::Mesh { .. } => {
+        GeometryPrimitive::Mesh { mesh, .. } => {
             if let Some(ref analysis) = entity.mesh_analysis {
+                let has_visual_mesh = mesh
+                    .as_ref()
+                    .is_some_and(|t| t.vertices.len() >= 4 && !t.triangles.is_empty());
+                if has_visual_mesh {
+                    let _ = writeln!(
+                        xml,
+                        "{inner}<geom name=\"{name}_visual\" type=\"mesh\" mesh=\"{name}_visual_mesh\" group=\"2\" contype=\"0\" conaffinity=\"0\" mass=\"0\" rgba=\"{:.4} {:.4} {:.4} {:.4}\"/>",
+                        entity.material.rgba[0],
+                        entity.material.rgba[1],
+                        entity.material.rgba[2],
+                        entity.material.rgba[3],
+                    );
+                }
+                let hull_group = if has_visual_mesh { " group=\"3\"" } else { "" };
                 let hull_count = analysis.hulls.len().max(1);
                 let per_hull_mass = if entity.is_static || analysis.mass_props.is_valid {
                     String::new()
@@ -515,7 +553,7 @@ fn write_body_recursive<'a>(
                     if hull.vertices.len() >= 4 {
                         let _ = writeln!(
                             xml,
-                            "{inner}<geom name=\"{name}_hull_{hi}\" type=\"mesh\" mesh=\"{name}_hull_{hi}\" friction=\"{:.6} {:.6} {:.6}\" solref=\"{:.6} {:.6}\" rgba=\"{:.4} {:.4} {:.4} {:.4}\"{per_hull_mass}/>",
+                            "{inner}<geom name=\"{name}_hull_{hi}\" type=\"mesh\" mesh=\"{name}_hull_{hi}\"{hull_group} friction=\"{:.6} {:.6} {:.6}\" solref=\"{:.6} {:.6}\" rgba=\"{:.4} {:.4} {:.4} {:.4}\"{per_hull_mass}/>",
                             entity.material.mu_slide,
                             entity.material.mu_spin,
                             entity.material.mu_roll,
@@ -574,6 +612,17 @@ fn format_vertices(verts: &[[f64; 3]]) -> String {
             s.push(' ');
         }
         let _ = write!(s, "{:.9} {:.9} {:.9}", v[0], v[1], v[2]);
+    }
+    s
+}
+
+fn format_faces(faces: &[[u32; 3]]) -> String {
+    let mut s = String::with_capacity(faces.len() * 16);
+    for (i, f) in faces.iter().enumerate() {
+        if i > 0 {
+            s.push(' ');
+        }
+        let _ = write!(s, "{} {} {}", f[0], f[1], f[2]);
     }
     s
 }
