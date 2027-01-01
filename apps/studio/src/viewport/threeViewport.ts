@@ -1050,7 +1050,12 @@ export class ThreeViewport {
 
     if (isModeC && effectiveEePos) {
       this.currentEePos = [effectiveEePos[0], effectiveEePos[1], effectiveEePos[2]];
-      this.updateRobotArm(effectiveEePos, effectiveGripper, options.takeoverActive);
+      this.updateRobotArm(
+        effectiveEePos,
+        effectiveGripper,
+        options.takeoverActive,
+        options.eePosOverride ? null : (options.activeFrame.armLinkPoints ?? null)
+      );
 
       // 6-DoF Drag-IK Gizmo at EE position during HUMAN_TAKEOVER (strictly hidden in read-only mode)
       const showGizmo = options.takeoverActive && !options.isReadOnly && !this.hiddenEntities.has('robot_arm');
@@ -1142,18 +1147,32 @@ export class ThreeViewport {
     }
   }
 
-  private updateRobotArm(ee: Vec3, gripperOpen: number, takeoverActive: boolean): void {
-    const base = new THREE.Vector3(-0.36, 0.08, -0.16);
-    const shoulder = new THREE.Vector3(-0.36, 0.30, -0.16);
+  private updateRobotArm(
+    ee: Vec3,
+    gripperOpen: number,
+    takeoverActive: boolean,
+    liveLinkPoints: Vec3[] | null = null
+  ): void {
     const eeVec = new THREE.Vector3(ee[0], ee[1], ee[2]);
-    const elbow = new THREE.Vector3(
-      (shoulder.x + eeVec.x) * 0.46 - 0.05,
-      Math.max(shoulder.y + 0.14, eeVec.y + 0.22),
-      (shoulder.z + eeVec.z) * 0.46 - 0.06
-    );
-    const wrist = new THREE.Vector3(eeVec.x, eeVec.y + 0.075, eeVec.z);
-
-    const pts = [base, shoulder, elbow, wrist];
+    let pts: THREE.Vector3[];
+    if (liveLinkPoints && liveLinkPoints.length >= 4) {
+      pts = [
+        new THREE.Vector3(liveLinkPoints[0]![0], liveLinkPoints[0]![1], liveLinkPoints[0]![2]),
+        new THREE.Vector3(liveLinkPoints[1]![0], liveLinkPoints[1]![1], liveLinkPoints[1]![2]),
+        new THREE.Vector3(liveLinkPoints[2]![0], liveLinkPoints[2]![1], liveLinkPoints[2]![2]),
+        new THREE.Vector3(liveLinkPoints[3]![0], liveLinkPoints[3]![1], liveLinkPoints[3]![2]),
+      ];
+    } else {
+      const base = new THREE.Vector3(-0.36, 0.08, -0.16);
+      const shoulder = new THREE.Vector3(-0.36, 0.30, -0.16);
+      const elbow = new THREE.Vector3(
+        (shoulder.x + eeVec.x) * 0.46 - 0.05,
+        Math.max(shoulder.y + 0.14, eeVec.y + 0.22),
+        (shoulder.z + eeVec.z) * 0.46 - 0.06
+      );
+      const wrist = new THREE.Vector3(eeVec.x, eeVec.y + 0.075, eeVec.z);
+      pts = [base, shoulder, elbow, wrist];
+    }
     const jointColor = new THREE.Color(
       readCssToken(takeoverActive ? '--sem-human' : '--sem-agent', '#8B5CF6')
     );

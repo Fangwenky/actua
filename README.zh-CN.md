@@ -16,6 +16,47 @@ Actua 将交互式物理实验、CAD / 机构验证、具身智能（VLA / RL）
 
 ---
 
+## 真实运行效果展示（Visual Showcase）
+
+以下所有截图、四视图渲染、度量级 RGB-D 拼图、物理动图与独立 HTML 回放文件均由真实编译的 Release 版 `actua` 二进制（`MuJoCo 4.2.0`）以及真实 Headless Chromium 浏览器直连 `actua serve`（WebSocket 协议 `0.3.0`）实测生成。
+
+### 实时 Web 3D Studio（`Native · linux-x86_64-mj4.2.0`）
+
+| 深色工程视口（实连 `actua serve` + 第三视角画中画 + 8-DoF 关节遥测） | 浅色实验白纸主题（实时主题切换 + 分支时间轴 DAG） |
+| :---: | :---: |
+| ![Actua Studio 深色实连视口](docs/showcase/studio_live_dark.png) | ![Actua Studio 浅色实连视口](docs/showcase/studio_live_light.png) |
+
+#### `HUMAN_TAKEOVER`（2px 青色边框 · 6-DoF Drag-IK 操控环 · 实时 Depth16 画中画 · `< 300` Token `Intervention Diff`）
+
+![Actua Studio 人工接管与 6-DoF Drag-IK](docs/showcase/studio_takeover_ik.png)
+
+### 真实物理动图与度量级 RGB-D 传感器输出
+
+| 场景 A — 斜面滑块碰撞与弹性反弹（`actua run --render`） | 场景 C — 6-DoF 机械臂运动、人工接管与 200 ms 平滑交还（`actua export --simulate-handoff`） |
+| :---: | :---: |
+| ![场景 A 物理动图](docs/showcase/scenario_a_motion.gif) | ![场景 C 抓取与接管动图](docs/showcase/scenario_c_grasp.gif) |
+
+| 场景 C — 真实双路度量级 RGB-D 输出（`cam_front` + `cam_wrist` RGB8 与 Depth16 Turbo 伪彩） |
+| :---: |
+| ![场景 C 度量级 RGB-D 拼图](docs/showcase/scenario_c_rgbd_collage.png) |
+
+### 官方基准场景 — 真实四视图渲染（`ISO / TOP / FRONT / SIDE`）
+
+| 场景 A · 斜面滑块（`scenario_a_ramp.actua`） | 场景 B · 凹形 STL 支架跌落（`scenario_b_drop.actua`） | 场景 C · 6-DoF 机械臂与陶瓷杯（`scenario_c_grasp.actua`） |
+| :---: | :---: | :---: |
+| ![场景 A 四视图](docs/showcase/scenario_a_4view.png) | ![场景 B 四视图](docs/showcase/scenario_b_4view.png) | ![场景 C 四视图](docs/showcase/scenario_c_4view.png) |
+
+### 独立可交互 HTML 回放与真浏览器 E2E 联调
+
+- **零依赖独立交互回放页**：在本地浏览器中直接打开 [`docs/showcase/demo_standalone_viewer.html`](docs/showcase/demo_standalone_viewer.html)（由 Web Studio 实连 `Native · linux-x86_64-mj4.2.0` 直接导出），无需启动任何后端服务即可自由旋转 3D 视角、拖动时间轴、切换深浅主题并开启幽灵（Ghost）分支对比。
+- **可复现真浏览器 E2E 联调脚本（`apps/studio/e2e/live-studio.mjs`）**：自动拉起原生 `actua serve` 与 Vite preview，并在真实 Headless Chromium 中全链路验证 `Native · <platform_tag>` 权威来源、WebGL 3D 非空白渲染、画中画 RGB/Depth 切换、分支派生、参数提交、`HUMAN_TAKEOVER` + 6-DoF Drag-IK + 实时 `HumanDiffReady` 以及独立 HTML 导出与回放：
+  ```bash
+  cargo build --release -p actua-cli
+  cd apps/studio && npm ci && npm run build && npm run e2e:live
+  ```
+
+---
+
 ## 一套引擎，三大统一场景
 
 | 核心场景 | 典型工作流 | 已交付能力（`v0.1.0`） |
@@ -115,7 +156,7 @@ Actua 提供基于换行分隔 JSON-RPC 2.0 的 stdio MCP 服务（`actua mcp`�
   "mcpServers": {
     "actua": {
       "command": "/absolute/path/to/actua/target/release/actua",
-      "args": ["mcp", "--root", "."]
+      "args": ["mcp", "--root", "/absolute/path/to/actua"]
     }
   }
 }

@@ -734,6 +734,19 @@ export class RobotCameraPipController {
       ? selectLiveCameraFrame(input.liveFrames, this.camView)
       : null;
 
+    // Pre-warm async Image decoding for sibling live WS channels so switching PiP tabs
+    // (Wrist <-> 3rd View <-> Depth) displays authoritative native frames without a
+    // single-frame fallback flash to procedural Preview.
+    if (input.isLiveConnected && input.liveFrames) {
+      for (const siblingView of ['wrist', 'third', 'depth'] as const) {
+        if (siblingView === this.camView) continue;
+        const siblingFrame = selectLiveCameraFrame(input.liveFrames, siblingView);
+        if (siblingFrame) {
+          this.scheduleLiveDecode(siblingFrame);
+        }
+      }
+    }
+
     let hasLiveRenderedFrame = false;
 
     if (this.collapsed) {
