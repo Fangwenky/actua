@@ -1286,27 +1286,51 @@ fn probe_robot_base_min_z(robot: Option<&RobotSpec>) -> f64 {
         let tag = &body_slice[g_start..g_start + g_end_rel + 1];
         cursor = g_start + g_end_rel + 1;
 
-        let pos_z = extract_xml_vec(tag, "pos").map(|v| v[2]).unwrap_or(0.0);
+        let pos_z = extract_xml_vec(tag, "pos")
+            .and_then(|v| v.get(2).copied())
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
         let gtype = extract_xml_attr(tag, "type").unwrap_or_default();
         match gtype.as_str() {
             "box" => {
-                if let Some(sz) = extract_xml_vec(tag, "size") {
-                    min_z = min_z.min(pos_z - sz[2].abs());
+                if let Some(hz) = extract_xml_vec(tag, "size")
+                    .and_then(|sz| sz.get(2).copied())
+                    .filter(|v| v.is_finite())
+                {
+                    min_z = min_z.min(pos_z - hz.abs());
                 }
             }
             "cylinder" => {
                 if let Some(sz) = extract_xml_vec(tag, "size") {
-                    let hh = if sz.len() >= 2 {
-                        sz[1].abs()
-                    } else {
-                        sz[0].abs()
-                    };
-                    min_z = min_z.min(pos_z - hh);
+                    if let Some(hh) = sz
+                        .get(1)
+                        .copied()
+                        .or_else(|| sz.first().copied())
+                        .filter(|v| v.is_finite())
+                    {
+                        min_z = min_z.min(pos_z - hh.abs());
+                    }
+                }
+            }
+            "capsule" => {
+                if let Some(sz) = extract_xml_vec(tag, "size") {
+                    if let Some(r) = sz.first().copied().filter(|v| v.is_finite()) {
+                        let hl = sz
+                            .get(1)
+                            .copied()
+                            .filter(|v| v.is_finite())
+                            .unwrap_or(0.0)
+                            .abs();
+                        min_z = min_z.min(pos_z - (r.abs() + hl));
+                    }
                 }
             }
             "sphere" => {
-                if let Some(sz) = extract_xml_vec(tag, "size") {
-                    min_z = min_z.min(pos_z - sz[0].abs());
+                if let Some(r) = extract_xml_vec(tag, "size")
+                    .and_then(|sz| sz.first().copied())
+                    .filter(|v| v.is_finite())
+                {
+                    min_z = min_z.min(pos_z - r.abs());
                 }
             }
             "mesh" | "" => {

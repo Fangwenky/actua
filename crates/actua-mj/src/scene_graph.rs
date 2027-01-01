@@ -181,7 +181,10 @@ pub(crate) unsafe fn extract_render_mesh(model: *const sys::mjModel, mid: usize)
         unsafe { [*verts.add(base), *verts.add(base + 1), *verts.add(base + 2)] }
     };
 
-    // Case 1: Model has explicit normals (e.g. OBJ with `vn` / `mesh_facenormal`)
+    // Case 1: Model has explicit normals (e.g. OBJ with `vn` / `mesh_facenormal`).
+    // Verify that stored normals do not smooth across hard >35° creases (e.g. MuJoCo's
+    // averaged vertex normals on vertex-only convex hulls like ramp wedges); if any triangle
+    // deviates from its geometric face normal by >35°, fall through to Case 2 crease splitting.
     if nn > 0 && !norms.is_null() && !fnorms.is_null() {
         let mut key_to_idx: HashMap<(i32, i32), u32> = HashMap::with_capacity(vn.min(65536));
         let mut out_verts: Vec<[f32; 3]> =
@@ -189,12 +192,15 @@ pub(crate) unsafe fn extract_render_mesh(model: *const sys::mjModel, mid: usize)
         let mut out_norms: Vec<[f32; 3]> =
             Vec::with_capacity(vn.min(MAX_SCENE_GRAPH_MESH_VERTICES));
         let mut out_faces: Vec<[u32; 3]> = Vec::with_capacity(fnm);
+        let mut needs_crease_split = false;
 
         for fi in 0..fnm {
             let fbase = (fadr + fi) * 3;
             let mut tri = [0u32; 3];
+            let mut tri_pos = [Vec3::ZERO; 3];
+            let mut tri_nrm = [Vec3::Z; 3];
             let mut valid = true;
-            for (c, tri_slot) in tri.iter_mut().enumerate() {
+            for c in 0..3 {
                 let vi = unsafe { *faces.add(fbase + c) };
                 let ni = unsafe { *fnorms.add(fbase + c) };
                 if vi < 0 || (vi as usize) >= vn {
@@ -207,14 +213,17 @@ pub(crate) unsafe fn extract_render_mesh(model: *const sys::mjModel, mid: usize)
                     -1
                 };
                 if let Some(&existing) = key_to_idx.get(&(vi, safe_ni)) {
-                    *tri_slot = existing;
+                    tri[c] = existing;
+                    tri_pos[c] = Vec3::from_array(out_verts[existing as usize]);
+                    tri_nrm[c] = Vec3::from_array(out_norms[existing as usize]);
                 } else {
                     if out_verts.len() >= MAX_SCENE_GRAPH_MESH_VERTICES {
                         valid = false;
                         break;
                     }
                     let idx = out_verts.len() as u32;
-                    out_verts.push(read_vert(vi as usize));
+                    let vp = read_vert(vi as usize);
+                    out_verts.push(vp);
                     let n_vec = if safe_ni >= 0 {
                         let nb = (nadr + safe_ni as usize) * 3;
                         let n = unsafe {
@@ -231,18 +240,33 @@ pub(crate) unsafe fn extract_render_mesh(model: *const sys::mjModel, mid: usize)
                     };
                     out_norms.push(n_vec);
                     key_to_idx.insert((vi, safe_ni), idx);
-                    *tri_slot = idx;
+                    tri[c] = idx;
+                    tri_pos[c] = Vec3::from_array(vp);
+                    tri_nrm[c] = Vec3::from_array(n_vec);
                 }
             }
             if valid {
+                let face_n = (tri_pos[1] - tri_pos[0])
+                    .cross(tri_pos[2] - tri_pos[0])
+                    .normalize_or_zero();
+                if face_n.length_squared() > 1e-8
+                    && tri_nrm
+                        .iter()
+                        .any(|&n| n.dot(face_n) < CREASE_COS_THRESHOLD)
+                {
+                    needs_crease_split = true;
+                    break;
+                }
                 out_faces.push(tri);
             }
         }
-        return RenderMesh {
-            vertices: out_verts,
-            normals: out_norms,
-            indices: out_faces,
-        };
+        if !needs_crease_split {
+            return RenderMesh {
+                vertices: out_verts,
+                normals: out_norms,
+                indices: out_faces,
+            };
+        }
     }
 
     // Case 2: No normals stored (e.g. binary STL / convex hull) -> 35° crease-split smooth normals
@@ -1045,9 +1069,11 @@ impl MuJoCoKernel {
             let gct = sys::actua_mj_model_geom_contype(self.model);
             let gca = sys::actua_mj_model_geom_conaffinity(self.model);
             let bparent = sys::actua_mj_model_body_parentid(self.model);
+            let bdof = sys::actua_mj_model_body_dofnum(self.model);
 
-            // Collect collision geoms (skip planes & visual-only geoms)
-            let mut col_geoms: Vec<(i32, usize, &str)> = Vec::new();
+            // Collect collision geoms (skip planes & visual-only geoms) and prioritize dynamic
+            // workpieces + end-effector/gripper links before capping at 48 geoms (P2-6).
+            let mut col_geoms: Vec<(u8, i32, usize, &str)> = Vec::new();
             for gid in 0..ngeom {
                 if *gtype.add(gid) == sys::mjGEOM_PLANE {
                     continue;
@@ -1061,16 +1087,35 @@ impl MuJoCoKernel {
                     .get(bid)
                     .map(String::as_str)
                     .unwrap_or("world");
-                col_geoms.push((gid as i32, bid, bname));
+                let is_dynamic = *bdof.add(bid) > 0;
+                let lower = bname.to_ascii_lowercase();
+                let is_ee_or_gripper = lower.contains("finger")
+                    || lower.contains("gripper")
+                    || lower.contains("hand")
+                    || lower.contains("jaw")
+                    || lower.contains("wrist")
+                    || lower.contains("pad")
+                    || lower.ends_with(".ee");
+                let priority: u8 = if is_dynamic && !bname.contains('.') {
+                    0 // Dynamic standalone workpieces (e.g. cup, flange_bracket, slider)
+                } else if is_ee_or_gripper {
+                    1 // End-effector & gripper fingertips
+                } else if is_dynamic {
+                    2 // Other articulated robot links
+                } else {
+                    3 // Static environment fixtures / tables / ramps
+                };
+                col_geoms.push((priority, gid as i32, bid, bname));
             }
+            col_geoms.sort_by_key(|&(prio, gid, _, _)| (prio, gid));
             // Limit O(N^2) pair budget on very dense scenes
             let max_geoms = col_geoms.len().min(48);
             let mut pair_best: std::collections::BTreeMap<(String, String), f64> =
                 std::collections::BTreeMap::new();
             for i in 0..max_geoms {
-                let (g1, b1, n1) = col_geoms[i];
+                let (_, g1, b1, n1) = col_geoms[i];
                 let p1 = *bparent.add(b1);
-                for &(g2, b2, n2) in col_geoms.iter().take(max_geoms).skip(i + 1) {
+                for &(_, g2, b2, n2) in col_geoms.iter().take(max_geoms).skip(i + 1) {
                     if b1 == b2 {
                         continue;
                     }

@@ -27,7 +27,7 @@ use actua_kernel::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
@@ -711,58 +711,95 @@ pub fn collect_dsl_vfs_assets(
             }
             assets.insert(rel.clone(), encode_base64(&raw));
 
-            // If this is a robot MJCF/URDF XML, also bundle its sibling mesh/asset subdirectories
+            // If this is a robot MJCF/URDF XML, bundle its referenced sibling mesh/asset files
             // (e.g. `robots/franka_emika_panda/assets/*`) so offline isolated replay works self-contained!
+            // P2-5: Never recursively sweep `canon_root` itself or dot/cache dirs (`.actua-cache/`, `.git/`).
             let is_xml = canon_file
                 .extension()
                 .and_then(|s| s.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("xml") || e.eq_ignore_ascii_case("urdf"));
             if is_xml {
                 if let Some(xml_dir) = canon_file.parent() {
-                    let mut stack = vec![xml_dir.to_path_buf()];
-                    while let Some(dir) = stack.pop() {
-                        let Ok(entries) = fs::read_dir(&dir) else {
-                            continue;
-                        };
-                        let mut paths: Vec<PathBuf> =
-                            entries.filter_map(Result::ok).map(|e| e.path()).collect();
-                        paths.sort();
-                        for p in paths {
-                            let Ok(meta) = fs::symlink_metadata(&p) else {
-                                continue;
-                            };
-                            if meta.file_type().is_symlink() {
-                                continue;
-                            }
-                            if meta.is_dir() {
-                                stack.push(p);
-                            } else if meta.is_file() {
-                                let Ok(cp) = fs::canonicalize(&p) else {
-                                    continue;
-                                };
-                                if !cp.starts_with(&canon_root) || cp == canon_file {
-                                    continue;
-                                }
-                                let Ok(sub_rel_path) = cp.strip_prefix(&canon_root) else {
-                                    continue;
-                                };
-                                let sub_rel = sub_rel_path.to_string_lossy().replace('\\', "/");
-                                if assets.contains_key(&sub_rel)
-                                    || validate_bundle_asset_rel_path(&sub_rel).is_err()
-                                {
-                                    continue;
-                                }
-                                let sub_raw = fs::read(&cp)?;
-                                total_bytes = total_bytes.saturating_add(sub_raw.len());
-                                if total_bytes > MAX_ACTUABUNDLE_BYTES {
-                                    return Err(BundleError::SizeLimitExceeded {
-                                        actual: total_bytes,
-                                        limit: MAX_ACTUABUNDLE_BYTES,
-                                    });
-                                }
-                                assets.insert(sub_rel, encode_base64(&sub_raw));
+                    let mut candidate_files: Vec<PathBuf> = Vec::new();
+                    if xml_dir == canon_root {
+                        // Robot XML sits directly at root: ONLY collect files explicitly referenced by the XML.
+                        let xml_text = String::from_utf8_lossy(&raw);
+                        for ref_rel in extract_xml_referenced_asset_paths(&xml_text) {
+                            let cand = xml_dir.join(&ref_rel);
+                            if cand.is_file() {
+                                candidate_files.push(cand);
                             }
                         }
+                    } else {
+                        // Robot XML sits inside a dedicated subdirectory: sweep its subtree while
+                        // skipping symlinks and hidden/cache directories (`.actua-cache`, `.git`, etc.).
+                        let mut stack = vec![xml_dir.to_path_buf()];
+                        while let Some(dir) = stack.pop() {
+                            let Ok(entries) = fs::read_dir(&dir) else {
+                                continue;
+                            };
+                            let mut paths: Vec<PathBuf> =
+                                entries.filter_map(Result::ok).map(|e| e.path()).collect();
+                            paths.sort();
+                            for p in paths {
+                                let Ok(meta) = fs::symlink_metadata(&p) else {
+                                    continue;
+                                };
+                                if meta.file_type().is_symlink() {
+                                    continue;
+                                }
+                                let fname =
+                                    p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+                                if fname.starts_with('.') || fname == "target" {
+                                    continue;
+                                }
+                                if meta.is_dir() {
+                                    stack.push(p);
+                                } else if meta.is_file() {
+                                    candidate_files.push(p);
+                                }
+                            }
+                        }
+                    }
+
+                    for p in candidate_files {
+                        let Ok(meta) = fs::symlink_metadata(&p) else {
+                            continue;
+                        };
+                        if meta.file_type().is_symlink() || !meta.is_file() {
+                            continue;
+                        }
+                        let Ok(cp) = fs::canonicalize(&p) else {
+                            continue;
+                        };
+                        if !cp.starts_with(&canon_root) || cp == canon_file {
+                            continue;
+                        }
+                        let Ok(sub_rel_path) = cp.strip_prefix(&canon_root) else {
+                            continue;
+                        };
+                        // Reject any path containing a hidden/cache directory component (e.g. `.actua-cache`)
+                        if sub_rel_path
+                            .components()
+                            .any(|c| c.as_os_str().to_str().is_some_and(|s| s.starts_with('.')))
+                        {
+                            continue;
+                        }
+                        let sub_rel = sub_rel_path.to_string_lossy().replace('\\', "/");
+                        if assets.contains_key(&sub_rel)
+                            || validate_bundle_asset_rel_path(&sub_rel).is_err()
+                        {
+                            continue;
+                        }
+                        let sub_raw = fs::read(&cp)?;
+                        total_bytes = total_bytes.saturating_add(sub_raw.len());
+                        if total_bytes > MAX_ACTUABUNDLE_BYTES {
+                            return Err(BundleError::SizeLimitExceeded {
+                                actual: total_bytes,
+                                limit: MAX_ACTUABUNDLE_BYTES,
+                            });
+                        }
+                        assets.insert(sub_rel, encode_base64(&sub_raw));
                     }
                 }
             }
@@ -770,6 +807,64 @@ pub fn collect_dsl_vfs_assets(
         }
     }
     Ok(assets)
+}
+
+/// Extract relative asset paths (`file="..."`, `filename="..."`) referenced inside an MJCF/URDF XML,
+/// respecting `<compiler meshdir="..." assetdir="..." texturedir="..."/>` prefixes.
+fn extract_xml_referenced_asset_paths(xml: &str) -> Vec<String> {
+    let mut dirs: Vec<String> = vec![String::new()];
+    for attr in ["meshdir=\"", "assetdir=\"", "texturedir=\""] {
+        let mut cursor = 0usize;
+        while let Some(rel) = xml[cursor..].find(attr) {
+            let start = cursor + rel + attr.len();
+            let Some(end_rel) = xml[start..].find('"') else {
+                break;
+            };
+            let val = xml[start..start + end_rel].trim().trim_end_matches('/');
+            if !val.is_empty() && !val.starts_with('/') && !val.contains("..") {
+                let d = val.to_string();
+                if !dirs.contains(&d) {
+                    dirs.push(d);
+                }
+            }
+            cursor = start + end_rel + 1;
+        }
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for attr in ["file=\"", "filename=\""] {
+        let mut cursor = 0usize;
+        while let Some(rel) = xml[cursor..].find(attr) {
+            let start = cursor + rel + attr.len();
+            let Some(end_rel) = xml[start..].find('"') else {
+                break;
+            };
+            let raw_val = xml[start..start + end_rel].trim();
+            cursor = start + end_rel + 1;
+            let stripped = if let Some(rest) = raw_val.strip_prefix("package://") {
+                rest.split_once('/').map(|(_, p)| p).unwrap_or(rest)
+            } else {
+                raw_val
+            };
+            let norm = stripped.replace('\\', "/");
+            if norm.is_empty() || norm.starts_with('/') || norm.contains("..") || norm.contains(':')
+            {
+                continue;
+            }
+            for d in &dirs {
+                let cand = if d.is_empty() {
+                    norm.clone()
+                } else {
+                    format!("{d}/{norm}")
+                };
+                if seen.insert(cand.clone()) {
+                    out.push(cand);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Compute canonical SHA-256 over a sequence of `BundleStepRecord`s matching

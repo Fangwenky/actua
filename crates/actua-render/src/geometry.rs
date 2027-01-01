@@ -56,6 +56,8 @@ pub struct SceneGeometry {
     pub floor_z: f32,
     /// Soft ground contact AO blobs beneath foreground bodies/geoms.
     pub shadow_blobs: Vec<ShadowCasterBlob>,
+    /// Per-geom world-space AABBs of all foreground non-plane visual geoms (for exact framing).
+    pub geom_aabbs: Vec<([f32; 3], [f32; 3])>,
 }
 
 impl SceneGeometry {
@@ -73,6 +75,7 @@ impl SceneGeometry {
             foreground_aabb: None,
             floor_z: 0.0,
             shadow_blobs: Vec::with_capacity(snapshot.geoms.len()),
+            geom_aabbs: Vec::with_capacity(snapshot.geoms.len()),
         };
 
         let mut fg_min = Vec3::splat(f32::INFINITY);
@@ -109,6 +112,7 @@ impl SceneGeometry {
                         fg_min = fg_min.min(gmin);
                         fg_max = fg_max.max(gmax);
                         has_fg = true;
+                        out.geom_aabbs.push((gmin.to_array(), gmax.to_array()));
                     }
                     let rx = ((gmax.x - gmin.x) * 0.5).max(0.025);
                     let ry = ((gmax.y - gmin.y) * 0.5).max(0.025);
@@ -123,6 +127,10 @@ impl SceneGeometry {
 
         if has_fg && fg_min.is_finite() && fg_max.is_finite() {
             out.foreground_aabb = Some((fg_min.to_array(), fg_max.to_array()));
+            // P1-2: When no explicit ground plane exists, align studio floor to foreground base.
+            if !found_floor {
+                out.floor_z = fg_min.z;
+            }
         }
         out
     }
@@ -140,7 +148,7 @@ impl SceneGeometry {
             if g.is_visual {
                 if let RenderGeomPrimitive::Mesh { mesh_id } = g.primitive {
                     if let Some(m) = snapshot.meshes.get(mesh_id) {
-                        total_visual_tris += m.indices.len() / 3;
+                        total_visual_tris += m.indices.len();
                     }
                 }
             }
@@ -181,6 +189,7 @@ impl SceneGeometry {
             foreground_aabb: None,
             floor_z: 0.0,
             shadow_blobs: Vec::new(),
+            geom_aabbs: Vec::new(),
         };
 
         for geom in &snapshot.geoms {

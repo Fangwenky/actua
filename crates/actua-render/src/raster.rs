@@ -363,8 +363,9 @@ fn compute_tight_camera(
     };
     let up = right.cross(forward).normalize();
 
-    // Project actual foreground visual vertices onto camera (right, up, forward) basis
-    // for exact tight silhouette framing (~72-82% viewport fill, zero inflated AABB waste).
+    // Project strided foreground visual vertices AND all 8 AABB corners of every foreground geom
+    // onto camera (right, up, forward) basis for exact tight silhouette framing (~72-82% viewport
+    // fill) without skipping wide low-vertex tabletops/bases (P2-4).
     let mut r_min = f32::INFINITY;
     let mut r_max = f32::NEG_INFINITY;
     let mut u_min = f32::INFINITY;
@@ -372,14 +373,10 @@ fn compute_tight_camera(
     let mut f_min = f32::INFINITY;
     let mut f_max = f32::NEG_INFINITY;
 
-    let stride = (geom.vertices.len() / 2048).max(1);
-    for v in geom.vertices.iter().step_by(stride) {
-        if (v.flags & VERTEX_FLAG_PLANE) != 0 {
-            continue;
-        }
-        let rel = Vec3::from_array(v.pos) - center;
+    let mut include_pt = |p: Vec3| {
+        let rel = p - center;
         if !rel.is_finite() {
-            continue;
+            return;
         }
         let pr = rel.dot(right);
         let pu = rel.dot(up);
@@ -390,6 +387,23 @@ fn compute_tight_camera(
         u_max = u_max.max(pu);
         f_min = f_min.min(pf);
         f_max = f_max.max(pf);
+    };
+
+    let stride = (geom.vertices.len() / 2048).max(1);
+    for v in geom.vertices.iter().step_by(stride) {
+        if (v.flags & VERTEX_FLAG_PLANE) != 0 {
+            continue;
+        }
+        include_pt(Vec3::from_array(v.pos));
+    }
+    for &(gmin, gmax) in &geom.geom_aabbs {
+        for &x in &[gmin[0], gmax[0]] {
+            for &y in &[gmin[1], gmax[1]] {
+                for &z in &[gmin[2], gmax[2]] {
+                    include_pt(Vec3::new(x, y, z));
+                }
+            }
+        }
     }
 
     let (half_w, half_h, half_d) = if r_min.is_finite() && r_max > r_min {
@@ -596,9 +610,18 @@ fn render_view_from_geometry(
             let sy1 = cy - fy * (v1.cam_pos.y * inv_d1);
             let sx2 = cx + fx * (v2.cam_pos.x * inv_d2);
             let sy2 = cy - fy * (v2.cam_pos.y * inv_d2);
+            if !sx0.is_finite()
+                || !sy0.is_finite()
+                || !sx1.is_finite()
+                || !sy1.is_finite()
+                || !sx2.is_finite()
+                || !sy2.is_finite()
+            {
+                continue;
+            }
 
             let area = (sx2 - sx0) * (sy1 - sy0) - (sy2 - sy0) * (sx1 - sx0);
-            if area.abs() < 1e-4 {
+            if !area.is_finite() || area.abs() < 1e-4 {
                 continue;
             }
 
@@ -634,7 +657,9 @@ fn render_view_from_geometry(
 
             // Use per-pixel Phong shading only on large curved triangles; flat faces & dense meshes
             // use super-fast incremental Gouraud shading with studio 3-point vertex lighting.
-            let bbox_px = (max_x - min_x + 1) * (max_y - min_y + 1);
+            let bbox_w = (max_x as i64 - min_x as i64 + 1).max(0) as usize;
+            let bbox_h = (max_y as i64 - min_y as i64 + 1).max(0) as usize;
+            let bbox_px = bbox_w.saturating_mul(bbox_h);
             let is_curved =
                 v0.world_nrm.dot(v1.world_nrm) < 0.995 || v1.world_nrm.dot(v2.world_nrm) < 0.995;
             let use_phong = !is_overlay && is_curved && bbox_px > 256;
@@ -806,6 +831,8 @@ fn render_view_from_geometry(
                 p,
                 p + n * ray_len,
                 col,
+                0.99,
+                true,
             );
         }
     }
@@ -911,6 +938,8 @@ fn render_studio_floor_fast(
         } else {
             minor_c
         };
+        // P1-2: Strict occlusion test (`depth_bias = 1.0005`, no depth write) so floor grid
+        // lines never bleed through coplanar or elevated solid geometry!
         draw_line_3d(
             rgb,
             inv_depth,
@@ -922,6 +951,8 @@ fn render_studio_floor_fast(
             Vec3::new(origin_x - span, y_line, floor_z),
             Vec3::new(origin_x + span, y_line, floor_z),
             col_x,
+            1.0005,
+            false,
         );
         draw_line_3d(
             rgb,
@@ -934,6 +965,8 @@ fn render_studio_floor_fast(
             Vec3::new(x_line, origin_y - span, floor_z),
             Vec3::new(x_line, origin_y + span, floor_z),
             col_y,
+            1.0005,
+            false,
         );
     }
 
@@ -948,6 +981,10 @@ fn render_studio_floor_fast(
     let h_lim = (h - 1) as f32;
 
     for blob in shadow_blobs {
+        // P1-2: Skip objects extending below/through floor_z to prevent self-shadow z-fighting
+        if blob.min_z < floor_z - 1e-3 {
+            continue;
+        }
         let z_gap = (blob.min_z - floor_z).max(0.0);
         if z_gap > 0.45 {
             continue;
@@ -1006,8 +1043,8 @@ fn render_studio_floor_fast(
                     continue;
                 }
                 let inv_d = 1.0 / t;
-                // Only darken floor pixels not occluded by closer foreground geometry
-                if inv_d <= inv_depth[pidx] {
+                // Only darken floor pixels strictly not occluded by closer or coplanar solid geometry
+                if inv_d <= inv_depth[pidx] * 1.001 {
                     continue;
                 }
                 let hx = cam.eye.x + ray.x * t;
@@ -1108,6 +1145,8 @@ fn draw_line_3d(
     a: Vec3,
     b: Vec3,
     col: [u8; 3],
+    depth_bias: f32,
+    write_depth: bool,
 ) {
     let (Some(p0), Some(p1)) = (
         project_point(vp, a, eye, forward, w, h),
@@ -1129,8 +1168,10 @@ fn draw_line_3d(
         if x >= 0 && x < w as i32 && y >= 0 && y < h as i32 && depth > 0.005 {
             let pidx = (y as usize) * w + (x as usize);
             let inv_d = 1.0 / depth;
-            if inv_d >= inv_depth[pidx] * 0.99 {
-                inv_depth[pidx] = inv_d;
+            if inv_d > inv_depth[pidx] * depth_bias {
+                if write_depth {
+                    inv_depth[pidx] = inv_d;
+                }
                 let cidx = pidx * 3;
                 rgb[cidx..cidx + 3].copy_from_slice(&col);
             }

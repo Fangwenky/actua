@@ -611,14 +611,19 @@ double actua_mj_geom_distance(
 static void actua_exclude_body_pair(mjSpec* spec, const char* n1, const char* n2) {
     if (n1 == NULL || n2 == NULL || n1[0] == '\0' || n2[0] == '\0') return;
     mjsExclude* ex = mjs_addExclude(spec);
-    if (ex != NULL) {
+    if (ex != NULL && ex->bodyname1 != NULL && ex->bodyname2 != NULL) {
         mjs_setString(ex->bodyname1, n1);
         mjs_setString(ex->bodyname2, n2);
     }
 }
 
-static void actua_exclude_subtree_adjacent(mjSpec* spec, mjsBody* parent, mjsBody* grandparent) {
-    if (parent == NULL) return;
+static void actua_exclude_subtree_adjacent(
+    mjSpec* spec,
+    mjsBody* parent,
+    mjsBody* grandparent,
+    int depth
+) {
+    if (parent == NULL || depth >= 256) return;
     const char* p_name = actua_mjs_element_name(parent->element);
     const char* gp_name = (grandparent != NULL) ? actua_mjs_element_name(grandparent->element) : NULL;
     mjsElement* child_el = mjs_firstChild(parent, mjOBJ_BODY, 0);
@@ -632,7 +637,7 @@ static void actua_exclude_subtree_adjacent(mjSpec* spec, mjsBody* parent, mjsBod
             if (gp_name != NULL && gp_name[0] != '\0' && strcmp(gp_name, "world") != 0) {
                 actua_exclude_body_pair(spec, gp_name, c_name);
             }
-            actua_exclude_subtree_adjacent(spec, child, parent);
+            actua_exclude_subtree_adjacent(spec, child, parent, depth + 1);
         }
         child_el = mjs_nextChild(parent, child_el, 0);
     }
@@ -642,5 +647,5 @@ void actua_mjs_exclude_adjacent_bodies(mjSpec* spec) {
     if (spec == NULL) return;
     mjsBody* world = mjs_findBody(spec, "world");
     if (world == NULL) return;
-    actua_exclude_subtree_adjacent(spec, world, NULL);
+    actua_exclude_subtree_adjacent(spec, world, NULL, 0);
 }

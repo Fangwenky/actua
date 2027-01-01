@@ -889,7 +889,57 @@ fn v02_universal_loader_and_fetch_robot_cli() {
         assert!(png_bytes.len() > 2000);
     }
 
-    // 6. Strict lint (0 errors) on all 5 official v0.2 examples
+    // 6. P1-3: `actua render` on standalone MJCF containing `<geom type="plane"/>` renders non-empty scene
+    {
+        let standalone_xml = tmp.join("standalone_plane_scene.xml");
+        std::fs::write(
+            &standalone_xml,
+            r#"<mujoco model="standalone_cli_render">
+  <worldbody>
+    <geom name="ground" type="plane" size="2 2 0.1" rgba="0.45 0.45 0.45 1"/>
+    <body name="crate" pos="0 0 0.25">
+      <freejoint/>
+      <geom name="crate_box" type="box" size="0.15 0.15 0.15" mass="1.0" rgba="0.8 0.4 0.1 1"/>
+    </body>
+  </worldbody>
+</mujoco>"#,
+        )
+        .unwrap();
+        let out_png = tmp.join("standalone_render.png");
+        let r = Command::new(actua_bin())
+            .args([
+                "render",
+                standalone_xml.to_str().unwrap(),
+                "--output",
+                out_png.to_str().unwrap(),
+                "--width",
+                "320",
+                "--height",
+                "240",
+                "--view",
+                "iso",
+                "--format",
+                "json",
+            ])
+            .output()
+            .expect("run actua render on standalone MJCF");
+        assert!(
+            r.status.success(),
+            "actua render standalone MJCF failed: {}",
+            String::from_utf8_lossy(&r.stderr)
+        );
+        let rv: Value = serde_json::from_slice(&r.stdout).unwrap();
+        assert_eq!(rv["ok"], true);
+        assert!(
+            rv["visual_geoms"].as_u64().unwrap() >= 2,
+            "standalone MJCF must render ground + crate (visual_geoms >= 2), got {rv}"
+        );
+        let png_bytes = std::fs::read(&out_png).unwrap();
+        assert_eq!(&png_bytes[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert!(png_bytes.len() > 1000);
+    }
+
+    // 7. Strict lint (0 errors) on all 5 official v0.2 examples
     for rel in [
         "examples/scenario_a_ramp.actua",
         "examples/scenario_b_bracket.actua",

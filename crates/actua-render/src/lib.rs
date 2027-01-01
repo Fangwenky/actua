@@ -923,4 +923,61 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn p1_2_no_plane_sets_floor_z_to_fg_min_and_grid_never_bleeds_through_solid_plate() {
+        use actua_kernel::SimKernel;
+        // Steel baseplate spanning z in [-0.05, 0.0] with NO infinite plane geom (like scenario_b_bracket)
+        let dsl = r#"
+world { gravity: -9.81 m/s^2, dt: 2ms, seed: 42 }
+test_plate = box(1.2m, 1.2m, 0.05m) | static | mat("steel") | at(0, 0, -0.025m)
+"#;
+        let scene = actua_dsl::compile_dsl(dsl, &actua_dsl::CompileOptions::default()).unwrap();
+        let kernel = actua_mj::MuJoCoKernel::from_scene(&scene).unwrap();
+        let snap = kernel.render_snapshot();
+        let geom = SceneGeometry::from_snapshot(&snap);
+
+        // 1. `!found_floor` must align floor_z to fg_min.z (-0.05), NOT coplanar 0.0!
+        assert!(
+            (geom.floor_z - (-0.05)).abs() < 1e-4,
+            "expected floor_z == -0.05 when no plane geom exists, got {}",
+            geom.floor_z
+        );
+        assert_eq!(geom.geom_aabbs.len(), 1);
+
+        // 2. Top-down render of the uniform steel plate must have uniform center pixels with
+        //    ZERO grid line bleed-through (axis red/green or dark grid lines).
+        let top = render_view_from_snapshot(
+            &snap,
+            &[],
+            DebugView::Top,
+            320,
+            240,
+            &FourViewOptions {
+                show_hud: false,
+                ..FourViewOptions::default()
+            },
+        );
+        let center_idx = (120 * 320 + 160) * 3;
+        let c0 = [
+            top.rgb[center_idx] as i32,
+            top.rgb[center_idx + 1] as i32,
+            top.rgb[center_idx + 2] as i32,
+        ];
+        // Sample a 40x40 patch around the plate center (where world X=0 / Y=0 red/green axes sit!)
+        let mut max_dev = 0i32;
+        for y in 100..140 {
+            for x in 140..180 {
+                let idx = (y * 320 + x) * 3;
+                let dev = (top.rgb[idx] as i32 - c0[0]).abs()
+                    + (top.rgb[idx + 1] as i32 - c0[1]).abs()
+                    + (top.rgb[idx + 2] as i32 - c0[2]).abs();
+                max_dev = max_dev.max(dev);
+            }
+        }
+        assert!(
+            max_dev < 16,
+            "grid or shadow bled through solid plate top face (max center patch color dev={max_dev})"
+        );
+    }
 }

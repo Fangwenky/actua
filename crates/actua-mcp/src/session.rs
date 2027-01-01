@@ -10,8 +10,8 @@ use actua_kernel::{
     canonical_pair, compute_embodied_metrics, compute_spring_damper_force,
     evaluate_goal_expression, lint_scene_static, lint_zero_step_kernel,
     validate_and_normalize_quat, Diagnostic, GeometryPrimitive, GoalEvalContext, LintConfig,
-    LintSeverity, SceneSpec, SimKernel, SpringDamperParams, DEFAULT_SPRING_KD, DEFAULT_SPRING_KP,
-    DEFAULT_SPRING_MAX_FORCE_N,
+    LintSeverity, SanitizedRobotXml, SceneSpec, SimKernel, SpringDamperParams, DEFAULT_SPRING_KD,
+    DEFAULT_SPRING_KP, DEFAULT_SPRING_MAX_FORCE_N, MAX_SCENE_GRAPH_JSON_BYTES,
 };
 use actua_mj::MuJoCoKernel;
 use actua_render::{
@@ -65,6 +65,7 @@ pub struct McpSession {
     kernels: HashMap<String, MuJoCoKernel>,
     branch_dsl: HashMap<String, String>,
     branch_scene: HashMap<String, SceneSpec>,
+    branch_standalone_mjcf: HashMap<String, SanitizedRobotXml>,
     branch_goals: HashMap<String, BranchGoalState>,
     human_diff: HumanCausalDiffTracker,
     lint_config: LintConfig,
@@ -82,9 +83,21 @@ impl McpSession {
             kernels: HashMap::new(),
             branch_dsl: HashMap::new(),
             branch_scene: HashMap::new(),
+            branch_standalone_mjcf: HashMap::new(),
             branch_goals: HashMap::new(),
             human_diff: HumanCausalDiffTracker::new(),
             lint_config,
+        }
+    }
+
+    fn build_kernel_for(
+        scene: &SceneSpec,
+        standalone_mjcf: Option<&SanitizedRobotXml>,
+    ) -> Result<MuJoCoKernel, actua_kernel::KernelError> {
+        if let Some(mjcf) = standalone_mjcf {
+            MuJoCoKernel::from_sanitized_mjcf(mjcf, scene.clone(), Some("home"))
+        } else {
+            MuJoCoKernel::from_scene(scene)
         }
     }
 
@@ -125,7 +138,7 @@ impl McpSession {
             .map(ToString::to_string)
             .unwrap_or_else(|| self.store.active_branch.clone());
 
-        let (effective_dsl, mut scene) = if let Some(sf) = source_file_opt {
+        let (effective_dsl, mut scene, standalone_mjcf) = if let Some(sf) = source_file_opt {
             let safe_path = self.sandbox.resolve_read(sf)?;
             let stage_opts = AutoStageOptions {
                 sandbox_roots: self.sandbox.roots().to_vec(),
@@ -134,7 +147,7 @@ impl McpSession {
                 ..AutoStageOptions::default()
             };
             match load_any_model(&safe_path, &stage_opts) {
-                Ok(loaded) => (loaded.dsl_source, loaded.scene),
+                Ok(loaded) => (loaded.dsl_source, loaded.scene, loaded.standalone_mjcf),
                 Err(e) => {
                     let diag = Diagnostic {
                         code: "PHY-E006".to_string(),
@@ -194,7 +207,7 @@ impl McpSession {
                     return Ok(self.define_rollback_output(&branch, vec![diag]));
                 }
             };
-            (eff, compiled)
+            (eff, compiled, None)
         };
 
         // Resolve any unloaded mesh or robot assets across ALL configured --root directories via Sandbox::resolve_read!
@@ -325,8 +338,8 @@ impl McpSession {
             return Ok(self.define_rollback_output(&branch, report.diagnostics));
         }
 
-        // Stage 2: compile isolated candidate MuJoCoKernel & zero-step forward lint
-        let mut kernel = match MuJoCoKernel::from_scene(&scene) {
+        // Stage 2: compile isolated candidate MuJoCoKernel & zero-step forward lint (P1-3: standalone_mjcf)
+        let mut kernel = match Self::build_kernel_for(&scene, standalone_mjcf.as_ref()) {
             Ok(k) => k,
             Err(err) => {
                 report.diagnostics.push(Diagnostic {
@@ -379,6 +392,11 @@ impl McpSession {
         self.kernels.insert(branch.clone(), kernel);
         self.branch_dsl.insert(branch.clone(), effective_dsl);
         self.branch_scene.insert(branch.clone(), scene);
+        if let Some(mjcf) = standalone_mjcf {
+            self.branch_standalone_mjcf.insert(branch.clone(), mjcf);
+        } else {
+            self.branch_standalone_mjcf.remove(&branch);
+        }
         self.branch_goals
             .insert(branch.clone(), BranchGoalState::default());
 
@@ -988,19 +1006,9 @@ impl McpSession {
                 .unwrap_or(true);
             let out_dir_opt = render_obj.get("out_dir").and_then(Value::as_str);
 
-            // Parse optional `render.size` (`[w, h]` bounded 32..=2048, or `"compact"`/`"hd"`)
+            // Parse optional `render.size` (`[w, h]` strict integers in 32..=2048, or `"compact"`/`"hd"`) (P1-5)
             let (req_w, req_h) = match render_obj.get("size") {
-                Some(Value::Array(arr)) if arr.len() == 2 => {
-                    let w = arr[0].as_u64().unwrap_or(640).clamp(32, 2048) as u32;
-                    let h = arr[1].as_u64().unwrap_or(480).clamp(32, 2048) as u32;
-                    (w, h)
-                }
-                Some(Value::String(s)) if s.eq_ignore_ascii_case("hd") => (
-                    DEFAULT_FOUR_VIEW_QUAD_WIDTH * 2,
-                    DEFAULT_FOUR_VIEW_QUAD_HEIGHT * 2,
-                ),
-                Some(Value::String(s)) if s.eq_ignore_ascii_case("compact") => (640, 480),
-                _ => {
+                None => {
                     if out_dir_opt.is_some() && !inline {
                         (
                             DEFAULT_FOUR_VIEW_QUAD_WIDTH * 2,
@@ -1009,6 +1017,38 @@ impl McpSession {
                     } else {
                         (640, 480)
                     }
+                }
+                Some(Value::String(s)) if s.eq_ignore_ascii_case("hd") => (
+                    DEFAULT_FOUR_VIEW_QUAD_WIDTH * 2,
+                    DEFAULT_FOUR_VIEW_QUAD_HEIGHT * 2,
+                ),
+                Some(Value::String(s)) if s.eq_ignore_ascii_case("compact") => (640, 480),
+                Some(Value::Array(arr)) if arr.len() == 2 => {
+                    let parse_dim = |val: &Value, axis: &str| -> Result<u32, ToolError> {
+                        if val.is_f64() {
+                            return Err(ToolError::InvalidArgs(format!(
+                                "render.size {axis} must be an integer in 32..=2048"
+                            )));
+                        }
+                        let Some(n) = val.as_u64() else {
+                            return Err(ToolError::InvalidArgs(format!(
+                                "render.size {axis} must be an integer in 32..=2048"
+                            )));
+                        };
+                        if !(32..=2048).contains(&n) {
+                            return Err(ToolError::InvalidArgs(format!(
+                                "render.size {axis} ({n}) out of range 32..=2048"
+                            )));
+                        }
+                        Ok(n as u32)
+                    };
+                    (parse_dim(&arr[0], "width")?, parse_dim(&arr[1], "height")?)
+                }
+                Some(_) => {
+                    return Err(ToolError::InvalidArgs(
+                        "render.size must be [width, height] (integers in 32..=2048), \"compact\", or \"hd\""
+                            .to_string(),
+                    ));
                 }
             };
             let opts = FourViewOptions::default();
@@ -1134,6 +1174,8 @@ impl McpSession {
                     .cloned()
                     .ok_or(ToolError::NoScene)?;
 
+                let standalone_mjcf = self.branch_standalone_mjcf.get(&branch).cloned();
+
                 // Find exact node at requested_step or reconstruct deterministically from root!
                 let lineage = self
                     .store
@@ -1149,7 +1191,7 @@ impl McpSession {
                         .store
                         .fork_branch(&branch, Some(exact_id), target, None)
                         .map_err(|e| ToolError::Runtime(e.to_string()))?;
-                    let mut k = MuJoCoKernel::from_scene(&scene)
+                    let mut k = Self::build_kernel_for(&scene, standalone_mjcf.as_ref())
                         .map_err(|e| ToolError::Runtime(e.to_string()))?;
                     if let Some(snap) = self.store.keyframe_cache.get(&(nid, requested_step)) {
                         k.restore_state(&actua_kernel::SimStateBlob {
@@ -1191,7 +1233,7 @@ impl McpSession {
                         .into_iter()
                         .filter(|e| e.step < requested_step)
                         .collect();
-                    let mut k = MuJoCoKernel::from_scene(&scene)
+                    let mut k = Self::build_kernel_for(&scene, standalone_mjcf.as_ref())
                         .map_err(|e| ToolError::Runtime(e.to_string()))?;
                     let prev_active = self.store.active_branch.clone();
                     self.store
@@ -1211,6 +1253,11 @@ impl McpSession {
                 self.kernels.insert(target.to_string(), new_kernel);
                 self.branch_scene.insert(target.to_string(), scene);
                 self.branch_dsl.insert(target.to_string(), dsl);
+                if let Some(mjcf) = standalone_mjcf {
+                    self.branch_standalone_mjcf.insert(target.to_string(), mjcf);
+                } else {
+                    self.branch_standalone_mjcf.remove(target);
+                }
                 self.branch_goals
                     .insert(target.to_string(), BranchGoalState::default());
 
@@ -1527,15 +1574,12 @@ impl McpSession {
                     .map(ToString::to_string)
                     .unwrap_or_else(|| format!("{target}_cp"));
 
+                let target_standalone = self.branch_standalone_mjcf.get(target).cloned();
                 let node_id = self
                     .store
-                    .cherry_pick(
-                        &branch,
-                        start..end,
-                        target,
-                        &new_branch,
-                        MuJoCoKernel::from_scene,
-                    )
+                    .cherry_pick(&branch, start..end, target, &new_branch, |sc| {
+                        Self::build_kernel_for(sc, target_standalone.as_ref())
+                    })
                     .map_err(|e| ToolError::Runtime(e.to_string()))?;
 
                 // Register live kernel, scene, and DSL for `new_branch` so subsequent simulate/observe/export work!
@@ -1549,11 +1593,13 @@ impl McpSession {
                     .get(target)
                     .cloned()
                     .ok_or(ToolError::NoScene)?;
-                let mut cp_kernel = MuJoCoKernel::from_scene(&scene)
+                let mut cp_kernel = Self::build_kernel_for(&scene, target_standalone.as_ref())
                     .map_err(|e| ToolError::Runtime(e.to_string()))?;
                 let replay = self
                     .store
-                    .replay_branch(&new_branch, MuJoCoKernel::from_scene)
+                    .replay_branch(&new_branch, |sc| {
+                        Self::build_kernel_for(sc, target_standalone.as_ref())
+                    })
                     .map_err(|e| ToolError::Runtime(e.to_string()))?;
                 cp_kernel
                     .restore_state(&replay.final_state)
@@ -1562,6 +1608,11 @@ impl McpSession {
                 self.kernels.insert(new_branch.clone(), cp_kernel);
                 self.branch_scene.insert(new_branch.clone(), scene);
                 self.branch_dsl.insert(new_branch.clone(), dsl);
+                if let Some(mjcf) = target_standalone {
+                    self.branch_standalone_mjcf.insert(new_branch.clone(), mjcf);
+                } else {
+                    self.branch_standalone_mjcf.remove(&new_branch);
+                }
                 self.branch_goals
                     .insert(new_branch.clone(), BranchGoalState::default());
 
@@ -1670,7 +1721,8 @@ impl McpSession {
                 let sg = kernel.extract_scene_graph(&branch, &branch);
                 let bytes = serde_json::to_vec_pretty(&sg)
                     .map_err(|e| ToolError::Runtime(e.to_string()))?;
-                fs::write(&dest, &bytes).map_err(|e| ToolError::Runtime(e.to_string()))?;
+                // P1-4: Enforce 32 MiB scene-graph cap and atomic temp-file + rename write
+                write_scene_graph_json_atomic(&dest, &bytes, MAX_SCENE_GRAPH_JSON_BYTES)?;
                 bytes.len()
             }
             "actuabundle" => {
@@ -1693,7 +1745,8 @@ impl McpSession {
                 let head = &self.store.nodes[&head_id];
                 let vfs_assets = collect_dsl_vfs_assets(&dsl, self.sandbox.roots())
                     .map_err(|e| ToolError::Runtime(e.to_string()))?;
-                let mut replay_kernel = MuJoCoKernel::from_scene(&scene)
+                let standalone_mjcf = self.branch_standalone_mjcf.get(&branch);
+                let mut replay_kernel = Self::build_kernel_for(&scene, standalone_mjcf)
                     .map_err(|e| ToolError::Runtime(e.to_string()))?;
                 let bundle = record_actuabundle(
                     branch.clone(),
@@ -1737,7 +1790,8 @@ impl McpSession {
                     .map_err(|e| ToolError::Runtime(e.to_string()))?;
                 let head_id = self.store.branches[&branch];
                 let head = &self.store.nodes[&head_id];
-                let mut replay_kernel = MuJoCoKernel::from_scene(&scene)
+                let standalone_mjcf = self.branch_standalone_mjcf.get(&branch);
+                let mut replay_kernel = Self::build_kernel_for(&scene, standalone_mjcf)
                     .map_err(|e| ToolError::Runtime(e.to_string()))?;
                 let dt_s = replay_kernel.dt();
                 let period = scene
@@ -1905,4 +1959,47 @@ fn round4(v: f64) -> f64 {
 #[inline]
 fn round3(v: f64) -> f64 {
     (v * 1_000.0).round() / 1_000.0
+}
+
+/// P1-4: Enforce size ceiling (`max_bytes`) and atomically write scene-graph JSON via
+/// same-directory temporary file + `fs::rename`, cleaning up the temp file on any error.
+pub(crate) fn write_scene_graph_json_atomic(
+    dest: &std::path::Path,
+    bytes: &[u8],
+    max_bytes: usize,
+) -> Result<(), ToolError> {
+    if bytes.len() > max_bytes {
+        return Err(ToolError::Runtime(format!(
+            "scene_graph JSON size ({} bytes) exceeds maximum allowed limit ({} bytes)",
+            bytes.len(),
+            max_bytes
+        )));
+    }
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = parent.join(format!(
+        ".actua_sg_tmp_{}_{}.json",
+        std::process::id(),
+        nanos
+    ));
+    if let Err(e) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(ToolError::Runtime(format!(
+            "failed to write temporary scene_graph file: {e}"
+        )));
+    }
+    if let Err(e) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(ToolError::Runtime(format!(
+            "failed to atomically move scene_graph into '{}': {e}",
+            dest.display()
+        )));
+    }
+    Ok(())
 }

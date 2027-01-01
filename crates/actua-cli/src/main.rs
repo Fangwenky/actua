@@ -3194,7 +3194,11 @@ fn cmd_render(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let mut kernel = match MuJoCoKernel::from_scene(&loaded.scene) {
+    let mut kernel = match if let Some(ref mjcf) = loaded.standalone_mjcf {
+        MuJoCoKernel::from_sanitized_mjcf(mjcf, loaded.scene.clone(), Some("home"))
+    } else {
+        MuJoCoKernel::from_scene(&loaded.scene)
+    } {
         Ok(k) => k,
         Err(e) => {
             eprintln!("render compile error: {e}");

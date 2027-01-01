@@ -256,9 +256,18 @@ pub fn render_cpu_rgbd(geom: &SceneGeometry, camera: &RgbdCamera) -> RgbdFrame {
             let sy1 = cy - fy * (v1.pos.y * inv_d1);
             let sx2 = cx + fx * (v2.pos.x * inv_d2);
             let sy2 = cy - fy * (v2.pos.y * inv_d2);
+            if !sx0.is_finite()
+                || !sy0.is_finite()
+                || !sx1.is_finite()
+                || !sy1.is_finite()
+                || !sx2.is_finite()
+                || !sy2.is_finite()
+            {
+                continue;
+            }
 
             let area = (sx2 - sx0) * (sy1 - sy0) - (sy2 - sy0) * (sx1 - sx0);
-            if area.abs() < 1e-6 {
+            if !area.is_finite() || area.abs() < 1e-6 {
                 continue;
             }
 

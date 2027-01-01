@@ -956,4 +956,118 @@ cup = box(0.07m, 0.07m, 0.09m) | mat("ceramic") | mass(0.3kg) | on_top_of(table,
 
         let _ = std::fs::remove_dir_all(&out_dir);
     }
+
+    #[test]
+    fn p1_3_p1_4_p1_5_standalone_mjcf_atomic_scene_graph_and_strict_render_size() {
+        let tmp = std::env::temp_dir().join(format!(
+            "actua-mcp-pr20-review-fixes-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // P1-3: Standalone MJCF containing `<geom type="plane"/>` + dynamic `<body name="ball">`
+        let standalone_xml = r#"<mujoco model="standalone_scene">
+  <option timestep="0.002"/>
+  <worldbody>
+    <geom name="ground" type="plane" size="2 2 0.1" rgba="0.5 0.5 0.5 1"/>
+    <body name="ball" pos="0 0 0.5">
+      <freejoint/>
+      <geom name="ball_geom" type="sphere" size="0.08" mass="0.5" rgba="0.8 0.2 0.2 1"/>
+    </body>
+  </worldbody>
+</mujoco>"#;
+        let xml_path = tmp.join("standalone_scene.xml");
+        std::fs::write(&xml_path, standalone_xml).unwrap();
+
+        let sandbox = Sandbox::new(vec![tmp.clone()]).unwrap();
+        let mut session = McpSession::new(sandbox);
+
+        let def = session
+            .dispatch_tool(
+                "define",
+                &json!({ "source_file": xml_path.to_string_lossy() }),
+            )
+            .unwrap();
+        assert_eq!(def.json["committed"], true);
+        assert!(
+            def.json["scene_summary"]["bodies"].as_u64().unwrap() >= 2,
+            "standalone MJCF must load real bodies, got {}",
+            def.json
+        );
+
+        let sim = session
+            .dispatch_tool("simulate", &json!({ "steps": 25 }))
+            .unwrap();
+        assert_eq!(sim.json["status"], "completed");
+
+        // P1-5: Strictly reject invalid `observe.render.size` inputs with InvalidArgs
+        for bad_size in [
+            json!([0, 512]),
+            json!([-64, 64]),
+            json!([4096, 512]),
+            json!([512]),
+            json!([512, 512, 512]),
+            json!(["512", 512]),
+            json!([256.5, 256]),
+            json!([true, 256]),
+            json!("gigantic"),
+        ] {
+            let err = session
+                .dispatch_tool(
+                    "observe",
+                    &json!({
+                        "detail": "summary",
+                        "render": { "views": ["iso"], "size": bad_size, "inline": true }
+                    }),
+                )
+                .expect_err(&format!("expected InvalidArgs for render.size={bad_size}"));
+            assert!(
+                matches!(err, ToolError::InvalidArgs(_)),
+                "expected ToolError::InvalidArgs for render.size={bad_size}, got {err:?}"
+            );
+        }
+
+        // Valid `[256, 256]` succeeds cleanly
+        let ok_obs = session
+            .dispatch_tool(
+                "observe",
+                &json!({
+                    "detail": "summary",
+                    "render": { "views": ["iso"], "size": [256, 256], "inline": true }
+                }),
+            )
+            .unwrap();
+        assert_eq!(ok_obs.images_base64.len(), 1);
+
+        // P1-4: Atomic scene_graph export + 32 MiB cap guard
+        let sg_path = tmp.join("standalone_sg.json");
+        let exp = session
+            .dispatch_tool(
+                "export",
+                &json!({ "format": "scene_graph", "out": sg_path.to_string_lossy() }),
+            )
+            .unwrap();
+        assert_eq!(exp.json["exported"], true);
+        let sg_val: Value =
+            serde_json::from_str(&std::fs::read_to_string(&sg_path).unwrap()).unwrap();
+        assert!(sg_val["geoms"].as_array().unwrap().len() >= 2);
+        // No leftover temp files in directory
+        for entry in std::fs::read_dir(&tmp).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().to_string();
+            assert!(
+                !name.starts_with(".actua_sg_tmp_"),
+                "temp file leaked: {name}"
+            );
+        }
+
+        // Oversized payload rejected cleanly by `write_scene_graph_json_atomic`
+        let cap_dest = tmp.join("too_big.json");
+        let cap_err = crate::session::write_scene_graph_json_atomic(&cap_dest, &[b'a'; 128], 64)
+            .expect_err("payload over max_bytes must fail");
+        assert!(matches!(cap_err, ToolError::Runtime(_)));
+        assert!(!cap_dest.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

@@ -482,3 +482,55 @@ fn p1_1_actuabundle_rejects_unix_symlink_non_regular_duplicate_mismatch_smuggled
     );
     let _ = std::fs::remove_file(&big_path);
 }
+
+#[test]
+fn p2_5_collect_dsl_vfs_assets_excludes_cache_and_unrelated_files_when_xml_at_root() {
+    use actua_timeline::collect_dsl_vfs_assets;
+
+    let tmp =
+        std::env::temp_dir().join(format!("actua-p2-5-root-xml-bundle-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join(".actua-cache")).unwrap();
+    std::fs::create_dir_all(tmp.join("meshes")).unwrap();
+
+    std::fs::write(
+        tmp.join("robot_at_root.xml"),
+        r#"<mujoco model="root_bot">
+  <compiler meshdir="meshes"/>
+  <asset><mesh name="base" file="link0.stl"/></asset>
+  <worldbody><body name="b"><geom type="mesh" mesh="base"/></body></worldbody>
+</mujoco>"#,
+    )
+    .unwrap();
+    std::fs::write(tmp.join("meshes/link0.stl"), b"solid s\nendsolid s\n").unwrap();
+    std::fs::write(tmp.join(".actua-cache/secret_cache.bin"), b"CACHE_DATA").unwrap();
+    std::fs::write(tmp.join("unrelated_workspace.txt"), b"DO_NOT_BUNDLE").unwrap();
+
+    let dsl = r#"
+world { gravity: -9.81 m/s^2, dt: 2ms, seed: 1 }
+bot = robot("robot_at_root.xml", format="mjcf")
+"#;
+    let assets = collect_dsl_vfs_assets(dsl, std::slice::from_ref(&tmp)).unwrap();
+    assert!(
+        assets.contains_key("robot_at_root.xml"),
+        "expected robot XML in assets: {:?}",
+        assets.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        assets.contains_key("meshes/link0.stl"),
+        "expected referenced mesh in assets: {:?}",
+        assets.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        !assets.keys().any(|k| k.contains(".actua-cache")),
+        ".actua-cache files must NEVER be bundled: {:?}",
+        assets.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        !assets.contains_key("unrelated_workspace.txt"),
+        "unrelated root workspace files must NEVER be bundled: {:?}",
+        assets.keys().collect::<Vec<_>>()
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
