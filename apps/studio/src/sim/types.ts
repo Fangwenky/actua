@@ -99,6 +99,7 @@ export interface SimFrame {
   /** Mode C auxiliary kinematics & embodied telemetry */
   eePos?: Vec3;
   gripperOpen?: number;
+  armLinkPoints?: Vec3[];
   replayControlState?: ControlState;
   jointTelemetry?: JointTelemetryFrameMsg;
   policyStatus?: PolicyStatusMsg;

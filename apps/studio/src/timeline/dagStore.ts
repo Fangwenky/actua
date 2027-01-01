@@ -103,6 +103,21 @@ export class TimelineDAGStore {
     };
   }
 
+  syncTiming(dt_s: number, duration_s?: number): void {
+    const nextDt = Number.isFinite(dt_s) && dt_s > 0 ? dt_s : this.state.dt_s;
+    const nextDur =
+      typeof duration_s === 'number' && Number.isFinite(duration_s) && duration_s > 0
+        ? duration_s
+        : this.state.duration_s;
+    this.state = {
+      ...this.state,
+      dt_s: nextDt,
+      duration_s: nextDur,
+      current_time_s: Math.min(this.state.current_time_s, nextDur),
+    };
+    this.emit();
+  }
+
   stepBy(deltaSteps: number): number {
     if (!Number.isFinite(deltaSteps)) return this.state.current_time_s;
     const nextT = Math.max(

@@ -177,6 +177,7 @@ function render(){
   if(canvas.width!==Math.floor(w*dpr)||canvas.height!==Math.floor(h*dpr)){canvas.width=Math.floor(w*dpr);canvas.height=Math.floor(h*dpr);}
   ctx.save();ctx.scale(dpr,dpr);ctx.clearRect(0,0,w,h);
   const dark=document.documentElement.dataset.theme!=='light';
+  const bg=ctx.createLinearGradient(0,0,0,h);bg.addColorStop(0,dark?'#12161E':'#F7F8FA');bg.addColorStop(1,dark?'#0B0D11':'#EAECEF');ctx.fillStyle=bg;ctx.fillRect(0,0,w,h);
   ctx.strokeStyle=dark?'rgba(255,255,255,0.08)':'rgba(15,23,42,0.10)';
   for(let i=-5;i<=5;i++){const v=i*0.25;const a=proj([-1.25,0,v],w,h),b=proj([1.25,0,v],w,h);if(a&&b){ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.stroke();}const c=proj([v,0,-1.25],w,h),d=proj([v,0,1.25],w,h);if(c&&d){ctx.beginPath();ctx.moveTo(c.x,c.y);ctx.lineTo(d.x,d.y);ctx.stroke();}}
   const pair=getFramePair(idx);
@@ -192,15 +193,16 @@ canvas.addEventListener('pointerdown',e=>{drag={x:e.clientX,y:e.clientY};});
 addEventListener('pointermove',e=>{if(!drag)return;yaw-=(e.clientX-drag.x)*0.008;pitch=Math.max(0.1,Math.min(1.4,pitch+(e.clientY-drag.y)*0.007));drag={x:e.clientX,y:e.clientY};});
 addEventListener('pointerup',()=>{drag=null;});
 canvas.addEventListener('wheel',e=>{dist=Math.max(1.0,Math.min(5.0,dist+e.deltaY*0.002));});
-if(elPlay)elPlay.onclick=()=>{playing=!playing;elPlay.textContent=playing?'⏸':'▶';};
-if(elMain)elMain.onclick=()=>{useMain=true;elMain.classList.add('active');if(elBranch)elBranch.classList.remove('active');};
-if(elBranch)elBranch.onclick=()=>{useMain=false;elBranch.classList.add('active');if(elMain)elMain.classList.remove('active');};
-if(elGhost)elGhost.onclick=()=>{ghost=!ghost;elGhost.classList.toggle('active',ghost);};
-if(elTheme)elTheme.onclick=()=>{const el=document.documentElement;el.dataset.theme=el.dataset.theme==='dark'?'light':'dark';};
-if(elReset)elReset.onclick=()=>{yaw=0.65;pitch=0.45;dist=2.4;};
-if(elTrk)elTrk.onclick=e=>{const r=e.currentTarget.getBoundingClientRect();if(r.width<=0||DATA.active.length<=1)return;const ratio=Math.max(0,Math.min(1,(e.clientX-r.left)/r.width));idx=Math.round(ratio*(DATA.active.length-1));};
+if(elPlay)elPlay.onclick=()=>{playing=!playing;elPlay.textContent=playing?'⏸':'▶';render();};
+if(elMain)elMain.onclick=()=>{useMain=true;elMain.classList.add('active');if(elBranch)elBranch.classList.remove('active');render();};
+if(elBranch)elBranch.onclick=()=>{useMain=false;elBranch.classList.add('active');if(elMain)elMain.classList.remove('active');render();};
+if(elGhost)elGhost.onclick=()=>{ghost=!ghost;elGhost.classList.toggle('active',ghost);render();};
+if(elTheme)elTheme.onclick=()=>{const el=document.documentElement;el.dataset.theme=el.dataset.theme==='dark'?'light':'dark';render();};
+if(elReset)elReset.onclick=()=>{yaw=0.65;pitch=0.45;dist=2.4;render();};
+if(elTrk)elTrk.onclick=e=>{const r=e.currentTarget.getBoundingClientRect();if(r.width<=0||DATA.active.length<=1)return;const ratio=Math.max(0,Math.min(1,(e.clientX-r.left)/r.width));idx=Math.round(ratio*(DATA.active.length-1));render();};
 let last=performance.now();
 function loop(ts){if(playing&&DATA.active.length>1&&ts-last>38){idx=(idx+1)%DATA.active.length;last=ts;}render();requestAnimationFrame(loop);}
+render();
 requestAnimationFrame(loop);
 </script>
 </body>

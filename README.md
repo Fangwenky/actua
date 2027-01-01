@@ -16,6 +16,47 @@ Actua converges interactive physics experimentation, CAD/mechanism validation, a
 
 ---
 
+## Visual Showcase
+
+Every screenshot, 4-view render, metric RGB-D collage, animation, and standalone HTML replay below was generated directly from the compiled release `actua` binary (`MuJoCo 4.2.0`) and a real Headless Chromium browser connected live to `actua serve` over WebSocket Protocol `0.3.0`.
+
+### Live Web 3D Studio (`Native · linux-x86_64-mj4.2.0`)
+
+| Dark Engineering Viewport (Live `actua serve` + 3rd-Person PiP + 8-DoF Telemetry) | Light Paper Viewport (Live Theme Toggle + Branch Timeline DAG) |
+| :---: | :---: |
+| ![Actua Studio Live Dark](docs/showcase/studio_live_dark.png) | ![Actua Studio Live Light](docs/showcase/studio_live_light.png) |
+
+#### `HUMAN_TAKEOVER` (2px Cyan Frame · 6-DoF Drag-IK Gizmo · Live Depth16 PiP · `< 300`-Token `Intervention Diff`)
+
+![Actua Studio Human Takeover & 6-DoF Drag-IK](docs/showcase/studio_takeover_ik.png)
+
+### Real Physics Animations & Metric RGB-D Sensors
+
+| Scenario A — Inclined Ramp Slider Collision (`actua run --render`) | Scenario C — 6-DoF Arm Motion, Takeover & 200 ms Handoff (`actua export --simulate-handoff`) |
+| :---: | :---: |
+| ![Scenario A Ramp Motion](docs/showcase/scenario_a_motion.gif) | ![Scenario C Grasp & Takeover](docs/showcase/scenario_c_grasp.gif) |
+
+| Scenario C — Real Dual Metric RGB-D (`cam_front` + `cam_wrist` RGB8 & Depth16 Turbo) |
+| :---: |
+| ![Scenario C Metric RGB-D Collage](docs/showcase/scenario_c_rgbd_collage.png) |
+
+### Official Benchmark Scenarios — 4-View Renders (`ISO / TOP / FRONT / SIDE`)
+
+| Scenario A · Ramp Slider (`scenario_a_ramp.actua`) | Scenario B · Concave STL L-Bracket (`scenario_b_drop.actua`) | Scenario C · 6-DoF Arm + Mug (`scenario_c_grasp.actua`) |
+| :---: | :---: | :---: |
+| ![Scenario A 4-View](docs/showcase/scenario_a_4view.png) | ![Scenario B 4-View](docs/showcase/scenario_b_4view.png) | ![Scenario C 4-View](docs/showcase/scenario_c_4view.png) |
+
+### Interactive Standalone HTML Replay & Live Browser E2E
+
+- **Zero-Dependency Standalone Replay Viewer**: Open [`docs/showcase/demo_standalone_viewer.html`](docs/showcase/demo_standalone_viewer.html) locally in any browser (exported directly from Web Studio while connected to `Native · linux-x86_64-mj4.2.0`) to orbit the 3D scene, scrub playback, toggle Dark/Light theme, and compare `Main Baseline` vs. forked branch with Ghost overlay—zero servers or external assets required.
+- **Reproducible Real-Browser E2E (`apps/studio/e2e/live-studio.mjs`)**: Spawns native `actua serve` + Vite preview and verifies live WS `0.3.0` authority (`Native · <platform_tag>`), WebGL 3D rendering, PiP RGB/Depth switching, branch fork, parameter commit, `HUMAN_TAKEOVER` + 6-DoF Drag-IK + live `HumanDiffReady`, and standalone HTML export in real Headless Chromium:
+  ```bash
+  cargo build --release -p actua-cli
+  cd apps/studio && npm ci && npm run build && npm run e2e:live
+  ```
+
+---
+
 ## One Engine, Three Unified Pillars
 
 | Pillar | Workflow | Shipped Capabilities (`v0.1.0`) |
@@ -115,7 +156,7 @@ Add Actua to **Claude Code**, **Cursor**, or **Codex** MCP settings:
   "mcpServers": {
     "actua": {
       "command": "/absolute/path/to/actua/target/release/actua",
-      "args": ["mcp", "--root", "."]
+      "args": ["mcp", "--root", "/absolute/path/to/actua"]
     }
   }
 }

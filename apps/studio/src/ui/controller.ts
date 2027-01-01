@@ -15,6 +15,14 @@ import {
   clampHandoffBlendMs,
   mapControlStateToVisualCue,
 } from '../protocol/types';
+import {
+  adaptNativePoseFrame,
+  inferSceneFromServerHello,
+  mapStudioDragIkToNative,
+  mapStudioEntityToNative,
+  mapStudioParamToNativePayload,
+  studioPosToMujoco,
+} from '../protocol/liveAdapter';
 import { ActuaWsClient, WsClientSnapshot, WsConnectionStatus } from '../protocol/wsClient';
 import { OfflineReplayEngine } from '../sim/replayEngine';
 import { SCENE_LIST, getSceneById, getSceneForMode } from '../sim/scenes';
@@ -148,6 +156,9 @@ export class StudioController {
   private takeoverElapsedS = 0;
   private hoverSparkTimeS: number | null = null;
   private livePoseFrame: PoseFrameMsg | null = null;
+  private liveZOffsetM = 0;
+  private liveSimStep = 0;
+  private liveFrameHistory: SimFrame[] = [];
   private dragIk = new DragIkController();
   private handoffBlendMs = DEFAULT_HANDOFF_BLEND_MS;
   private wasTakeoverHandoffPending = false;
@@ -585,7 +596,7 @@ export class StudioController {
           <span>Authority</span>
           <span class="mono" id="wsAuthorityText">preview · browser</span>
         </div>
-        <input class="ws-input" id="wsUrlInput" type="text" value="ws://127.0.0.1:7310/ws/studio" aria-label="WebSocket URL" />
+        <input class="ws-input" id="wsUrlInput" type="text" value="${escapeHtml(this.wsClient.getSnapshot().url)}" aria-label="WebSocket URL" />
         <div class="ws-actions">
           <button class="btn-accent" style="flex:1;justify-content:center;" id="btnWsConnect">Connect Live WS</button>
           <button class="btn-subtle" style="flex:1;justify-content:center;" id="btnWsOffline">Offline Demo</button>
@@ -685,11 +696,19 @@ export class StudioController {
           if (!canExecuteWriteAction(this.viewMode)) return;
           const spec = this.currentScene.params.find((p) => p.key === key);
           const br = this.dagStore.commitParamChange(key, fromVal, toVal);
+          const nativeParam = mapStudioParamToNativePayload(
+            key,
+            fromVal,
+            toVal,
+            this.currentScene.id,
+            this.currentScene.primaryDynamicEntity
+          );
           this.wsClient.sendIntervention({
             action: 'set_param',
             branch: br.id,
-            at_step: this.dagStore.getCurrentStep(),
-            payload: { key, from: fromVal, to: toVal },
+            at_step: this.wsClient.isLiveConnected() ? this.liveSimStep : this.dagStore.getCurrentStep(),
+            entity: nativeParam.entity,
+            payload: nativeParam.payload,
           });
           const precision = spec?.precision ?? 2;
           this.showToast(`Param ${key} = ${toVal.toFixed(precision)} · Committed ◆ on ${br.name}`);
@@ -697,11 +716,19 @@ export class StudioController {
         onReset: (key, curVal, defaultVal) => {
           if (!canExecuteWriteAction(this.viewMode)) return;
           const br = this.dagStore.commitParamChange(key, curVal, defaultVal);
+          const nativeParam = mapStudioParamToNativePayload(
+            key,
+            curVal,
+            defaultVal,
+            this.currentScene.id,
+            this.currentScene.primaryDynamicEntity
+          );
           this.wsClient.sendIntervention({
             action: 'set_param',
             branch: br.id,
-            at_step: this.dagStore.getCurrentStep(),
-            payload: { key, value: defaultVal },
+            at_step: this.wsClient.isLiveConnected() ? this.liveSimStep : this.dagStore.getCurrentStep(),
+            entity: nativeParam.entity,
+            payload: nativeParam.payload,
           });
           this.showToast(`Reset ${key} to baseline ${defaultVal}`);
         },
@@ -723,14 +750,17 @@ export class StudioController {
         const isRelease = Boolean(meta?.released);
         // P1-2: Always allow spring release frames to reach WS so backend never stays stuck in drag state
         if (!isRelease && !canExecuteWriteAction(this.viewMode)) return;
+        const nativeEnt = mapStudioEntityToNative(entityId, this.currentScene.id);
+        const nativeTarget = studioPosToMujoco(targetPos, this.liveZOffsetM);
+        const nativeDelta: Vec3 = [deltaPos[0], -deltaPos[2], deltaPos[1]];
         this.wsClient.sendIntervention({
           action: 'drag_perturb',
           branch: this.dagStore.getActiveBranch().id,
-          at_step: this.dagStore.getCurrentStep(),
-          entity: entityId,
+          at_step: this.wsClient.isLiveConnected() ? this.liveSimStep : this.dagStore.getCurrentStep(),
+          entity: nativeEnt,
           payload: {
-            target_pos: targetPos,
-            delta_pos: deltaPos,
+            target_pos: nativeTarget,
+            delta_pos: nativeDelta,
             streaming: meta?.streaming ?? true,
             released: isRelease,
           },
@@ -747,12 +777,14 @@ export class StudioController {
           description: `Virtual spring-damper perturbation committed to branch.`,
         });
         if (!alreadyReleased) {
+          const nativeEnt = mapStudioEntityToNative(entityId, this.currentScene.id);
+          const nativeDelta: Vec3 = [deltaPos[0], -deltaPos[2], deltaPos[1]];
           this.wsClient.sendIntervention({
             action: 'drag_perturb',
             branch: branch.id,
-            at_step: this.dagStore.getCurrentStep(),
-            entity: entityId,
-            payload: { delta_pos: deltaPos, streaming: false, released: true },
+            at_step: this.wsClient.isLiveConnected() ? this.liveSimStep : this.dagStore.getCurrentStep(),
+            entity: nativeEnt,
+            payload: { delta_pos: nativeDelta, streaming: false, released: true },
           });
         }
         this.diffSentConfirmed = false;
@@ -769,12 +801,14 @@ export class StudioController {
           description: `Step-aligned impulse vector (${impulseNs.map((v) => v.toFixed(2)).join(', ')}) N·s.`,
           category: 'force',
         });
+        const nativeEnt = mapStudioEntityToNative(entityId, this.currentScene.id);
+        const nativeImpulse: Vec3 = [impulseNs[0], -impulseNs[2], impulseNs[1]];
         this.wsClient.sendIntervention({
           action: 'apply_impulse',
           branch: branch.id,
-          at_step: this.dagStore.getCurrentStep(),
-          entity: entityId,
-          payload: { impulse_ns: impulseNs },
+          at_step: this.wsClient.isLiveConnected() ? this.liveSimStep : this.dagStore.getCurrentStep(),
+          entity: nativeEnt,
+          payload: { impulse_ns: nativeImpulse },
         });
         this.diffSentConfirmed = false;
         this.showToast(`⚡ Applied impulse J=${mag} N·s on ${entityId}`, '--sem-force');
@@ -855,6 +889,20 @@ export class StudioController {
       },
       onPoseFrame: (frame) => {
         this.livePoseFrame = frame;
+        this.liveSimStep = frame.sim_step;
+        const adapted = adaptNativePoseFrame(
+          frame,
+          this.currentScene.id,
+          this.wsClient.getLatestJointTelemetry()
+        );
+        this.liveZOffsetM = adapted.zOffsetM;
+        const prev = this.liveFrameHistory[this.liveFrameHistory.length - 1];
+        if (!prev || prev.step !== adapted.simFrame.step) {
+          this.liveFrameHistory.push(adapted.simFrame);
+          if (this.liveFrameHistory.length > 240) {
+            this.liveFrameHistory.shift();
+          }
+        }
         if (Number.isFinite(frame.sim_time_ns)) {
           this.dagStore.setCurrentTime(frame.sim_time_ns / 1e9);
         }
@@ -899,6 +947,16 @@ export class StudioController {
             '--sem-agent'
           );
         } else if (msg.type === 'session_hello') {
+          const inferredScene = inferSceneFromServerHello(msg.scene_id, msg.scene_name);
+          if (inferredScene && inferredScene !== this.currentScene.id) {
+            this.switchScene(inferredScene, true);
+          }
+          if (Number.isFinite(msg.dt_ns) && msg.dt_ns > 0) {
+            this.dagStore.syncTiming(msg.dt_ns / 1e9, msg.duration_s);
+          }
+          // actua-server starts paused; align Play/Pause button so first Play starts streaming.
+          this.playing = false;
+          this.syncPlayButtons();
           const snap = this.wsClient.getSnapshot();
           this.showToast(
             `Connected to actua-server (${formatProvenanceLabel(snap.authority, snap.platformTag)})`,
@@ -951,6 +1009,9 @@ export class StudioController {
     this.liveHumanDiff = null;
     this.latestExportResult = null;
     this.livePoseFrame = null;
+    this.liveZOffsetM = 0;
+    this.liveSimStep = 0;
+    this.liveFrameHistory = [];
     this.diffSentConfirmed = false;
     this.pipController.clearDecodedFrames();
     this.renderEventsAndDiff();
@@ -974,7 +1035,10 @@ export class StudioController {
 
   private handleDragIkTarget(cmd: DragIkTargetCmd): void {
     if (!canExecuteWriteAction(this.viewMode)) return;
-    this.wsClient.sendDragIkTarget(cmd);
+    const wireCmd = this.wsClient.isLiveConnected()
+      ? mapStudioDragIkToNative(cmd, this.currentScene.id, this.liveZOffsetM)
+      : cmd;
+    this.wsClient.sendDragIkTarget(wireCmd);
     const gripPct = Math.round(cmd.gripper_open * 100);
     const srcLabel = cmd.source === 'mouse_gizmo' ? 'GIZMO' : cmd.source === 'gamepad' ? 'GAMEPAD' : 'KB';
     this.q('#takeoverIkHint').textContent = `WASDQE · Space Grip: ${gripPct}% · ${srcLabel}`;
@@ -1113,9 +1177,9 @@ export class StudioController {
       this.wsClient.sendIntervention({
         action: 'takeover_start',
         branch: this.dagStore.getActiveBranch().id,
-        at_step: this.dagStore.getCurrentStep(),
+        at_step: this.wsClient.isLiveConnected() ? this.liveSimStep : this.dagStore.getCurrentStep(),
         actor: 'human:teleop_ik',
-        entity: 'robot_arm',
+        entity: mapStudioEntityToNative('robot_arm', this.currentScene.id),
       });
       btnPip.classList.add('active');
       btnPip.textContent = 'Hand Back';
@@ -1150,9 +1214,9 @@ export class StudioController {
       this.wsClient.sendIntervention({
         action: 'takeover_handoff',
         branch: branch.id,
-        at_step: this.dagStore.getCurrentStep(),
+        at_step: this.wsClient.isLiveConnected() ? this.liveSimStep : this.dagStore.getCurrentStep(),
         actor: 'human:teleop_ik',
-        entity: 'robot_arm',
+        entity: mapStudioEntityToNative('robot_arm', this.currentScene.id),
         payload: { blend_duration_ms: blendMs, reset_action_chunk: true },
       });
 
@@ -1215,7 +1279,10 @@ export class StudioController {
     const dag = this.dagStore.getState();
     const activeBranch = this.dagStore.getActiveBranch();
     const baseBranch = this.dagStore.getBaselineBranch();
-    const activeFrames = this.replayEngine.getTrajectory(this.currentScene, activeBranch, dag.branches);
+    const activeFrames =
+      this.wsClient.isLiveConnected() && this.liveFrameHistory.length >= 2
+        ? this.liveFrameHistory.slice()
+        : this.replayEngine.getTrajectory(this.currentScene, activeBranch, dag.branches);
     const baselineFrames = this.replayEngine.getTrajectory(this.currentScene, baseBranch, dag.branches);
     const diff = this.replayEngine.computeBranchDiff(this.currentScene, activeBranch, baseBranch, dag.branches);
     const snap = this.wsClient.getSnapshot();
@@ -1429,21 +1496,35 @@ export class StudioController {
     this.q('#btnStepBack').addEventListener('click', () => {
       this.playing = false;
       this.syncPlayButtons();
-      this.dagStore.stepBy(-4);
-      this.syncClockReadouts();
-      this.wsClient.sendPlayback('step_back', this.dagStore.getActiveBranch().id, {
-        step: this.dagStore.getCurrentStep(),
-      });
+      if (this.wsClient.isLiveConnected()) {
+        const targetStep = Math.max(0, this.liveSimStep - 10);
+        this.wsClient.sendPlayback('step_back', this.dagStore.getActiveBranch().id, {
+          step: targetStep,
+        });
+      } else {
+        this.dagStore.stepBy(-4);
+        this.syncClockReadouts();
+        this.wsClient.sendPlayback('step_back', this.dagStore.getActiveBranch().id, {
+          step: this.dagStore.getCurrentStep(),
+        });
+      }
     });
 
     this.q('#btnStepFwd').addEventListener('click', () => {
       this.playing = false;
       this.syncPlayButtons();
-      this.dagStore.stepBy(4);
-      this.syncClockReadouts();
-      this.wsClient.sendPlayback('step_forward', this.dagStore.getActiveBranch().id, {
-        step: this.dagStore.getCurrentStep(),
-      });
+      if (this.wsClient.isLiveConnected()) {
+        // actua-server treats `step` on step_forward as the number of physics steps to advance.
+        this.wsClient.sendPlayback('step_forward', this.dagStore.getActiveBranch().id, {
+          step: 10,
+        });
+      } else {
+        this.dagStore.stepBy(4);
+        this.syncClockReadouts();
+        this.wsClient.sendPlayback('step_forward', this.dagStore.getActiveBranch().id, {
+          step: this.dagStore.getCurrentStep(),
+        });
+      }
     });
 
     this.q<HTMLSelectElement>('#speedSelect').addEventListener('change', (e) => {
@@ -2093,14 +2174,13 @@ export class StudioController {
 
   private getCurrentActiveFrame(): SimFrame {
     if (this.wsClient.isLiveConnected() && this.livePoseFrame) {
-      return {
-        step: this.livePoseFrame.sim_step,
-        t_s: this.livePoseFrame.sim_time_ns / 1e9,
-        bodies: this.livePoseFrame.bodies,
-        contacts: this.livePoseFrame.contacts,
-        telemetry: this.livePoseFrame.telemetry,
-        goals: this.livePoseFrame.goals ?? {},
-      };
+      const adapted = adaptNativePoseFrame(
+        this.livePoseFrame,
+        this.currentScene.id,
+        this.wsClient.getLatestJointTelemetry()
+      );
+      this.liveZOffsetM = adapted.zOffsetM;
+      return adapted.simFrame;
     }
     const dag = this.dagStore.getState();
     return this.replayEngine.sampleAt(
