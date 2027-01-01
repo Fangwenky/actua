@@ -30,31 +30,25 @@ export function computeResponsiveWorkspaceLayout(
   const h = Math.max(320, Math.floor(windowHeight));
   const topbarHeightPx = 40;
 
-  let leftWidthPx = 252;
-  let rightWidthPx = 292;
+  let leftWidthPx = 244;
+  let rightWidthPx = 288;
   let timelineHeightPx = 128;
   let defaultLeftCollapsed = false;
   let defaultRightCollapsed = false;
 
-  if (w <= 1120) {
+  if (w <= 1280) {
     leftWidthPx = 220;
-    rightWidthPx = 248;
-    timelineHeightPx = 118;
+    rightWidthPx = 264;
+    timelineHeightPx = 116;
     defaultLeftCollapsed = true;
     defaultRightCollapsed = true;
-  } else if (w <= 1440) {
-    leftWidthPx = 224;
-    rightWidthPx = 264;
-    timelineHeightPx = 132;
-    if (mode === 'C') {
-      // Mode C prioritizes the right rail (Joint & Grasp Telemetry + Sparklines)
-      // while collapsing the secondary left rail so viewport area stays strictly >= 60%.
-      defaultLeftCollapsed = true;
-      defaultRightCollapsed = false;
-    } else {
-      defaultLeftCollapsed = false;
-      defaultRightCollapsed = true; // Secondary rail collapsed by default so 1440x900 viewport >= 60%
-    }
+  } else if (w <= 1600) {
+    leftWidthPx = 232;
+    rightWidthPx = 280;
+    timelineHeightPx = 124;
+    // Collapse left Scene Tree by default at <=1600px while keeping right 3-Tab rail open (>=65% viewport!)
+    defaultLeftCollapsed = true;
+    defaultRightCollapsed = false;
   }
 
   const effectiveLeft = defaultLeftCollapsed ? 0 : leftWidthPx;

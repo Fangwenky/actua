@@ -19,10 +19,13 @@ import {
   Quat,
   RigidBodyPose,
   STUDIO_PROTOCOL_VERSION,
+  SceneGraphInvalidatedMsg,
   ServerToClientMessage,
   Vec3,
   buildDragIkTargetCmd,
   buildExportDatasetCmd,
+  buildResetHomeCmd,
+  buildSetJointTargetsCmd,
   decodeServerMessage,
   encodeClientMessage,
   makeCameraPipChannelKey,
@@ -58,6 +61,13 @@ export interface WsClientSnapshot {
   handoff: HandoffState;
 }
 
+export interface SceneGraphMeta {
+  url: string;
+  hash: string;
+  coordinateFrame: 'mujoco_z_up';
+  dofCount?: number;
+}
+
 export interface WsClientListeners {
   onStatusChange?: (snapshot: WsClientSnapshot) => void;
   onMessage?: (msg: ServerToClientMessage) => void;
@@ -67,6 +77,8 @@ export interface WsClientListeners {
   onPolicyStatus?: (status: PolicyStatusMsg) => void;
   onHumanDiffReady?: (diff: HumanDiffReadyMsg) => void;
   onExportResult?: (result: ExportResultMsg) => void;
+  onSceneGraphInvalidated?: (msg: SceneGraphInvalidatedMsg) => void;
+  onSceneGraphRequired?: (meta: { url: string; hash: string; reason: string }) => void;
 }
 
 export interface ActuaWsClientOptions {
@@ -130,6 +142,8 @@ export class ActuaWsClient {
   private latestPolicyStatus: PolicyStatusMsg | null = null;
   private latestHumanDiff: HumanDiffReadyMsg | null = null;
   private latestExportResult: ExportResultMsg | null = null;
+  private latestSceneGraphMeta: SceneGraphMeta | null = null;
+  private loadedSceneGraphHash: string | null = null;
   private listeners: WsClientListeners = {};
   private wsFactory: WebSocketFactory;
   private now: () => number;
@@ -198,12 +212,22 @@ export class ActuaWsClient {
     return this.latestExportResult;
   }
 
+  getLatestSceneGraphMeta(): SceneGraphMeta | null {
+    return this.latestSceneGraphMeta;
+  }
+
+  setLoadedSceneGraphHash(hash: string | null): void {
+    this.loadedSceneGraphHash = hash;
+  }
+
   private clearLiveEmbodiedState(): void {
     this.latestCameraPipFrames.clear();
     this.latestJointTelemetry = null;
     this.latestPolicyStatus = null;
     this.latestHumanDiff = null;
     this.latestExportResult = null;
+    this.latestSceneGraphMeta = null;
+    this.loadedSceneGraphHash = null;
   }
 
   getSnapshot(): WsClientSnapshot {
@@ -397,6 +421,31 @@ export class ActuaWsClient {
     return this.send(cmd);
   }
 
+  /**
+   * Sends a validated WS 0.4.0 `set_joint_targets` command for N-DoF joint sliders.
+   */
+  sendSetJointTargets(params: {
+    targets: Record<string, number>;
+    branch_id?: string;
+  }): boolean {
+    const cmd = buildSetJointTargetsCmd(params);
+    if (!cmd) return false;
+    return this.send(cmd);
+  }
+
+  /**
+   * Sends a validated WS 0.4.0 `reset_home` command (`Home Pose` or `Zero`).
+   */
+  sendResetHome(params: {
+    keyframe?: string;
+    zero?: boolean;
+    branch_id?: string;
+  } = {}): boolean {
+    const cmd = buildResetHomeCmd(params);
+    if (!cmd) return false;
+    return this.send(cmd);
+  }
+
   private checkHandoffCompletion(): HandoffState {
     const state = this.handoff.getState(this.now());
     if (this.wasHandoffActive && !state.active) {
@@ -462,6 +511,7 @@ export class ActuaWsClient {
           supports_human_perturb: true,
           supports_drag_ik: true,
           supports_dataset_export: true,
+          supports_scene_graph: true,
         },
       });
     };
@@ -527,6 +577,21 @@ export class ActuaWsClient {
           this.controlState = msg.control_state;
         }
         this.emitStatus();
+        if (msg.scene_graph_url && msg.scene_graph_hash) {
+          this.latestSceneGraphMeta = {
+            url: msg.scene_graph_url,
+            hash: msg.scene_graph_hash,
+            coordinateFrame: msg.coordinate_frame ?? 'mujoco_z_up',
+            dofCount: msg.dof_count,
+          };
+          if (msg.scene_graph_hash !== this.loadedSceneGraphHash) {
+            this.listeners.onSceneGraphRequired?.({
+              url: msg.scene_graph_url,
+              hash: msg.scene_graph_hash,
+              reason: 'session_hello',
+            });
+          }
+        }
         break;
       }
       case 'authority_handoff': {
@@ -592,6 +657,26 @@ export class ActuaWsClient {
 
         const blendedBodies = this.blendBodies(msg.bodies);
         this.latestBodies = blendedBodies;
+
+        if (
+          msg.scene_graph_hash &&
+          this.loadedSceneGraphHash !== null &&
+          msg.scene_graph_hash !== this.loadedSceneGraphHash
+        ) {
+          const fallbackUrl = this.latestSceneGraphMeta?.url ?? '/api/scene-graph';
+          this.latestSceneGraphMeta = {
+            url: fallbackUrl,
+            hash: msg.scene_graph_hash,
+            coordinateFrame: 'mujoco_z_up',
+            dofCount: this.latestSceneGraphMeta?.dofCount,
+          };
+          this.listeners.onSceneGraphRequired?.({
+            url: fallbackUrl,
+            hash: msg.scene_graph_hash,
+            reason: 'hash_mismatch',
+          });
+        }
+
         this.listeners.onPoseFrame?.({
           ...msg,
           authority: this.authority,
@@ -634,6 +719,21 @@ export class ActuaWsClient {
       case 'export_result': {
         this.latestExportResult = msg;
         this.listeners.onExportResult?.(msg);
+        break;
+      }
+      case 'scene_graph_invalidated': {
+        this.latestSceneGraphMeta = {
+          url: msg.scene_graph_url,
+          hash: msg.scene_graph_hash,
+          coordinateFrame: 'mujoco_z_up',
+          dofCount: this.latestSceneGraphMeta?.dofCount,
+        };
+        this.listeners.onSceneGraphInvalidated?.(msg);
+        this.listeners.onSceneGraphRequired?.({
+          url: msg.scene_graph_url,
+          hash: msg.scene_graph_hash,
+          reason: msg.reason,
+        });
         break;
       }
       default:

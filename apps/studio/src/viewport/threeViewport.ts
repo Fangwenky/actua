@@ -1,11 +1,27 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { Quat, RigidBodyPose, Vec3 } from '../protocol/types';
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import { Quat, RigidBodyPose, SceneGraphPayload, SitePoseCompact, Vec3 } from '../protocol/types';
 import { EntityShapeKind, SceneDefinition, SceneEntitySpec, SimFrame } from '../sim/types';
 import { readCssToken } from '../ui/theme';
+import { CompassAxisId } from './orientationCompass';
+import { SceneGraphRenderer, SceneGraphVisibilityFlags } from './sceneGraphRenderer';
 
 export type ViewportTool = 'select' | 'push' | 'force' | 'obstacle' | 'probe';
-export type CameraPreset = 'persp' | 'top' | 'front';
+export type CameraPreset = 'persp' | 'iso' | 'top' | 'front' | 'side' | CompassAxisId;
+
+export const STUDIO_CAMERA_FOV_DEG = 36;
+export const PBR_EXPOSURE_DARK = 1.08;
+export const PBR_EXPOSURE_LIGHT = 1.02;
+export const PBR_ENV_INTENSITY_DARK = 0.78;
+export const PBR_ENV_INTENSITY_LIGHT = 0.95;
+
+export function smoothstep(edge0: number, edge1: number, x: number): number {
+  const denom = edge1 - edge0;
+  if (Math.abs(denom) < 1e-8) return x < edge0 ? 0 : 1;
+  const t = Math.max(0, Math.min(1, (x - edge0) / denom));
+  return t * t * (3 - 2 * t);
+}
 
 export interface PhysicsOverlayFlags {
   com: boolean;
@@ -338,15 +354,25 @@ export class ThreeViewport {
   private callbacks: ViewportCallbacks;
 
   private renderer: THREE.WebGLRenderer | null = null;
+  private envRT: THREE.WebGLRenderTarget | null = null;
   private scene = new THREE.Scene();
   private camera: THREE.PerspectiveCamera;
   private controls: OrbitControls | null = null;
   private pointerAbort = new AbortController();
 
-  private ambientLight: THREE.AmbientLight;
+  // 3-Point Studio Lighting Rig + Hemisphere Sky/Ground Bounce (SimDesigner §1.3)
+  private hemiLight: THREE.HemisphereLight;
   private keyLight: THREE.DirectionalLight;
+  private fillLight: THREE.DirectionalLight;
   private rimLight: THREE.DirectionalLight;
 
+  // Single MuJoCo Z-up -> Three.js Y-up coordinate root (SimArchitect §1.6)
+  public readonly sceneRoot = new THREE.Group();
+  public readonly sceneGraphRenderer = new SceneGraphRenderer();
+  private sceneGraphActive = false;
+
+  private shadowCatcherMesh: THREE.Mesh | null = null;
+  private shadowCatcherMat: THREE.ShadowMaterial | null = null;
   private gridGroup = new THREE.Group();
   private axesGroup = new THREE.Group();
   private entityGroup = new THREE.Group();
@@ -357,6 +383,16 @@ export class ThreeViewport {
   private dragIkGroup = new THREE.Group();
   private shadowPolicyGroup = new THREE.Group();
   private interactionGroup = new THREE.Group();
+
+  // Camera smooth transition (280ms cubic ease)
+  private cameraAnim: {
+    startMs: number;
+    durationMs: number;
+    fromPos: THREE.Vector3;
+    toPos: THREE.Vector3;
+    fromTarget: THREE.Vector3;
+    toTarget: THREE.Vector3;
+  } | null = null;
 
   private entities = new Map<string, EntityMeshRecord>();
   private currentScene: SceneDefinition | null = null;
@@ -373,9 +409,10 @@ export class ThreeViewport {
     ghost: true,
   };
 
-  // Instance-owned non-shared arrow geometries & reusable pool
+  // Instance-owned non-shared slenderized arrow & contact-disc geometries
   private readonly arrowShaftGeo: THREE.CylinderGeometry;
   private readonly arrowHeadGeo: THREE.ConeGeometry;
+  private readonly contactDiscGeo: THREE.CircleGeometry;
   private arrowPool: PooledArrow[] = [];
   private activeArrowCount = 0;
 
@@ -440,24 +477,62 @@ export class ThreeViewport {
     this.impulseHudEl = impulseHudEl;
     this.callbacks = callbacks;
 
-    this.arrowShaftGeo = new THREE.CylinderGeometry(0.007, 0.007, 1, 8);
+    // Slenderized contact force vector arrow (SimDesigner §1.6: shaft 0.0038, cone 0.011, disc 0.014)
+    this.arrowShaftGeo = new THREE.CylinderGeometry(0.0038, 0.0038, 1, 10);
     this.arrowShaftGeo.translate(0, 0.5, 0);
-    this.arrowHeadGeo = new THREE.ConeGeometry(0.022, 1, 12);
+    this.arrowHeadGeo = new THREE.ConeGeometry(0.011, 1, 12);
     this.arrowHeadGeo.translate(0, 0.5, 0);
+    this.contactDiscGeo = new THREE.CircleGeometry(0.014, 18);
+    this.contactDiscGeo.rotateX(-Math.PI / 2);
 
     const w = Math.max(300, host.clientWidth);
     const h = Math.max(240, host.clientHeight);
-    this.camera = new THREE.PerspectiveCamera(42, w / h, 0.05, 45);
-    this.camera.position.set(1.65, 1.18, 1.85);
+    this.camera = new THREE.PerspectiveCamera(STUDIO_CAMERA_FOV_DEG, w / h, 0.04, 45);
+    this.camera.position.set(1.35, 0.92, 1.48);
 
-    this.ambientLight = new THREE.AmbientLight(0xffffff, 0.72);
-    this.keyLight = new THREE.DirectionalLight(0xffffff, 1.05);
-    this.keyLight.position.set(3.2, 5.4, 3.0);
-    this.rimLight = new THREE.DirectionalLight(0x88b4ff, 0.45);
-    this.rimLight.position.set(-3.0, 2.5, -2.5);
+    const isLight = typeof document !== 'undefined' && document.documentElement.dataset.theme === 'light';
 
-    this.scene.add(this.ambientLight, this.keyLight, this.rimLight);
+    // 3-Point Studio Lighting Rig + Hemisphere Sky/Ground Bounce (SimDesigner §1.3)
+    this.hemiLight = new THREE.HemisphereLight(
+      0xdce6f5,
+      isLight ? 0xcbd5e1 : 0x1a202c,
+      isLight ? 0.52 : 0.36
+    );
+    this.hemiLight.position.set(0, 1, 0);
+
+    this.keyLight = new THREE.DirectionalLight(0xfff8ee, isLight ? 1.65 : 1.85);
+    this.keyLight.position.set(2.6, 4.8, 2.4);
+    this.keyLight.castShadow = true;
+    this.keyLight.shadow.mapSize.set(2048, 2048);
+    this.keyLight.shadow.bias = -0.00035;
+    this.keyLight.shadow.normalBias = 0.018;
+    this.keyLight.shadow.radius = 2.6;
+    this.keyLight.shadow.camera.near = 0.5;
+    this.keyLight.shadow.camera.far = 16;
+    this.keyLight.shadow.camera.left = -1.6;
+    this.keyLight.shadow.camera.right = 1.6;
+    this.keyLight.shadow.camera.top = 1.6;
+    this.keyLight.shadow.camera.bottom = -1.6;
+
+    this.fillLight = new THREE.DirectionalLight(0xd6e6ff, isLight ? 0.72 : 0.55);
+    this.fillLight.position.set(-3.2, 2.6, 1.8);
+    this.fillLight.castShadow = false;
+
+    this.rimLight = new THREE.DirectionalLight(
+      isLight ? 0xe2eeff : 0x9cc4ff,
+      isLight ? 0.45 : 0.80
+    );
+    this.rimLight.position.set(-1.6, 2.8, -3.4);
+    this.rimLight.castShadow = false;
+
+    // Single MuJoCo Z-up -> Three.js Y-up root transform (SimArchitect §1.6)
+    this.sceneRoot.name = 'MuJoCoSceneRoot';
+    this.sceneRoot.rotation.x = -Math.PI / 2;
+    this.sceneRoot.add(this.sceneGraphRenderer.root);
+
+    this.scene.add(this.hemiLight, this.keyLight, this.keyLight.target, this.fillLight, this.rimLight);
     this.scene.add(
+      this.sceneRoot,
       this.gridGroup,
       this.axesGroup,
       this.entityGroup,
@@ -470,6 +545,7 @@ export class ThreeViewport {
       this.interactionGroup
     );
 
+    this.initShadowCatcherPlane(isLight);
     this.initRenderer(w, h);
     this.buildFadingMetricGrid();
     this.buildAxes();
@@ -477,6 +553,22 @@ export class ThreeViewport {
     this.initDragIkGizmo();
     this.initShadowPolicyPreview();
     this.bindResize();
+  }
+
+  private initShadowCatcherPlane(isLight: boolean): void {
+    const planeGeo = new THREE.PlaneGeometry(18, 18);
+    planeGeo.rotateX(-Math.PI / 2);
+    this.shadowCatcherMat = new THREE.ShadowMaterial({
+      color: isLight ? 0x0f172a : 0x000000,
+      opacity: isLight ? 0.22 : 0.44,
+      depthWrite: false,
+    });
+    this.shadowCatcherMesh = new THREE.Mesh(planeGeo, this.shadowCatcherMat);
+    this.shadowCatcherMesh.name = 'StudioShadowCatcher';
+    this.shadowCatcherMesh.receiveShadow = true;
+    this.shadowCatcherMesh.renderOrder = -2;
+    this.shadowCatcherMesh.position.y = 0.0001;
+    this.scene.add(this.shadowCatcherMesh);
   }
 
   private createArrowMesh(hexColor: string): PooledArrow {
@@ -528,6 +620,7 @@ export class ThreeViewport {
 
   private initRenderer(w: number, h: number): void {
     try {
+      const isLight = typeof document !== 'undefined' && document.documentElement.dataset.theme === 'light';
       const renderer = new THREE.WebGLRenderer({
         antialias: true,
         alpha: true,
@@ -536,7 +629,21 @@ export class ThreeViewport {
       renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
       renderer.setSize(w, h, false);
       renderer.outputColorSpace = THREE.SRGBColorSpace;
-      this.host.innerHTML = '';
+      renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      renderer.toneMappingExposure = isLight ? PBR_EXPOSURE_LIGHT : PBR_EXPOSURE_DARK;
+      renderer.shadowMap.enabled = true;
+      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+      // Zero-texture procedural studio IBL (SimDesigner §1.2)
+      const pmremGenerator = new THREE.PMREMGenerator(renderer);
+      const roomEnv = new RoomEnvironment();
+      this.envRT = pmremGenerator.fromScene(roomEnv, 0.04);
+      this.scene.environment = this.envRT.texture;
+      this.scene.environmentIntensity = isLight ? PBR_ENV_INTENSITY_LIGHT : PBR_ENV_INTENSITY_DARK;
+      roomEnv.dispose();
+      pmremGenerator.dispose();
+
+      this.host.textContent = '';
       this.host.appendChild(renderer.domElement);
       this.renderer = renderer;
       this.webglReady = true;
@@ -544,8 +651,8 @@ export class ThreeViewport {
       const controls = new OrbitControls(this.camera, renderer.domElement);
       controls.enableDamping = true;
       controls.dampingFactor = 0.08;
-      controls.minDistance = 0.6;
-      controls.maxDistance = 8.0;
+      controls.minDistance = 0.25;
+      controls.maxDistance = 12.0;
       controls.maxPolarAngle = Math.PI * 0.495;
       controls.target.set(0, 0.24, 0);
       controls.update();
@@ -554,8 +661,12 @@ export class ThreeViewport {
       this.bindPointerEvents(renderer.domElement);
     } catch {
       this.webglReady = false;
-      this.host.innerHTML =
-        '<div class="webgl-fallback">WebGL context unavailable in this environment · Telemetry &amp; Timeline remain active.</div>';
+      this.host.textContent = '';
+      const fallback = document.createElement('div');
+      fallback.className = 'webgl-fallback';
+      fallback.textContent =
+        'WebGL context unavailable in this environment · Telemetry & Timeline remain active.';
+      this.host.appendChild(fallback);
     }
   }
 
@@ -578,21 +689,24 @@ export class ThreeViewport {
     disposeObject3D(this.gridGroup);
     this.gridGroup.clear();
 
-    const isLight = document.documentElement.dataset.theme === 'light';
+    const isLight = typeof document !== 'undefined' && document.documentElement.dataset.theme === 'light';
     const majorColor = new THREE.Color(isLight ? '#0F172A' : '#FFFFFF');
     const minorColor = new THREE.Color(isLight ? '#334155' : '#94A3B8');
 
-    const extent = 3.0;
+    const extent = 3.2;
     const step = 0.1;
     const halfSteps = Math.round(extent / step);
-    const segments = 24;
+    const segments = 32;
 
     const positions: number[] = [];
     const colors: number[] = [];
 
+    const majorAlpha = isLight ? 0.13 : 0.11;
+    const minorAlpha = isLight ? 0.045 : 0.032;
+
     const pushLine = (x0: number, z0: number, x1: number, z1: number, isMajor: boolean) => {
       const baseColor = isMajor ? majorColor : minorColor;
-      const intensity = isMajor ? (isLight ? 0.22 : 0.20) : isLight ? 0.08 : 0.07;
+      const intensity = isMajor ? majorAlpha : minorAlpha;
 
       for (let s = 0; s < segments; s++) {
         const t0 = s / segments;
@@ -602,12 +716,17 @@ export class ThreeViewport {
         const bx = x0 + (x1 - x0) * t1;
         const bz = z0 + (z1 - z0) * t1;
 
-        const fadeA = Math.max(0, 1 - Math.hypot(ax, az) / (extent * 1.05));
-        const fadeB = Math.max(0, 1 - Math.hypot(bx, bz) / (extent * 1.05));
-        const fA = fadeA * fadeA * intensity;
-        const fB = fadeB * fadeB * intensity;
+        const rA = Math.hypot(ax, az);
+        const rB = Math.hypot(bx, bz);
+        if (rA >= extent && rB >= extent) continue;
 
-        positions.push(ax, 0.001, az, bx, 0.001, bz);
+        // Circular radial smoothstep fade (SimDesigner §1.4: eliminates square black edges!)
+        const fadeA = smoothstep(extent, extent * 0.25, rA);
+        const fadeB = smoothstep(extent, extent * 0.25, rB);
+        const fA = fadeA * intensity;
+        const fB = fadeB * intensity;
+
+        positions.push(ax, 0.0005, az, bx, 0.0005, bz);
         colors.push(
           baseColor.r * fA,
           baseColor.g * fA,
@@ -632,10 +751,13 @@ export class ThreeViewport {
     const mat = new THREE.LineBasicMaterial({
       vertexColors: true,
       transparent: true,
-      opacity: isLight ? 0.65 : 0.78,
+      opacity: 1.0,
+      blending: isLight ? THREE.NormalBlending : THREE.AdditiveBlending,
       depthWrite: false,
     });
-    this.gridGroup.add(new THREE.LineSegments(geo, mat));
+    const gridLines = new THREE.LineSegments(geo, mat);
+    gridLines.renderOrder = -1;
+    this.gridGroup.add(gridLines);
   }
 
   private buildAxes(): void {
@@ -705,57 +827,83 @@ export class ThreeViewport {
     const axisYColor = new THREE.Color(readCssToken('--axis-y', '#3FB950'));
     const axisZColor = new THREE.Color(readCssToken('--axis-z', '#539BF5'));
 
-    // Central 6-DoF IK translation handle
+    // Slenderized 6-DoF IK Gizmo (SimDesigner §1.6: ring r=0.078, tube=0.0032, idle opacity=0.48)
     const coreMat = new THREE.MeshBasicMaterial({
       color: humanColor,
       transparent: true,
-      opacity: 0.72,
-      depthTest: false,
+      opacity: 0.48,
+      depthTest: true,
     });
-    this.dragIkCoreMesh = new THREE.Mesh(new THREE.SphereGeometry(0.032, 18, 18), coreMat);
+    this.dragIkCoreMesh = new THREE.Mesh(new THREE.SphereGeometry(0.020, 18, 18), coreMat);
     this.dragIkCoreMesh.userData.dragIkPart = 'translate_xz';
     this.dragIkGroup.add(this.dragIkCoreMesh);
 
-    // Vertical Y-lift stem handle
+    // Vertical lift stem handle
     this.dragIkLiftHandle = new THREE.Mesh(
-      new THREE.ConeGeometry(0.018, 0.055, 12),
+      new THREE.ConeGeometry(0.012, 0.038, 12),
       new THREE.MeshBasicMaterial({
         color: axisYColor,
         transparent: true,
-        opacity: 0.85,
-        depthTest: false,
+        opacity: 0.56,
+        depthTest: true,
       })
     );
-    this.dragIkLiftHandle.position.set(0, 0.115, 0);
+    this.dragIkLiftHandle.position.set(0, 0.095, 0);
     this.dragIkLiftHandle.userData.dragIkPart = 'translate_y';
     this.dragIkGroup.add(this.dragIkLiftHandle);
 
-    // 3 orthogonal rotation / orientation rings (X, Y, Z)
-    const ringGeoX = new THREE.TorusGeometry(0.095, 0.0055, 10, 36);
+    // 3 slender orthogonal rotation rings (radius 0.078, tube 0.0032)
+    const ringGeoX = new THREE.TorusGeometry(0.078, 0.0032, 10, 40);
     ringGeoX.rotateY(Math.PI / 2);
     this.dragIkRingX = new THREE.Mesh(
       ringGeoX,
-      new THREE.MeshBasicMaterial({ color: axisXColor, transparent: true, opacity: 0.82, depthTest: false })
+      new THREE.MeshBasicMaterial({ color: axisXColor, transparent: true, opacity: 0.48, depthTest: true })
     );
     this.dragIkRingX.userData.dragIkPart = 'rot_x';
 
-    const ringGeoY = new THREE.TorusGeometry(0.095, 0.0055, 10, 36);
+    const ringGeoY = new THREE.TorusGeometry(0.078, 0.0032, 10, 40);
     ringGeoY.rotateX(Math.PI / 2);
     this.dragIkRingY = new THREE.Mesh(
       ringGeoY,
-      new THREE.MeshBasicMaterial({ color: axisYColor, transparent: true, opacity: 0.82, depthTest: false })
+      new THREE.MeshBasicMaterial({ color: axisYColor, transparent: true, opacity: 0.48, depthTest: true })
     );
     this.dragIkRingY.userData.dragIkPart = 'rot_y';
 
-    const ringGeoZ = new THREE.TorusGeometry(0.095, 0.0055, 10, 36);
+    const ringGeoZ = new THREE.TorusGeometry(0.078, 0.0032, 10, 40);
     this.dragIkRingZ = new THREE.Mesh(
       ringGeoZ,
-      new THREE.MeshBasicMaterial({ color: axisZColor, transparent: true, opacity: 0.82, depthTest: false })
+      new THREE.MeshBasicMaterial({ color: axisZColor, transparent: true, opacity: 0.48, depthTest: true })
     );
     this.dragIkRingZ.userData.dragIkPart = 'rot_z';
 
     this.dragIkGroup.add(this.dragIkRingX, this.dragIkRingY, this.dragIkRingZ);
     this.dragIkGroup.visible = false;
+  }
+
+  private setActiveDragIkAxisHighlight(
+    activePart: 'translate_xz' | 'translate_y' | 'rot_x' | 'rot_y' | 'rot_z' | null
+  ): void {
+    const entries: Array<{ part: string; mesh: THREE.Mesh | null; idleOpacity: number }> = [
+      { part: 'translate_xz', mesh: this.dragIkCoreMesh, idleOpacity: 0.48 },
+      { part: 'translate_y', mesh: this.dragIkLiftHandle, idleOpacity: 0.56 },
+      { part: 'rot_x', mesh: this.dragIkRingX, idleOpacity: 0.48 },
+      { part: 'rot_y', mesh: this.dragIkRingY, idleOpacity: 0.48 },
+      { part: 'rot_z', mesh: this.dragIkRingZ, idleOpacity: 0.48 },
+    ];
+    for (const item of entries) {
+      if (!item.mesh) continue;
+      const mat = item.mesh.material as THREE.MeshBasicMaterial;
+      if (activePart === null) {
+        mat.opacity = item.idleOpacity;
+        item.mesh.scale.setScalar(1.0);
+      } else if (item.part === activePart) {
+        mat.opacity = 1.0;
+        item.mesh.scale.setScalar(1.12);
+      } else {
+        mat.opacity = 0.16;
+        item.mesh.scale.setScalar(1.0);
+      }
+    }
   }
 
   private initShadowPolicyPreview(): void {
@@ -795,10 +943,173 @@ export class ThreeViewport {
     this.shadowPolicyGroup.visible = false;
   }
 
+  /**
+   * Loads a universal v0.2 `SceneGraphPayload` into `SceneGraphRenderer` inside `sceneRoot`,
+   * hides legacy placeholder entities, fits keyLight shadow frustum & auto-frames `Fit View`.
+   */
+  loadSceneGraph(graph: SceneGraphPayload, autoFit = true): void {
+    this.finishActivePointerInteraction(true);
+    if (this.controls) this.controls.enabled = true;
+
+    const isLight = typeof document !== 'undefined' && document.documentElement.dataset.theme === 'light';
+    this.sceneGraphRenderer.loadSceneGraph(graph, isLight);
+    this.sceneGraphActive = true;
+
+    // Hide legacy placeholder scene meshes & stick-arm whenever universal SceneGraphRenderer is active
+    this.entityGroup.visible = false;
+    this.robotArmGroup.visible = false;
+    this.sceneRoot.visible = true;
+
+    // Mount Drag-IK Gizmo inside sceneRoot so its local coords == MuJoCo Z-up natively
+    if (this.dragIkGroup.parent !== this.sceneRoot) {
+      this.sceneRoot.add(this.dragIkGroup);
+    }
+
+    const box = this.sceneGraphRenderer.computeModelBoundingBox(true);
+    this.fitShadowCameraToBounds(box);
+    if (autoFit) {
+      this.fitView(false);
+    }
+  }
+
+  isSceneGraphActive(): boolean {
+    return this.sceneGraphActive;
+  }
+
+  applySceneGraphPosesF32(poses: Float32Array, eeSites?: SitePoseCompact[]): boolean {
+    if (!this.sceneGraphActive) return false;
+    const ok = this.sceneGraphRenderer.applyBodyPosesF32(poses);
+    if (eeSites) {
+      this.sceneGraphRenderer.updateEeSites(eeSites);
+    }
+    return ok;
+  }
+
+  setSceneGraphVisibilityFlags(flags: Partial<SceneGraphVisibilityFlags>): void {
+    this.sceneGraphRenderer.setVisibilityFlags(flags);
+  }
+
+  getCameraQuaternion(): THREE.Quaternion {
+    return this.camera.quaternion;
+  }
+
+  /**
+   * Converts a Three.js Y-up world point into MuJoCo Z-up coordinates via `sceneRoot.worldToLocal()`.
+   */
+  worldToMujocoLocal(worldPos: Vec3): Vec3 {
+    this.sceneRoot.updateMatrixWorld(true);
+    const local = this.sceneRoot.worldToLocal(new THREE.Vector3(worldPos[0], worldPos[1], worldPos[2]));
+    return [local.x, local.y, local.z];
+  }
+
+  /**
+   * Tightly fits Key DirectionalLight shadow frustum to the current loaded model's BoundingBox
+   * (SimDesigner §1.3: `halfExtent = Math.max(1.2, modelRadius * 1.45)`).
+   */
+  fitShadowCameraToBounds(box: THREE.Box3): void {
+    const sphere = new THREE.Sphere();
+    box.getBoundingSphere(sphere);
+    const center = sphere.center;
+    const halfExtent = Math.max(1.2, sphere.radius * 1.45);
+
+    this.keyLight.target.position.set(center.x, Math.max(0, center.y * 0.5), center.z);
+    this.keyLight.position.set(center.x + 2.6, Math.max(3.6, center.y + 4.8), center.z + 2.4);
+    this.keyLight.shadow.camera.left = -halfExtent;
+    this.keyLight.shadow.camera.right = halfExtent;
+    this.keyLight.shadow.camera.top = halfExtent;
+    this.keyLight.shadow.camera.bottom = -halfExtent;
+    this.keyLight.shadow.camera.near = 0.4;
+    this.keyLight.shadow.camera.far = Math.max(14, halfExtent * 8);
+    this.keyLight.shadow.camera.updateProjectionMatrix();
+    this.keyLight.target.updateMatrixWorld();
+
+    if (this.shadowCatcherMesh) {
+      const floorY = Number.isFinite(box.min.y) ? Math.min(0, box.min.y) : 0;
+      this.shadowCatcherMesh.position.y = floorY + 0.0001;
+    }
+  }
+
+  /**
+   * Frames the current visible model (or legacy scene) so the subject fills ~62% of the viewport.
+   */
+  fitView(animate = true): void {
+    const box = this.sceneGraphActive
+      ? this.sceneGraphRenderer.computeModelBoundingBox(true)
+      : new THREE.Box3().setFromObject(this.entityGroup);
+    if (box.isEmpty()) {
+      box.set(new THREE.Vector3(-0.5, 0, -0.5), new THREE.Vector3(0.5, 0.7, 0.5));
+    }
+    this.fitShadowCameraToBounds(box);
+    this.focusOnBox(box, animate, 38, 24);
+  }
+
+  focusBody(bodyId: number, animate = true): void {
+    const box = this.sceneGraphRenderer.computeBodyBoundingBox(bodyId);
+    if (!box) return;
+    this.focusOnBox(box, animate);
+  }
+
+  focusOnBox(box: THREE.Box3, animate = true, azDeg?: number, elDeg?: number): void {
+    if (!this.controls) return;
+    const sphere = new THREE.Sphere();
+    box.getBoundingSphere(sphere);
+    const radius = Math.max(0.18, sphere.radius);
+    const target = sphere.center.clone();
+    // Slight vertical framing lift (-4% downward target shifts subject 4% upward in frame)
+    target.y = Math.max(0.05, target.y - radius * 0.04);
+
+    const fovRad = THREE.MathUtils.degToRad(this.camera.fov);
+    const dist = Math.max(0.55, (radius / Math.tan(fovRad * 0.5)) * 1.38);
+
+    let dir: THREE.Vector3;
+    if (azDeg !== undefined && elDeg !== undefined) {
+      const az = THREE.MathUtils.degToRad(azDeg);
+      const el = THREE.MathUtils.degToRad(elDeg);
+      dir = new THREE.Vector3(
+        Math.cos(el) * Math.sin(az),
+        Math.sin(el),
+        Math.cos(el) * Math.cos(az)
+      ).normalize();
+    } else {
+      dir = new THREE.Vector3().subVectors(this.camera.position, this.controls.target);
+      if (dir.lengthSq() < 1e-6) dir.set(0.56, 0.42, 0.71);
+      dir.normalize();
+    }
+
+    const nextPos = target.clone().addScaledVector(dir, dist);
+    this.transitionCameraTo(nextPos, target, animate ? 280 : 0);
+  }
+
+  private transitionCameraTo(toPos: THREE.Vector3, toTarget: THREE.Vector3, durationMs = 280): void {
+    if (!this.controls) return;
+    if (durationMs <= 0) {
+      this.cameraAnim = null;
+      this.camera.position.copy(toPos);
+      this.controls.target.copy(toTarget);
+      this.controls.update();
+      return;
+    }
+    this.cameraAnim = {
+      startMs: performance.now(),
+      durationMs,
+      fromPos: this.camera.position.clone(),
+      toPos: toPos.clone(),
+      fromTarget: this.controls.target.clone(),
+      toTarget: toTarget.clone(),
+    };
+  }
+
   loadScene(sceneDef: SceneDefinition, slopeDeg = 25): void {
     // P2-4: Cancel any active drag / Drag-IK interaction and restore OrbitControls on scene switch
     this.finishActivePointerInteraction(true);
     if (this.controls) this.controls.enabled = true;
+
+    this.sceneGraphActive = false;
+    this.sceneRoot.visible = false;
+    this.entityGroup.visible = true;
+    if (this.dragIkGroup.parent !== this.scene) {
+      this.scene.add(this.dragIkGroup);
+    }
 
     this.currentScene = sceneDef;
     this.currentSlopeDeg = slopeDeg;
@@ -902,9 +1213,26 @@ export class ThreeViewport {
   applyTheme(): void {
     this.buildFadingMetricGrid();
     this.buildAxes();
-    const isLight = document.documentElement.dataset.theme === 'light';
-    this.ambientLight.intensity = isLight ? 0.92 : 0.72;
-    this.keyLight.intensity = isLight ? 0.95 : 1.08;
+    const isLight = typeof document !== 'undefined' && document.documentElement.dataset.theme === 'light';
+
+    if (this.renderer) {
+      this.renderer.toneMappingExposure = isLight ? PBR_EXPOSURE_LIGHT : PBR_EXPOSURE_DARK;
+    }
+    this.scene.environmentIntensity = isLight ? PBR_ENV_INTENSITY_LIGHT : PBR_ENV_INTENSITY_DARK;
+
+    this.hemiLight.groundColor.set(isLight ? 0xcbd5e1 : 0x1a202c);
+    this.hemiLight.intensity = isLight ? 0.52 : 0.36;
+    this.keyLight.intensity = isLight ? 1.65 : 1.85;
+    this.fillLight.intensity = isLight ? 0.72 : 0.55;
+    this.rimLight.color.set(isLight ? 0xe2eeff : 0x9cc4ff);
+    this.rimLight.intensity = isLight ? 0.45 : 0.80;
+
+    if (this.shadowCatcherMat) {
+      this.shadowCatcherMat.color.set(isLight ? 0x0f172a : 0x000000);
+      this.shadowCatcherMat.opacity = isLight ? 0.22 : 0.44;
+    }
+
+    this.sceneGraphRenderer.applyTheme(isLight);
 
     const humanHex = readCssToken('--sem-human', '#06B6D4');
     const agentHex = readCssToken('--sem-agent', '#8B5CF6');
@@ -989,32 +1317,52 @@ export class ThreeViewport {
 
   setCameraPreset(preset: CameraPreset): void {
     if (!this.controls) return;
-    if (preset === 'top') {
-      this.camera.position.set(0.01, 2.65, 0.01);
-      this.controls.target.set(0, 0.15, 0);
-    } else if (preset === 'front') {
-      this.camera.position.set(0, 0.72, 2.35);
-      this.controls.target.set(0, 0.25, 0);
+    const box = this.sceneGraphActive
+      ? this.sceneGraphRenderer.computeModelBoundingBox(true)
+      : new THREE.Box3().setFromObject(this.entityGroup);
+    const sphere = new THREE.Sphere();
+    if (!box.isEmpty()) {
+      box.getBoundingSphere(sphere);
     } else {
-      this.resetCameraForScene(this.currentScene?.id ?? 'scene_a_inclined_plane');
-      return;
+      sphere.center.set(0, 0.25, 0);
+      sphere.radius = 0.7;
     }
-    this.controls.update();
+    const target = sphere.center.clone();
+    const fovRad = THREE.MathUtils.degToRad(this.camera.fov);
+    const dist = Math.max(0.65, (Math.max(0.22, sphere.radius) / Math.tan(fovRad * 0.5)) * 1.42);
+
+    const dirMap: Record<string, THREE.Vector3> = {
+      top: new THREE.Vector3(0.001, 1, 0.001),
+      front: new THREE.Vector3(0, 0.14, 1),
+      side: new THREE.Vector3(1, 0.14, 0),
+      iso: new THREE.Vector3(0.60, 0.42, 0.68),
+      persp: new THREE.Vector3(0.60, 0.42, 0.68),
+      '+x': new THREE.Vector3(1, 0.02, 0),
+      '-x': new THREE.Vector3(-1, 0.02, 0),
+      '+y': new THREE.Vector3(0.001, 1, 0.001),
+      '-y': new THREE.Vector3(0.001, -1, 0.001),
+      '+z': new THREE.Vector3(0, 0.02, -1),
+      '-z': new THREE.Vector3(0, 0.02, 1),
+    };
+
+    const dir = (dirMap[preset] ?? dirMap.iso)!.clone().normalize();
+    const nextPos = target.clone().addScaledVector(dir, dist);
+    this.transitionCameraTo(nextPos, target, 280);
   }
 
   resetCameraForScene(sceneId: string): void {
     if (!this.controls) return;
-    if (sceneId === 'scene_a_inclined_plane') {
-      this.camera.position.set(0.55, 1.15, 2.05);
-      this.controls.target.set(0.0, 0.28, 0.0);
-    } else if (sceneId === 'scene_b_bracket_drop') {
-      this.camera.position.set(1.25, 0.98, 1.45);
-      this.controls.target.set(0.0, 0.26, 0.0);
-    } else {
-      this.camera.position.set(1.18, 0.95, 1.38);
-      this.controls.target.set(0.0, 0.22, 0.04);
+    if (this.sceneGraphActive) {
+      this.fitView(true);
+      return;
     }
-    this.controls.update();
+    if (sceneId === 'scene_a_inclined_plane') {
+      this.transitionCameraTo(new THREE.Vector3(0.55, 1.15, 2.05), new THREE.Vector3(0.0, 0.28, 0.0), 280);
+    } else if (sceneId === 'scene_b_bracket_drop') {
+      this.transitionCameraTo(new THREE.Vector3(1.25, 0.98, 1.45), new THREE.Vector3(0.0, 0.26, 0.0), 280);
+    } else {
+      this.transitionCameraTo(new THREE.Vector3(1.18, 0.95, 1.38), new THREE.Vector3(0.0, 0.22, 0.04), 280);
+    }
   }
 
   renderFrame(options: {
@@ -1048,7 +1396,30 @@ export class ThreeViewport {
     const effectiveEePos = options.eePosOverride ?? options.activeFrame.eePos ?? null;
     const effectiveGripper = options.gripperOpenOverride ?? options.activeFrame.gripperOpen ?? 0.65;
 
-    if (isModeC && effectiveEePos) {
+    if (this.sceneGraphActive) {
+      // Universal SceneGraphRenderer mode: Drag-IK Gizmo lives inside sceneRoot (MuJoCo Z-up)
+      const sgEeMj =
+        options.eePosOverride ??
+        this.sceneGraphRenderer.getTargetWorldPosMj() ??
+        null;
+      const showGizmo = options.takeoverActive && !options.isReadOnly && sgEeMj !== null;
+      this.dragIkGroup.visible = showGizmo;
+      if (showGizmo && sgEeMj) {
+        this.currentEePos = [sgEeMj[0], sgEeMj[1], sgEeMj[2]];
+        this.dragIkGroup.position.set(sgEeMj[0], sgEeMj[1], sgEeMj[2]);
+        if (options.eeQuatOverride) {
+          this.dragIkGroup.quaternion.set(
+            options.eeQuatOverride[0],
+            options.eeQuatOverride[1],
+            options.eeQuatOverride[2],
+            options.eeQuatOverride[3]
+          );
+        } else {
+          this.dragIkGroup.quaternion.identity();
+        }
+      }
+      this.shadowPolicyGroup.visible = false;
+    } else if (isModeC && effectiveEePos) {
       this.currentEePos = [effectiveEePos[0], effectiveEePos[1], effectiveEePos[2]];
       this.updateRobotArm(
         effectiveEePos,
@@ -1118,6 +1489,17 @@ export class ThreeViewport {
       options.baselineTrail,
       options.nowMs
     );
+
+    if (this.cameraAnim && this.controls) {
+      const elapsed = options.nowMs - this.cameraAnim.startMs;
+      const rawT = Math.max(0, Math.min(1, elapsed / this.cameraAnim.durationMs));
+      const ease = 1 - Math.pow(1 - rawT, 3);
+      this.camera.position.lerpVectors(this.cameraAnim.fromPos, this.cameraAnim.toPos, ease);
+      this.controls.target.lerpVectors(this.cameraAnim.fromTarget, this.cameraAnim.toTarget, ease);
+      if (rawT >= 1) {
+        this.cameraAnim = null;
+      }
+    }
 
     if (this.controls) this.controls.update();
     if (this.renderer && this.webglReady) {
@@ -1257,7 +1639,7 @@ export class ThreeViewport {
       }
     }
 
-    // Contact force vectors (pooled non-shared arrows)
+    // Contact force vectors (slenderized pooled arrows + contact base disc, SimDesigner §1.6)
     if (this.overlays.forces) {
       for (const c of frame.contacts) {
         if (c.normal_force_n < 0.1) continue;
@@ -1265,9 +1647,23 @@ export class ThreeViewport {
         if (dir.lengthSq() < 1e-8) continue;
         dir.normalize();
         const origin = new THREE.Vector3(c.point[0], c.point[1], c.point[2]);
-        const len = Math.min(0.68, 0.1 + Math.log1p(c.normal_force_n) * 0.14);
+        const len = Math.min(0.45, 0.08 + Math.log1p(c.normal_force_n) * 0.10);
+        const arrowColor = c.overload ? alertHex : forceHex;
         const arrow = this.acquirePooledArrow();
-        this.configureArrow(arrow, origin, dir, len, 0.065, c.overload ? alertHex : forceHex);
+        this.configureArrow(arrow, origin, dir, len, 0.032, arrowColor);
+
+        // Subtle contact normal base disc (radius 0.014m, opacity 0.55)
+        const discMat = new THREE.MeshBasicMaterial({
+          color: new THREE.Color(arrowColor),
+          transparent: true,
+          opacity: 0.55,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+        });
+        const disc = new THREE.Mesh(this.contactDiscGeo, discMat);
+        disc.position.copy(origin);
+        disc.quaternion.setFromUnitVectors(UP_AXIS, dir);
+        this.overlayGroup.add(disc);
       }
     }
 
@@ -1410,9 +1806,19 @@ export class ThreeViewport {
       return true;
     };
 
-    const pickDynamicEntity = (e: PointerEvent): { entityId: string; point: THREE.Vector3 } | null => {
+    const pickDynamicEntity = (e: PointerEvent): { entityId: string; point: THREE.Vector3; bodyId?: number } | null => {
       if (!updateNdc(e)) return null;
       this.raycaster.setFromCamera(this.pointerNdc, this.camera);
+      if (this.sceneGraphActive) {
+        const targets = this.sceneGraphRenderer.getPickableObjects(false);
+        const hits = this.raycaster.intersectObjects(targets, true);
+        for (const hit of hits) {
+          const bodyName = hit.object.userData.bodyName as string | undefined;
+          const bodyId = hit.object.userData.bodyId as number | undefined;
+          if (bodyName) return { entityId: bodyName, point: hit.point.clone(), bodyId };
+        }
+        return null;
+      }
       const targets: THREE.Object3D[] = [];
       for (const rec of this.entities.values()) {
         if (!rec.spec.isStatic && rec.group.visible) targets.push(rec.group);
@@ -1460,15 +1866,17 @@ export class ThreeViewport {
               this.currentEePos[1],
               this.currentEePos[2]
             );
+            const eeStartWorld = new THREE.Vector3();
+            this.dragIkGroup.getWorldPosition(eeStartWorld);
             if (ikHit.part === 'translate_y') {
               const camDir = new THREE.Vector3();
               this.camera.getWorldDirection(camDir);
               camDir.y = 0;
               if (camDir.lengthSq() < 1e-4) camDir.set(0, 0, 1);
               camDir.normalize();
-              this.dragPlane.setFromNormalAndCoplanarPoint(camDir, eeStart);
+              this.dragPlane.setFromNormalAndCoplanarPoint(camDir, eeStartWorld);
             } else {
-              this.dragPlane.setFromNormalAndCoplanarPoint(UP_AXIS, eeStart);
+              this.dragPlane.setFromNormalAndCoplanarPoint(UP_AXIS, eeStartWorld);
             }
             this.dragIkState = {
               part: ikHit.part,
@@ -1478,6 +1886,7 @@ export class ThreeViewport {
               lastClientY: e.clientY,
               pointerId: e.pointerId,
             };
+            this.setActiveDragIkAxisHighlight(ikHit.part);
             safeSetPointerCapture(dom, e.pointerId);
             if (this.controls) this.controls.enabled = false;
             this.host.classList.add('dragging');
@@ -1490,6 +1899,9 @@ export class ThreeViewport {
         if (!picked) return;
 
         this.selectedEntityId = picked.entityId;
+        if (this.sceneGraphActive && picked.bodyId !== undefined) {
+          this.sceneGraphRenderer.setSelectedBody(picked.bodyId);
+        }
         this.callbacks.onSelectEntity(picked.entityId);
         this.refreshSelectionStyles();
 
@@ -1552,12 +1964,22 @@ export class ThreeViewport {
           this.raycaster.setFromCamera(this.pointerNdc, this.camera);
           const hit = new THREE.Vector3();
           if (this.raycaster.ray.intersectPlane(this.dragPlane, hit)) {
-            const nextPos: Vec3 =
-              part === 'translate_y'
-                ? [startEePos.x, Math.max(0.06, Math.min(0.68, hit.y)), startEePos.z]
-                : [hit.x, startEePos.y, hit.z];
+            let nextPos: Vec3;
+            if (this.sceneGraphActive) {
+              // Inverse transform raycast hit into MuJoCo Z-up via sceneRoot.worldToLocal (SimArchitect §1.6)
+              const hitMj = this.worldToMujocoLocal([hit.x, hit.y, hit.z]);
+              nextPos =
+                part === 'translate_y'
+                  ? [startEePos.x, startEePos.y, Math.max(0.04, Math.min(1.15, hitMj[2]))]
+                  : [hitMj[0], hitMj[1], startEePos.z];
+            } else {
+              nextPos =
+                part === 'translate_y'
+                  ? [startEePos.x, Math.max(0.06, Math.min(0.68, hit.y)), startEePos.z]
+                  : [hit.x, startEePos.y, hit.z];
+            }
             this.callbacks.onDragIkGizmoTarget?.(nextPos);
-            this.showDragIkHud(e, nextPos, part === 'translate_y' ? 'LIFT Y' : 'PLANAR XZ');
+            this.showDragIkHud(e, nextPos, part === 'translate_y' ? 'LIFT' : 'PLANAR');
           }
           return;
         }
@@ -1628,6 +2050,7 @@ export class ThreeViewport {
     if (this.dragIkState) {
       const pointerId = this.dragIkState.pointerId;
       this.dragIkState = null;
+      this.setActiveDragIkAxisHighlight(null);
       safeReleasePointerCapture(dom, pointerId);
       if (this.impulseHudEl) this.impulseHudEl.classList.remove('visible');
       if (this.controls) this.controls.enabled = true;
@@ -1834,8 +2257,15 @@ export class ThreeViewport {
     this.pointerAbort.abort();
     this.clearInteractionGizmo();
     this.disposePulseRing();
+    this.cameraAnim = null;
 
-    const sharedGeos = new Set<THREE.BufferGeometry>([this.arrowShaftGeo, this.arrowHeadGeo]);
+    this.sceneGraphRenderer.dispose();
+
+    const sharedGeos = new Set<THREE.BufferGeometry>([
+      this.arrowShaftGeo,
+      this.arrowHeadGeo,
+      this.contactDiscGeo,
+    ]);
     disposeObject3D(this.gridGroup);
     disposeObject3D(this.axesGroup);
     disposeObject3D(this.entityGroup);
@@ -1843,16 +2273,32 @@ export class ThreeViewport {
     disposeObject3D(this.robotArmGroup);
     disposeObject3D(this.dragIkGroup);
     disposeObject3D(this.shadowPolicyGroup);
-    disposeObject3D(this.overlayGroup);
+    disposeObject3D(this.overlayGroup, { skipGeometries: sharedGeos });
     disposeObject3D(this.arrowPoolGroup, { skipGeometries: sharedGeos });
     disposeObject3D(this.interactionGroup, { skipGeometries: sharedGeos });
 
+    if (this.shadowCatcherMesh) {
+      this.scene.remove(this.shadowCatcherMesh);
+      this.shadowCatcherMesh.geometry.dispose();
+      this.shadowCatcherMat?.dispose();
+      this.shadowCatcherMesh = null;
+      this.shadowCatcherMat = null;
+    }
+
     this.arrowShaftGeo.dispose();
     this.arrowHeadGeo.dispose();
+    this.contactDiscGeo.dispose();
     this.arrowPool = [];
 
     this.comTexture?.dispose();
     this.comTexture = null;
+
+    if (this.envRT) {
+      this.scene.environment = null;
+      this.envRT.dispose();
+      this.envRT = null;
+    }
+
     this.resizeObserver?.disconnect();
     this.controls?.dispose();
     this.renderer?.dispose();
