@@ -7,6 +7,8 @@
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](packages/actua-py/pyproject.toml)
 [![Web Studio](https://img.shields.io/badge/Studio-Vite_%2B_Three.js_%2B_WS_0.3.0-8B5CF6.svg)](apps/studio/package.json)
 
+**English** | [简体中文](README.zh-CN.md)
+
 > **Actual** (real-world physics) + **Actuate** (embodied control)  
 > An **agent-native, lightweight, deterministic real-world physics & embodied AI simulation platform** built in Rust on Apache-2.0 MuJoCo 4.2.0.
 
