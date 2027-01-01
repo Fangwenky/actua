@@ -61,6 +61,35 @@ typedef char actua_assert_warn_badqvel[(mjWARN_BADQVEL == 4) ? 1 : -1];
 typedef char actua_assert_warn_badqacc[(mjWARN_BADQACC == 5) ? 1 : -1];
 typedef char actua_assert_warn_badctrl[(mjWARN_BADCTRL == 6) ? 1 : -1];
 typedef char actua_assert_nwarning[(mjNWARNING == 7) ? 1 : -1];
+typedef char actua_assert_obj_body[(mjOBJ_BODY == 1) ? 1 : -1];
+typedef char actua_assert_obj_joint[(mjOBJ_JOINT == 3) ? 1 : -1];
+typedef char actua_assert_obj_geom[(mjOBJ_GEOM == 5) ? 1 : -1];
+typedef char actua_assert_obj_site[(mjOBJ_SITE == 6) ? 1 : -1];
+typedef char actua_assert_obj_camera[(mjOBJ_CAMERA == 7) ? 1 : -1];
+typedef char actua_assert_obj_mesh[(mjOBJ_MESH == 10) ? 1 : -1];
+typedef char actua_assert_obj_equality[(mjOBJ_EQUALITY == 17) ? 1 : -1];
+typedef char actua_assert_obj_tendon[(mjOBJ_TENDON == 18) ? 1 : -1];
+typedef char actua_assert_obj_actuator[(mjOBJ_ACTUATOR == 19) ? 1 : -1];
+typedef char actua_assert_obj_sensor[(mjOBJ_SENSOR == 20) ? 1 : -1];
+typedef char actua_assert_obj_key[(mjOBJ_KEY == 24) ? 1 : -1];
+typedef char actua_assert_geom_plane[(mjGEOM_PLANE == 0) ? 1 : -1];
+typedef char actua_assert_geom_sphere[(mjGEOM_SPHERE == 2) ? 1 : -1];
+typedef char actua_assert_geom_capsule[(mjGEOM_CAPSULE == 3) ? 1 : -1];
+typedef char actua_assert_geom_ellipsoid[(mjGEOM_ELLIPSOID == 4) ? 1 : -1];
+typedef char actua_assert_geom_cylinder[(mjGEOM_CYLINDER == 5) ? 1 : -1];
+typedef char actua_assert_geom_box[(mjGEOM_BOX == 6) ? 1 : -1];
+typedef char actua_assert_geom_mesh[(mjGEOM_MESH == 7) ? 1 : -1];
+typedef char actua_assert_jnt_free[(mjJNT_FREE == 0) ? 1 : -1];
+typedef char actua_assert_jnt_ball[(mjJNT_BALL == 1) ? 1 : -1];
+typedef char actua_assert_jnt_slide[(mjJNT_SLIDE == 2) ? 1 : -1];
+typedef char actua_assert_jnt_hinge[(mjJNT_HINGE == 3) ? 1 : -1];
+typedef char actua_assert_limited_false[(mjLIMITED_FALSE == 0) ? 1 : -1];
+typedef char actua_assert_limited_true[(mjLIMITED_TRUE == 1) ? 1 : -1];
+typedef char actua_assert_trn_joint[(mjTRN_JOINT == 0) ? 1 : -1];
+typedef char actua_assert_trn_jointinparent[(mjTRN_JOINTINPARENT == 1) ? 1 : -1];
+typedef char actua_assert_trn_tendon[(mjTRN_TENDON == 3) ? 1 : -1];
+typedef char actua_assert_eq_joint[(mjEQ_JOINT == 2) ? 1 : -1];
+typedef char actua_assert_wrap_joint[(mjWRAP_JOINT == 1) ? 1 : -1];
 #endif
 
 int actua_mj_warn_inertia_idx(void) { return (int)mjWARN_INERTIA; }

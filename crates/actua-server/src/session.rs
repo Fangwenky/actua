@@ -19,8 +19,8 @@ use actua_dsl::{load_any_model, AutoStageOptions, LoadedModel};
 use actua_kernel::{
     blend_handoff_action, canonical_pair, compute_embodied_metrics, compute_spring_damper_force,
     encode_f32_le_b64, evaluate_goal_expression, validate_and_normalize_quat, CompiledSceneGraph,
-    GoalEvalContext, HandoffBlendCurve, Perturbation, SanitizedRobotXml, SceneSpec, SimKernel,
-    SimStateBlob, SpringDamperParams, DEFAULT_SPRING_KD, DEFAULT_SPRING_KP,
+    GoalEvalContext, HandoffBlendCurve, Perturbation, RenderSnapshot, SanitizedRobotXml, SceneSpec,
+    SimKernel, SimStateBlob, SpringDamperParams, DEFAULT_SPRING_KD, DEFAULT_SPRING_KP,
     DEFAULT_SPRING_MAX_FORCE_N,
 };
 use actua_mj::{DragIkConfig, DragIkTarget, MuJoCoKernel};
@@ -32,7 +32,7 @@ use actua_timeline::{
     InterventionPayload, PollHumanDiff, TimelineStore,
 };
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -95,6 +95,7 @@ pub struct StudioSession {
     pending_control_transitions: HashMap<String, Vec<InterventionEvent>>,
     // v0.2 / WS 0.4.0 compiled scene graph & hot-reload support
     cached_scene_graph: CompiledSceneGraph,
+    cached_render_snapshot: Option<RenderSnapshot>,
     standalone_mjcf: Option<SanitizedRobotXml>,
     keyframe_override: Option<String>,
     next_upload_seq: u64,
@@ -251,6 +252,7 @@ impl StudioSession {
                 m
             },
             cached_scene_graph,
+            cached_render_snapshot: None,
             standalone_mjcf,
             keyframe_override,
             next_upload_seq: 1,
@@ -435,8 +437,15 @@ impl StudioSession {
             ));
         }
         let mut total_bytes = 0usize;
+        let mut seen_filenames_ci: HashSet<String> = HashSet::with_capacity(files.len());
         for (fname, bytes) in &files {
             validate_upload_relative_path(fname)?;
+            let norm_ci = fname.to_ascii_lowercase();
+            if !seen_filenames_ci.insert(norm_ci) {
+                return Err(format!(
+                    "duplicate upload filename '{fname}' (case-insensitive collision)"
+                ));
+            }
             if bytes.len() > MAX_UPLOAD_SINGLE_FILE_BYTES {
                 return Err(format!(
                     "uploaded file '{fname}' exceeds 16 MiB limit ({} bytes)",
@@ -520,7 +529,8 @@ impl StudioSession {
         };
 
         let opts = AutoStageOptions {
-            sandbox_roots: vec![canon_sandbox],
+            sandbox_roots: vec![canon_sandbox.clone()],
+            cache_dir: Some(canon_sandbox.join(".actua-cache")),
             ..AutoStageOptions::default()
         };
         let loaded = load_any_model(&entry_path, &opts)?;
@@ -733,13 +743,20 @@ impl StudioSession {
         let Some(kernel) = self.kernels.get(&self.active_branch_id) else {
             return Vec::new();
         };
-        let snap = kernel.render_snapshot();
+        let snap = self
+            .cached_render_snapshot
+            .get_or_insert_with(RenderSnapshot::default);
+        kernel.update_render_snapshot(snap);
         if snap.cameras.is_empty() {
             return Vec::new();
         }
         let step = self.current_step();
         let sim_time_ns = step * self.dt_ns;
         let renderer = self.rgbd_renderer.get_or_insert_with(RgbdRenderer::new);
+        let snap = self
+            .cached_render_snapshot
+            .as_ref()
+            .expect("cached_render_snapshot initialized above");
         let mut out = Vec::with_capacity(snap.cameras.len() * 2);
 
         for ext in &snap.cameras {
@@ -755,7 +772,7 @@ impl StudioSession {
             cam.width = cam.width.clamp(1, MAX_CAMERA_PIP_DIMENSION);
             cam.height = cam.height.clamp(1, MAX_CAMERA_PIP_DIMENSION);
             cam.render_seg = false;
-            let frame = renderer.render_rgbd(&snap, &cam);
+            let frame = renderer.render_rgbd(snap, &cam);
 
             let rgb_b64 = encode_base64(&frame.to_rgb_png());
             if !rgb_b64.is_empty() && rgb_b64.len() <= MAX_CAMERA_PIP_B64_LENGTH {
@@ -1415,6 +1432,13 @@ impl StudioSession {
     }
 
     pub fn build_embodied_stream_frames(&mut self) -> Vec<ServerToClientMessage> {
+        self.build_embodied_stream_frames_with_pip(true)
+    }
+
+    pub fn build_embodied_stream_frames_with_pip(
+        &mut self,
+        include_camera_pip: bool,
+    ) -> Vec<ServerToClientMessage> {
         if !self.has_embodied_stream() {
             return Vec::new();
         }
@@ -1422,7 +1446,9 @@ impl StudioSession {
         if let Some(jtf) = self.build_joint_telemetry_frame() {
             msgs.push(jtf);
         }
-        msgs.extend(self.build_camera_pip_frames());
+        if include_camera_pip {
+            msgs.extend(self.build_camera_pip_frames());
+        }
         msgs.push(self.build_policy_status());
         msgs
     }
@@ -3112,18 +3138,38 @@ fn resolve_sandboxed_export_path(root: &Path, raw_out: &str) -> Result<PathBuf, 
 }
 
 fn validate_upload_relative_path(raw: &str) -> Result<(), String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 256 {
+    if raw.is_empty() || raw.len() > 256 {
         return Err("invalid upload filename length".to_string());
     }
-    if trimmed.contains('\0')
-        || trimmed.contains('\\')
-        || trimmed.contains(':')
-        || trimmed.starts_with('/')
+    if raw != raw.trim() {
+        return Err(format!(
+            "upload path '{raw}' must not have leading or trailing whitespace"
+        ));
+    }
+    if raw.contains('\0')
+        || raw.contains('\\')
+        || raw.contains(':')
+        || raw.starts_with('/')
+        || raw.ends_with('/')
     {
         return Err(format!("unsafe upload path '{raw}' rejected"));
     }
-    let p = Path::new(trimmed);
+    for segment in raw.split('/') {
+        if segment.is_empty() {
+            return Err(format!("empty path segment in upload '{raw}' rejected"));
+        }
+        if segment != segment.trim() {
+            return Err(format!(
+                "path component with leading/trailing whitespace in upload '{raw}' rejected"
+            ));
+        }
+        if segment.ends_with('.') {
+            return Err(format!(
+                "path component with trailing dot in upload '{raw}' rejected"
+            ));
+        }
+    }
+    let p = Path::new(raw);
     if p.is_absolute() || p.has_root() {
         return Err(format!("absolute upload path '{raw}' rejected"));
     }
@@ -3203,5 +3249,89 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_file(&outside);
+    }
+
+    #[test]
+    fn upload_filename_validation_rejects_whitespace_trailing_dots_and_case_duplicates() {
+        // Leading/trailing whitespace on whole path or component
+        for bad in [
+            " mesh.stl",
+            "mesh.stl ",
+            "dir /mesh.stl",
+            "dir/ mesh.stl",
+            "mesh.stl.",
+            "dir./mesh.stl",
+            "dir//mesh.stl",
+            "dir/",
+        ] {
+            assert!(
+                validate_upload_relative_path(bad).is_err(),
+                "expected upload path '{bad}' to be rejected"
+            );
+        }
+        assert!(validate_upload_relative_path("assets/Mesh_01.stl").is_ok());
+
+        // Case-insensitive duplicate filename collision rejected (macOS/Windows safety)
+        let mut sess = StudioSession::from_scene("s", "s", "", SceneSpec::default()).unwrap();
+        let err = sess
+            .load_uploaded_files(
+                vec![
+                    ("Mesh.stl".to_string(), vec![0u8; 4]),
+                    ("mesh.stl".to_string(), vec![0u8; 4]),
+                ],
+                None,
+            )
+            .expect_err("case-insensitive duplicate upload filenames must be rejected");
+        assert!(
+            err.contains("duplicate upload filename"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn embodied_stream_pip_throttling_and_cached_render_snapshot_reuse() {
+        let panda_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("examples/robots/franka_emika_panda/panda.xml");
+        let loaded = load_any_model(&panda_path, &AutoStageOptions::default()).unwrap();
+        let mut sess = StudioSession::from_loaded_model(loaded).unwrap();
+
+        // Throttled tick (include_camera_pip=false) omits CameraPipFrame and keeps telemetry fast
+        let throttled = sess.build_embodied_stream_frames_with_pip(false);
+        assert!(
+            !throttled
+                .iter()
+                .any(|m| matches!(m, ServerToClientMessage::CameraPipFrame { .. })),
+            "throttled embodied tick must skip CameraPipFrame"
+        );
+        assert!(sess.cached_render_snapshot.is_none());
+
+        // Full tick (include_camera_pip=true) populates cached_render_snapshot and reuses mesh buffers
+        let full1 = sess.build_embodied_stream_frames_with_pip(true);
+        assert!(full1
+            .iter()
+            .any(|m| matches!(m, ServerToClientMessage::CameraPipFrame { .. })));
+        let mesh_ptr_1 = sess
+            .cached_render_snapshot
+            .as_ref()
+            .unwrap()
+            .meshes
+            .as_ptr();
+        let mesh_count_1 = sess.cached_render_snapshot.as_ref().unwrap().meshes.len();
+        assert!(mesh_count_1 >= 50);
+
+        sess.step_active(4).unwrap();
+        let _full2 = sess.build_embodied_stream_frames_with_pip(true);
+        let mesh_ptr_2 = sess
+            .cached_render_snapshot
+            .as_ref()
+            .unwrap()
+            .meshes
+            .as_ptr();
+        assert_eq!(
+            mesh_ptr_1, mesh_ptr_2,
+            "cached RenderSnapshot must reuse static mesh Vec without reallocation across frames"
+        );
     }
 }

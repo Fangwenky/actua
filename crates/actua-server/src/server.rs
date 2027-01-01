@@ -6,12 +6,14 @@
 //! framing, multi-client broadcast, and clean graceful shutdown across ticker, acceptor, and
 //! session tasks.
 
-use crate::protocol::{ClientToServerMessage, MAX_UPLOAD_TOTAL_BYTES, STUDIO_PROTOCOL_VERSION};
+use crate::protocol::{
+    ClientToServerMessage, MAX_UPLOAD_FILES, MAX_UPLOAD_TOTAL_BYTES, STUDIO_PROTOCOL_VERSION,
+};
 use crate::session::StudioSession;
 use actua_kernel::{decode_base64_std, MAX_SCENE_GRAPH_JSON_BYTES};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -29,6 +31,65 @@ const HTTP_BODY_TIMEOUT: Duration = Duration::from_secs(30);
 const HTTP_MAX_POST_BODY_BYTES: usize = 48 * 1024 * 1024;
 const WS_MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 const WS_MAX_FRAME_BYTES: usize = 1024 * 1024;
+/// Emit camera PiP frames every N 60Hz Play ticks (~12 Hz) so 60fps PoseFrame streaming stays smooth.
+const PLAY_TICK_CAMERA_PIP_INTERVAL: u64 = 5;
+
+/// Configuration options for `actua-server`.
+#[derive(Debug, Clone, Default)]
+pub struct ServerConfig {
+    /// Allow binding to non-loopback network interfaces (e.g. `0.0.0.0` or LAN IPs).
+    /// Defaults to `false` because `POST /api/load` and `WS /ws/studio` are unauthenticated.
+    pub allow_non_loopback: bool,
+}
+
+/// Validate that `bind_addr` targets a loopback interface unless `allow_non_loopback` is `true`.
+///
+/// Returns `Ok(true)` when binding to a non-loopback interface with `allow_non_loopback == true`,
+/// `Ok(false)` for loopback addresses (`127.0.0.1`, `::1`, `localhost`), or `PermissionDenied` if
+/// non-loopback binding was requested without `--allow-non-loopback`.
+pub fn validate_bind_addr(
+    bind_addr: &str,
+    allow_non_loopback: bool,
+) -> Result<bool, std::io::Error> {
+    let trimmed = bind_addr.trim();
+    let is_loopback = if let Ok(sa) = trimmed.parse::<SocketAddr>() {
+        sa.ip().is_loopback()
+    } else if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        ip.is_loopback()
+    } else {
+        let host = if let Some(rest) = trimmed.strip_prefix('[') {
+            rest.split(']').next().unwrap_or("")
+        } else if let Some((h, port)) = trimmed.rsplit_once(':') {
+            if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) {
+                h
+            } else {
+                trimmed
+            }
+        } else {
+            trimmed
+        };
+        if host.eq_ignore_ascii_case("localhost") {
+            true
+        } else if let Ok(ip) = host.parse::<IpAddr>() {
+            ip.is_loopback()
+        } else {
+            false
+        }
+    };
+
+    if !is_loopback {
+        if !allow_non_loopback {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to bind actua-server to non-loopback address '{bind_addr}' without --allow-non-loopback (unauthenticated POST /api/load and WS /ws/studio would be exposed on the network)"
+                ),
+            ));
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
 
 /// Running server handle exposing the bound address (supports ephemeral `:0` port in tests).
 pub struct RunningServer {
@@ -77,11 +138,26 @@ pub fn is_allowed_localhost_origin(origin: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1"
 }
 
-/// Spawn the Actua Studio HTTP + WebSocket server on `bind_addr` (e.g. `127.0.0.1:7310` or `127.0.0.1:0`).
+/// Spawn the Actua Studio HTTP + WebSocket server on `bind_addr` (e.g. `127.0.0.1:7310` or `127.0.0.1:0`)
+/// using default loopback-only security configuration.
 pub async fn spawn_server(
     bind_addr: &str,
     session: StudioSession,
 ) -> Result<RunningServer, std::io::Error> {
+    spawn_server_with_config(bind_addr, session, ServerConfig::default()).await
+}
+
+/// Spawn the Actua Studio HTTP + WebSocket server with explicit [`ServerConfig`].
+pub async fn spawn_server_with_config(
+    bind_addr: &str,
+    session: StudioSession,
+    config: ServerConfig,
+) -> Result<RunningServer, std::io::Error> {
+    if validate_bind_addr(bind_addr, config.allow_non_loopback)? {
+        eprintln!(
+            "SECURITY WARNING: actua-server is binding to non-loopback address '{bind_addr}' (--allow-non-loopback enabled). Unauthenticated POST /api/load and WS /ws/studio endpoints will be exposed on the network!"
+        );
+    }
     let listener = TcpListener::bind(bind_addr).await?;
     let addr = listener.local_addr()?;
     let state = Arc::new(Mutex::new(session));
@@ -94,6 +170,7 @@ pub async fn spawn_server(
     let mut tick_shutdown_rx = shutdown_tx.subscribe();
     tokio::spawn(async move {
         let mut ticker = interval(Duration::from_millis(16));
+        let mut play_tick_counter: u64 = 0;
         loop {
             tokio::select! {
                 _ = tick_shutdown_rx.changed() => {
@@ -126,7 +203,10 @@ pub async fn spawn_server(
                             if let Ok(text) = serde_json::to_string(&frame) {
                                 let _ = tick_tx.send(text);
                             }
-                            for emb_msg in sess.build_embodied_stream_frames() {
+                            let include_pip = play_tick_counter
+                                .is_multiple_of(PLAY_TICK_CAMERA_PIP_INTERVAL);
+                            play_tick_counter = play_tick_counter.wrapping_add(1);
+                            for emb_msg in sess.build_embodied_stream_frames_with_pip(include_pip) {
                                 if let Ok(text) = serde_json::to_string(&emb_msg) {
                                     let _ = tick_tx.send(text);
                                 }
@@ -541,41 +621,48 @@ async fn handle_http_request(
                     )
                 })
             } else if let Some(file_items) = req.files {
-                let mut decoded_files = Vec::with_capacity(file_items.len());
-                let mut total_decoded = 0usize;
-                let mut decode_err: Option<String> = None;
-                for item in file_items {
-                    match decode_base64_std(&item.content_b64) {
-                        Ok(bytes) => {
-                            total_decoded = total_decoded.saturating_add(bytes.len());
-                            if total_decoded > MAX_UPLOAD_TOTAL_BYTES {
+                if file_items.len() > MAX_UPLOAD_FILES {
+                    Err(format!(
+                        "upload exceeds maximum file count limit ({MAX_UPLOAD_FILES})"
+                    ))
+                } else {
+                    let mut decoded_files = Vec::with_capacity(file_items.len());
+                    let mut total_decoded = 0usize;
+                    let mut decode_err: Option<String> = None;
+                    for item in file_items {
+                        match decode_base64_std(&item.content_b64) {
+                            Ok(bytes) => {
+                                total_decoded = total_decoded.saturating_add(bytes.len());
+                                if total_decoded > MAX_UPLOAD_TOTAL_BYTES {
+                                    decode_err = Some(
+                                        "total decoded upload exceeds 32 MiB limit".to_string(),
+                                    );
+                                    break;
+                                }
+                                decoded_files.push((item.filename, bytes));
+                            }
+                            Err(e) => {
                                 decode_err =
-                                    Some("total decoded upload exceeds 32 MiB limit".to_string());
+                                    Some(format!("invalid base64 for '{}': {e}", item.filename));
                                 break;
                             }
-                            decoded_files.push((item.filename, bytes));
-                        }
-                        Err(e) => {
-                            decode_err =
-                                Some(format!("invalid base64 for '{}': {e}", item.filename));
-                            break;
                         }
                     }
-                }
-                if let Some(err) = decode_err {
-                    Err(err)
-                } else {
-                    let mut sess = state.lock().await;
-                    sess.load_uploaded_files(decoded_files, req.entry)
-                        .map(|bcast| {
-                            (
-                                bcast,
-                                sess.scene_id.clone(),
-                                sess.scene_name.clone(),
-                                sess.scene_graph_hash().to_string(),
-                                sess.dof_count(),
-                            )
-                        })
+                    if let Some(err) = decode_err {
+                        Err(err)
+                    } else {
+                        let mut sess = state.lock().await;
+                        sess.load_uploaded_files(decoded_files, req.entry)
+                            .map(|bcast| {
+                                (
+                                    bcast,
+                                    sess.scene_id.clone(),
+                                    sess.scene_name.clone(),
+                                    sess.scene_graph_hash().to_string(),
+                                    sess.dof_count(),
+                                )
+                            })
+                    }
                 }
             } else if let (Some(filename), Some(content_b64)) = (req.filename, req.content_b64) {
                 match decode_base64_std(&content_b64) {
@@ -720,5 +807,61 @@ mod tests {
         assert!(std::str::from_utf8(&buf[..n])
             .unwrap()
             .starts_with("GET /health"));
+    }
+
+    #[test]
+    fn validate_bind_addr_blocks_non_loopback_by_default_and_allows_with_opt_in() {
+        // Loopback addresses always allowed by default
+        assert!(!validate_bind_addr("127.0.0.1:7310", false).unwrap());
+        assert!(!validate_bind_addr("[::1]:7310", false).unwrap());
+        assert!(!validate_bind_addr("localhost:7310", false).unwrap());
+        assert!(!validate_bind_addr("127.0.0.1", false).unwrap());
+        assert!(!validate_bind_addr("::1", false).unwrap());
+
+        // Non-loopback addresses rejected by default
+        for bad in [
+            "0.0.0.0:7310",
+            "0.0.0.0",
+            "[::]:7310",
+            "::",
+            "192.168.1.10:7310",
+            "example.com:7310",
+        ] {
+            let err = validate_bind_addr(bad, false).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+            assert!(
+                err.to_string().contains("--allow-non-loopback"),
+                "error for '{bad}' should mention --allow-non-loopback: {err}"
+            );
+            // Accepted when explicitly opted in (returns true = warn on stderr)
+            assert!(
+                validate_bind_addr(bad, true).unwrap(),
+                "expected '{bad}' to be accepted with allow_non_loopback=true"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn spawn_server_rejects_zero_zero_zero_zero_unless_opted_in() {
+        let scene = actua_kernel::SceneSpec::default();
+        let sess1 = StudioSession::from_scene("t1", "t1", "", scene.clone()).unwrap();
+        let err = match spawn_server("0.0.0.0:0", sess1).await {
+            Ok(_) => panic!("0.0.0.0:0 must be rejected by default"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("--allow-non-loopback"));
+
+        let sess2 = StudioSession::from_scene("t2", "t2", "", scene).unwrap();
+        let srv = spawn_server_with_config(
+            "0.0.0.0:0",
+            sess2,
+            ServerConfig {
+                allow_non_loopback: true,
+            },
+        )
+        .await
+        .expect("0.0.0.0:0 must be accepted when allow_non_loopback=true");
+        srv.shutdown();
     }
 }

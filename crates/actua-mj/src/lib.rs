@@ -22,8 +22,8 @@ pub use ik::{DragIkConfig, DragIkSolution, DragIkTarget};
 use actua_kernel::{
     ActuatorState, BodyState, CameraExtrinsics, ContactRecord, EnergySnapshot, EntityHandle,
     GeometryPrimitive, JointKind, JointState, KernelError, KernelProvenance, Perturbation,
-    RenderGeom, RenderGeomPrimitive, RenderSnapshot, SceneSpec, SimKernel, SimStateBlob, SiteState,
-    StaticStabilityReport, StructuralOp,
+    RenderGeom, RenderGeomPrimitive, RenderMesh, RenderSnapshot, SceneSpec, SimKernel,
+    SimStateBlob, SiteState, StaticStabilityReport, StructuralOp,
 };
 use actua_mujoco_sys as sys;
 use glam::{DMat3, DQuat, DVec3};
@@ -31,6 +31,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::ffi::{c_char, CStr, CString};
 use std::ptr;
+use std::sync::OnceLock;
 
 /// Native MuJoCo 4.2.x simulation kernel.
 pub struct MuJoCoKernel {
@@ -74,6 +75,10 @@ pub struct MuJoCoKernel {
     robot_keyframes: robot::AttachedRobotKeyframes,
     home_qpos: Vec<f64>,
     home_ctrl: Vec<f64>,
+
+    // P2-3: Lazily cached static render meshes and geom templates (invalidated on mj_recompile)
+    cached_render_meshes: OnceLock<Vec<RenderMesh>>,
+    cached_render_geoms: OnceLock<Vec<RenderGeom>>,
 }
 
 // Safety: MuJoCoKernel exclusively owns its mjSpec/mjModel/mjData/mjVFS pointers.
@@ -249,6 +254,8 @@ impl MuJoCoKernel {
                 robot_keyframes: HashMap::new(),
                 home_qpos: Vec::new(),
                 home_ctrl: Vec::new(),
+                cached_render_meshes: OnceLock::new(),
+                cached_render_geoms: OnceLock::new(),
             };
             kernel.rebuild_name_tables();
             kernel.capture_baseline_model_params();
@@ -346,6 +353,8 @@ impl MuJoCoKernel {
                 robot_keyframes,
                 home_qpos: Vec::new(),
                 home_ctrl: Vec::new(),
+                cached_render_meshes: OnceLock::new(),
+                cached_render_geoms: OnceLock::new(),
             };
             kernel.rebuild_name_tables();
             kernel.capture_baseline_model_params();
@@ -360,6 +369,8 @@ impl MuJoCoKernel {
     }
 
     fn rebuild_name_tables(&mut self) {
+        self.cached_render_meshes = OnceLock::new();
+        self.cached_render_geoms = OnceLock::new();
         unsafe {
             let nbody = sys::actua_mj_model_nbody(self.model) as usize;
             self.body_id_to_name = Vec::with_capacity(nbody);
@@ -1975,102 +1986,129 @@ impl SimKernel for MuJoCoKernel {
     }
 
     fn render_snapshot(&self) -> RenderSnapshot {
+        let mut snap = RenderSnapshot::default();
+        self.update_render_snapshot(&mut snap);
+        snap
+    }
+
+    fn update_render_snapshot(&self, snap: &mut RenderSnapshot) {
         unsafe {
-            // 1. Export compiled mesh assets with smooth / 35°-crease vertex normals (G3)
-            let nmesh = sys::actua_mj_model_nmesh(self.model).max(0) as usize;
-            let mut meshes = Vec::with_capacity(nmesh);
-            for mid in 0..nmesh {
-                meshes.push(scene_graph::extract_render_mesh(self.model, mid));
+            // 1. Lazily extract compiled mesh assets ONCE per compiled model (G3 + P2-3)
+            let meshes = self.cached_render_meshes.get_or_init(|| {
+                let nmesh = sys::actua_mj_model_nmesh(self.model).max(0) as usize;
+                let mut out = Vec::with_capacity(nmesh);
+                for mid in 0..nmesh {
+                    out.push(scene_graph::extract_render_mesh(self.model, mid));
+                }
+                out
+            });
+
+            // 2. Lazily classify static geom metadata ONCE per compiled model
+            let template_geoms = self.cached_render_geoms.get_or_init(|| {
+                let ngeom = sys::actua_mj_model_ngeom(self.model).max(0) as usize;
+                let classified = scene_graph::classify_all_geoms(self.model);
+                let mut out = Vec::with_capacity(ngeom);
+                if ngeom > 0 {
+                    let gtype = sys::actua_mj_model_geom_type(self.model);
+                    let gbody = sys::actua_mj_model_geom_bodyid(self.model);
+                    let gdata = sys::actua_mj_model_geom_dataid(self.model);
+                    let gsize = sys::actua_mj_model_geom_size(self.model);
+
+                    for (gid, &cls) in classified.iter().enumerate().take(ngeom) {
+                        let gt = *gtype.add(gid);
+                        let sx = *gsize.add(gid * 3) as f32;
+                        let sy = *gsize.add(gid * 3 + 1) as f32;
+                        let sz = *gsize.add(gid * 3 + 2) as f32;
+                        let primitive = match gt {
+                            sys::mjGEOM_PLANE => RenderGeomPrimitive::Plane {
+                                half_size: [sx.max(2.0), sy.max(2.0)],
+                            },
+                            sys::mjGEOM_BOX => RenderGeomPrimitive::Box {
+                                half_extents: [sx, sy, sz],
+                            },
+                            sys::mjGEOM_SPHERE => RenderGeomPrimitive::Sphere { radius: sx },
+                            sys::mjGEOM_CAPSULE => RenderGeomPrimitive::Capsule {
+                                radius: sx,
+                                half_length: sy,
+                            },
+                            sys::mjGEOM_CYLINDER => RenderGeomPrimitive::Cylinder {
+                                radius: sx,
+                                half_height: sy,
+                            },
+                            sys::mjGEOM_ELLIPSOID => RenderGeomPrimitive::Ellipsoid {
+                                radii: [sx, sy, sz],
+                            },
+                            sys::mjGEOM_MESH => {
+                                let mid = *gdata.add(gid);
+                                if mid < 0 || (mid as usize) >= meshes.len() {
+                                    continue;
+                                }
+                                RenderGeomPrimitive::Mesh {
+                                    mesh_id: mid as usize,
+                                }
+                            }
+                            _ => continue,
+                        };
+                        let bid = (*gbody.add(gid)).max(0) as usize;
+                        let name = self
+                            .geom_id_to_name
+                            .get(gid)
+                            .cloned()
+                            .unwrap_or_else(|| format!("geom_{gid}"));
+                        let body_name = self
+                            .body_id_to_name
+                            .get(bid)
+                            .cloned()
+                            .unwrap_or_else(|| format!("body_{bid}"));
+                        out.push(RenderGeom {
+                            geom_id: gid as u32,
+                            body_id: bid as u32,
+                            name,
+                            body_name,
+                            pos: [0.0; 3],
+                            quat: [1.0, 0.0, 0.0, 0.0],
+                            primitive,
+                            rgba: cls.rgba,
+                            metallic: cls.metallic,
+                            roughness: cls.roughness,
+                            group: cls.group,
+                            is_visual: cls.is_visual,
+                            is_collision: cls.is_collision,
+                        });
+                    }
+                }
+                out
+            });
+
+            // 3. Populate static buffers only on first call or structural topology change
+            let topology_matches = snap.meshes.len() == meshes.len()
+                && snap.geoms.len() == template_geoms.len()
+                && snap
+                    .geoms
+                    .iter()
+                    .zip(template_geoms.iter())
+                    .all(|(a, b)| a.geom_id == b.geom_id);
+            if !topology_matches {
+                snap.meshes = meshes.clone();
+                snap.geoms = template_geoms.clone();
             }
 
-            // 2. Export live world-space geoms with accurate material RGBA/PBR & visual/collision tags (G3)
-            let ngeom = sys::actua_mj_model_ngeom(self.model).max(0) as usize;
-            let classified = scene_graph::classify_all_geoms(self.model);
-            let mut geoms = Vec::with_capacity(ngeom);
-            if ngeom > 0 {
-                let gtype = sys::actua_mj_model_geom_type(self.model);
-                let gbody = sys::actua_mj_model_geom_bodyid(self.model);
-                let gdata = sys::actua_mj_model_geom_dataid(self.model);
-                let gsize = sys::actua_mj_model_geom_size(self.model);
+            // 4. Refresh ONLY live world-space geom poses & camera extrinsics in place
+            if !snap.geoms.is_empty() {
                 let gxpos = sys::actua_mj_data_geom_xpos(self.data);
                 let gxmat = sys::actua_mj_data_geom_xmat(self.data);
-
-                for (gid, &cls) in classified.iter().enumerate().take(ngeom) {
-                    let gt = *gtype.add(gid);
-                    let sx = *gsize.add(gid * 3) as f32;
-                    let sy = *gsize.add(gid * 3 + 1) as f32;
-                    let sz = *gsize.add(gid * 3 + 2) as f32;
-                    let primitive = match gt {
-                        sys::mjGEOM_PLANE => RenderGeomPrimitive::Plane {
-                            half_size: [sx.max(2.0), sy.max(2.0)],
-                        },
-                        sys::mjGEOM_BOX => RenderGeomPrimitive::Box {
-                            half_extents: [sx, sy, sz],
-                        },
-                        sys::mjGEOM_SPHERE => RenderGeomPrimitive::Sphere { radius: sx },
-                        sys::mjGEOM_CAPSULE => RenderGeomPrimitive::Capsule {
-                            radius: sx,
-                            half_length: sy,
-                        },
-                        sys::mjGEOM_CYLINDER => RenderGeomPrimitive::Cylinder {
-                            radius: sx,
-                            half_height: sy,
-                        },
-                        sys::mjGEOM_ELLIPSOID => RenderGeomPrimitive::Ellipsoid {
-                            radii: [sx, sy, sz],
-                        },
-                        sys::mjGEOM_MESH => {
-                            let mid = *gdata.add(gid);
-                            if mid < 0 || (mid as usize) >= meshes.len() {
-                                continue;
-                            }
-                            RenderGeomPrimitive::Mesh {
-                                mesh_id: mid as usize,
-                            }
-                        }
-                        _ => continue,
-                    };
-                    let bid = (*gbody.add(gid)).max(0) as usize;
-                    let pos = [
+                for g in &mut snap.geoms {
+                    let gid = g.geom_id as usize;
+                    g.pos = [
                         *gxpos.add(gid * 3),
                         *gxpos.add(gid * 3 + 1),
                         *gxpos.add(gid * 3 + 2),
                     ];
                     let m = std::slice::from_raw_parts(gxmat.add(gid * 9), 9);
-                    let quat = xmat_row_major_to_quat_wxyz(m);
-                    let name = self
-                        .geom_id_to_name
-                        .get(gid)
-                        .cloned()
-                        .unwrap_or_else(|| format!("geom_{gid}"));
-                    let body_name = self
-                        .body_id_to_name
-                        .get(bid)
-                        .cloned()
-                        .unwrap_or_else(|| format!("body_{bid}"));
-                    geoms.push(RenderGeom {
-                        geom_id: gid as u32,
-                        body_id: bid as u32,
-                        name,
-                        body_name,
-                        pos,
-                        quat,
-                        primitive,
-                        rgba: cls.rgba,
-                        metallic: cls.metallic,
-                        roughness: cls.roughness,
-                        group: cls.group,
-                        is_visual: cls.is_visual,
-                        is_collision: cls.is_collision,
-                    });
+                    g.quat = xmat_row_major_to_quat_wxyz(m);
                 }
             }
-
-            RenderSnapshot {
-                geoms,
-                meshes,
-                cameras: self.camera_extrinsics(),
-            }
+            snap.cameras = self.camera_extrinsics();
         }
     }
 

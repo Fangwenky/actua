@@ -427,4 +427,27 @@ fn iso_flange_bracket_stl_is_strictly_watertight_and_within_spec() {
         "expected triangle count in 4500..=8000, got {}",
         mesh.triangles.len()
     );
+
+    // P2-2: Zero collinear / zero-area degenerate triangles (every triangle area > 1e-10 m^2)
+    let mut min_triangle_area = f64::INFINITY;
+    for &[i0, i1, i2] in &mesh.triangles {
+        let a = mesh.vertices[i0 as usize];
+        let b = mesh.vertices[i1 as usize];
+        let c = mesh.vertices[i2 as usize];
+        let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let cross = [
+            u[1] * v[2] - u[2] * v[1],
+            u[2] * v[0] - u[0] * v[2],
+            u[0] * v[1] - u[1] * v[0],
+        ];
+        let area = 0.5 * (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]).sqrt();
+        if area < min_triangle_area {
+            min_triangle_area = area;
+        }
+    }
+    assert!(
+        min_triangle_area > 1e-10,
+        "iso_flange_bracket.stl must have 0 degenerate triangles (min_triangle_area > 1e-10 m^2), got {min_triangle_area:.3e}"
+    );
 }

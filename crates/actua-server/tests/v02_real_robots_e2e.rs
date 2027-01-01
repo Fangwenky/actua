@@ -568,5 +568,109 @@ async fn e2e_presets_hot_reload_broadcast_and_upload_security_gates() {
         "oversized Content-Length must be rejected with 413"
     );
 
+    // 5. P0-1: Malicious Collada .dae with u64::MAX offset via POST /api/load -> clean 4xx JSON error, server stays alive
+    let evil_urdf = r#"<?xml version="1.0"?>
+<robot name="evil_dae_bot">
+  <link name="base_link">
+    <visual><geometry><mesh filename="evil.dae"/></geometry></visual>
+  </link>
+</robot>"#;
+    let evil_dae = r##"<?xml version="1.0" encoding="utf-8"?>
+<COLLADA version="1.4.1">
+  <library_geometries><geometry id="g"><mesh>
+    <source id="p"><float_array count="9">0 0 0 1 0 0 0 1 0</float_array></source>
+    <vertices id="v"><input semantic="POSITION" source="#p"/></vertices>
+    <triangles count="1">
+      <input semantic="VERTEX" source="#v" offset="18446744073709551615"/>
+      <p>0 1 2</p>
+    </triangles>
+  </mesh></geometry></library_geometries>
+</COLLADA>"##;
+    let evil_dae_payload = json!({
+        "entry": "evil.urdf",
+        "files": [
+            { "filename": "evil.urdf", "content_b64": encode_base64_std(evil_urdf.as_bytes()) },
+            { "filename": "evil.dae", "content_b64": encode_base64_std(evil_dae.as_bytes()) }
+        ]
+    })
+    .to_string();
+    let (st_dae, _, body_dae) = http_raw(
+        server.addr,
+        &format!(
+            "POST /api/load HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            evil_dae_payload.len(),
+            evil_dae_payload
+        ),
+    )
+    .await;
+    assert!(
+        (400..500).contains(&st_dae),
+        "malicious Collada u64::MAX offset must return clean 4xx, got {st_dae}: {body_dae}"
+    );
+    let dae_json: Value = serde_json::from_str(&body_dae).expect("valid JSON error body");
+    assert_eq!(dae_json["ok"], Value::Bool(false));
+
+    // Server must remain completely healthy after rejecting malicious Collada
+    let (st_health, _, _) = http_raw(
+        server.addr,
+        "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(
+        st_health, 200,
+        "server must remain alive after malicious .dae upload"
+    );
+
+    // 6. P2-1: files.len() > MAX_UPLOAD_FILES rejected BEFORE base64 decoding any payload
+    let too_many_files: Vec<Value> = (0..129)
+        .map(|i| {
+            json!({
+                "filename": format!("f_{i}.stl"),
+                "content_b64": "!!!NOT_VALID_BASE64!!!"
+            })
+        })
+        .collect();
+    let many_payload = json!({ "files": too_many_files }).to_string();
+    let (st_many, _, body_many) = http_raw(
+        server.addr,
+        &format!(
+            "POST /api/load HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            many_payload.len(),
+            many_payload
+        ),
+    )
+    .await;
+    assert!(
+        st_many == 413 || st_many == 400,
+        "expected 413/400 for >MAX_UPLOAD_FILES, got {st_many}: {body_many}"
+    );
+    assert!(
+        body_many.contains("maximum file count"),
+        "file count check must trigger before base64 decoding, got: {body_many}"
+    );
+
+    // P2-1: Case-insensitive duplicate upload filenames & trailing-dot filename rejected over HTTP
+    let dup_payload = json!({
+        "files": [
+            { "filename": "Mesh.stl", "content_b64": encode_base64_std(b"abc") },
+            { "filename": "mesh.stl", "content_b64": encode_base64_std(b"def") }
+        ]
+    })
+    .to_string();
+    let (st_dup, _, body_dup) = http_raw(
+        server.addr,
+        &format!(
+            "POST /api/load HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            dup_payload.len(),
+            dup_payload
+        ),
+    )
+    .await;
+    assert_eq!(
+        st_dup, 400,
+        "case-insensitive duplicate must return 400: {body_dup}"
+    );
+    assert!(body_dup.contains("duplicate"));
+
     server.shutdown();
 }

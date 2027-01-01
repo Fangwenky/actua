@@ -533,11 +533,12 @@ impl SanitizeCtx {
         let xml_dir = canon_path.parent().unwrap_or_else(|| Path::new("."));
 
         // Pass 1: Discover root tag type (URDF `<robot>` vs MJCF `<mujoco>`), whether URDF
-        // already declares `<mujoco>`, and validate/inherit `<compiler>` dirs (G6 + G7a).
-        let (is_urdf, has_mujoco_tag, compiler_dirs) =
+        // already declares `<mujoco>` and/or `<compiler>`, and validate/inherit `<compiler>` dirs (G6 + G7a).
+        let (is_urdf, has_mujoco_tag, has_compiler_tag, compiler_dirs) =
             self.collect_compiler_dirs(&xml, xml_dir, &label, parent_dirs)?;
         let urdf_strippath = compiler_dirs.strippath.unwrap_or(is_urdf);
         let mut urdf_mujoco_injected = !is_urdf || has_mujoco_tag;
+        let mut urdf_compiler_injected = !is_urdf || !has_mujoco_tag || has_compiler_tag;
 
         // Pass 2: Rewrite tags, strip `<compiler meshdir/assetdir/texturedir>`, inject URDF
         // `<mujoco><compiler .../>` (G7a) & missing `<mesh name="..."/>` (G1), and preload all nested refs.
@@ -745,6 +746,25 @@ impl SanitizeCtx {
                 touched = true;
             }
 
+            // P2-3: If a URDF has `<mujoco/>` (self-closing) without `<compiler/>`, expand it to include `<compiler .../>`.
+            if !urdf_compiler_injected && tag_lower == "mujoco" && parsed.self_closing {
+                out.push('<');
+                out.push_str(&parsed.name);
+                for (name, quote, val) in new_attrs {
+                    out.push(' ');
+                    out.push_str(&name);
+                    out.push('=');
+                    out.push(quote);
+                    out.push_str(&val);
+                    out.push(quote);
+                }
+                out.push_str(
+                    "><compiler strippath=\"false\" discardvisual=\"false\" fusestatic=\"false\" balanceinertia=\"true\"/></mujoco>",
+                );
+                urdf_compiler_injected = true;
+                continue;
+            }
+
             if !touched {
                 out.push_str(&xml[lt..parsed.end_offset]);
             } else {
@@ -771,6 +791,12 @@ impl SanitizeCtx {
                     "\n  <mujoco><compiler strippath=\"false\" discardvisual=\"false\" fusestatic=\"false\" balanceinertia=\"true\"/></mujoco>",
                 );
                 urdf_mujoco_injected = true;
+            } else if !urdf_compiler_injected && tag_lower == "mujoco" && !parsed.self_closing {
+                // P2-3: URDF has `<mujoco>...</mujoco>` without `<compiler/>`: inject `<compiler .../>` inside `<mujoco>`.
+                out.push_str(
+                    "\n    <compiler strippath=\"false\" discardvisual=\"false\" fusestatic=\"false\" balanceinertia=\"true\"/>",
+                );
+                urdf_compiler_injected = true;
             }
         }
 
@@ -783,11 +809,12 @@ impl SanitizeCtx {
         xml_dir: &Path,
         label: &str,
         parent_dirs: Option<&CompilerDirs>,
-    ) -> Result<(bool, bool, CompilerDirs), RobotXmlError> {
+    ) -> Result<(bool, bool, bool, CompilerDirs), RobotXmlError> {
         let mut dirs = parent_dirs.cloned().unwrap_or_default();
         let mut root_tag_seen = false;
         let mut is_urdf = false;
         let mut has_mujoco_tag = false;
+        let mut has_compiler_tag = false;
 
         let mut pos = 0;
         let bytes = xml.as_bytes();
@@ -853,6 +880,7 @@ impl SanitizeCtx {
             }
 
             if tag_lower == "compiler" {
+                has_compiler_tag = true;
                 for attr in &parsed.attrs {
                     let aname = attr.name.to_ascii_lowercase();
                     let decoded = unescape_xml_attr(&attr.raw_value, label)?;
@@ -876,7 +904,7 @@ impl SanitizeCtx {
             }
         }
 
-        Ok((is_urdf, has_mujoco_tag, dirs))
+        Ok((is_urdf, has_mujoco_tag, has_compiler_tag, dirs))
     }
 
     fn resolve_compiler_dir(&self, raw: &str, xml_dir: &Path) -> Result<PathBuf, RobotXmlError> {
@@ -1739,6 +1767,58 @@ f 3 1 4
             load_and_sanitize_robot_xml(&mesh_drive_rel, &roots),
             Err(RobotXmlError::SandboxViolation { .. })
         ));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn urdf_with_mujoco_block_lacking_compiler_tag_injects_compiler_defaults() {
+        let base = std::env::temp_dir().join(format!(
+            "actua-urdf-mujoco-no-compiler-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let urdf_open = base.join("with_mujoco_block.urdf");
+        fs::write(
+            &urdf_open,
+            r#"<robot name="demo">
+  <mujoco>
+    <option gravity="0 0 -9.81"/>
+  </mujoco>
+  <link name="base_link"/>
+</robot>"#,
+        )
+        .unwrap();
+        let san_open =
+            load_and_sanitize_robot_xml(&urdf_open, std::slice::from_ref(&base)).unwrap();
+        assert!(
+            san_open.xml_content.contains(
+                r#"<compiler strippath="false" discardvisual="false" fusestatic="false" balanceinertia="true"/>"#
+            ),
+            "expected <compiler .../> injected inside <mujoco>, got:\n{}",
+            san_open.xml_content
+        );
+        assert!(san_open
+            .xml_content
+            .contains(r#"<option gravity="0 0 -9.81"/>"#));
+
+        let urdf_self = base.join("with_self_closing_mujoco.urdf");
+        fs::write(
+            &urdf_self,
+            r#"<robot name="demo"><mujoco/><link name="base_link"/></robot>"#,
+        )
+        .unwrap();
+        let san_self =
+            load_and_sanitize_robot_xml(&urdf_self, std::slice::from_ref(&base)).unwrap();
+        assert!(
+            san_self.xml_content.contains(
+                r#"<mujoco><compiler strippath="false" discardvisual="false" fusestatic="false" balanceinertia="true"/></mujoco>"#
+            ),
+            "expected self-closing <mujoco/> expanded with <compiler .../>, got:\n{}",
+            san_self.xml_content
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

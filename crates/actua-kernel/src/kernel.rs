@@ -370,6 +370,11 @@ pub trait SimKernel {
     fn render_snapshot(&self) -> RenderSnapshot {
         RenderSnapshot::default()
     }
+    /// Update an existing `RenderSnapshot` in place, reusing cached static mesh geometry
+    /// and refreshing only live geom world transforms and camera extrinsics.
+    fn update_render_snapshot(&self, snap: &mut RenderSnapshot) {
+        *snap = self.render_snapshot();
+    }
     fn solver_max_iters(&self) -> u32;
     fn has_non_finite_state(&self) -> bool;
 

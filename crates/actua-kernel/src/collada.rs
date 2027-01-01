@@ -12,8 +12,16 @@ use std::fmt::Write as _;
 
 /// Maximum Collada XML input size accepted (32 MiB).
 pub const MAX_DAE_INPUT_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum Wavefront OBJ output size emitted (32 MiB).
+pub const MAX_DAE_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum `<input offset="...">` value accepted in a primitive block.
+const MAX_DAE_OFFSET: usize = 64;
 /// Maximum total float scalars accepted across all `<float_array>` nodes.
 const MAX_DAE_FLOATS: usize = 3_000_000;
+/// Maximum total emitted vertices across all sources.
+const MAX_DAE_VERTICES: usize = 500_000;
+/// Maximum total emitted normals across all sources.
+const MAX_DAE_NORMALS: usize = 500_000;
 /// Maximum output triangles accepted per `.dae` mesh.
 const MAX_DAE_TRIANGLES: usize = 500_000;
 
@@ -35,8 +43,32 @@ fn transform_axis(v: [f64; 3], up: UpAxis) -> [f64; 3] {
     }
 }
 
+fn parse_strict_usize_list(text: &str, label: &str, tag: &str) -> Result<Vec<usize>, String> {
+    let mut out = Vec::new();
+    for tok in text.split_whitespace() {
+        if tok.starts_with('-') || tok.starts_with('+') {
+            return Err(format!(
+                "Collada '{label}' has invalid signed integer token '{tok}' in <{tag}>"
+            ));
+        }
+        let val = tok.parse::<usize>().map_err(|_| {
+            format!("Collada '{label}' has invalid integer token '{tok}' in <{tag}>")
+        })?;
+        out.push(val);
+    }
+    Ok(out)
+}
+
 /// Convert raw Collada `.dae` XML bytes into Wavefront `.obj` ASCII bytes in memory.
 pub fn convert_dae_to_obj(bytes: &[u8], label: &str) -> Result<Vec<u8>, String> {
+    convert_dae_to_obj_with_limits(bytes, label, MAX_DAE_OUTPUT_BYTES)
+}
+
+fn convert_dae_to_obj_with_limits(
+    bytes: &[u8],
+    label: &str,
+    max_output_bytes: usize,
+) -> Result<Vec<u8>, String> {
     if bytes.len() > MAX_DAE_INPUT_BYTES {
         return Err(format!(
             "Collada '{label}' exceeds maximum size limit ({MAX_DAE_INPUT_BYTES} bytes)"
@@ -62,8 +94,13 @@ pub fn convert_dae_to_obj(bytes: &[u8], label: &str) -> Result<Vec<u8>, String> 
     }
     let up_axis = parse_up_axis(xml);
 
-    let mut obj = String::with_capacity(4096);
+    let mut obj = String::with_capacity(4096.min(max_output_bytes));
     obj.push_str("# Converted from Collada (.dae) by Actua\n");
+    if obj.len() > max_output_bytes {
+        return Err(format!(
+            "Collada '{label}' OBJ output exceeds maximum size limit ({max_output_bytes} bytes)"
+        ));
+    }
 
     let mut total_verts: usize = 0;
     let mut total_norms: usize = 0;
@@ -122,6 +159,11 @@ pub fn convert_dae_to_obj(bytes: &[u8], label: &str) -> Result<Vec<u8>, String> 
             }
         }
 
+        // Deduplicate emitted <source> arrays within this <mesh> so multiple primitive groups
+        // referencing the same <source> never cause OOM amplification.
+        let mut emitted_pos_sources: HashMap<String, (usize, usize)> = HashMap::new();
+        let mut emitted_norm_sources: HashMap<String, (usize, usize)> = HashMap::new();
+
         // Process <triangles>, <polylist>, and <polygons> primitive groups
         for prim_tag in ["triangles", "polylist", "polygons"] {
             let mut p_pos = 0usize;
@@ -139,9 +181,28 @@ pub fn convert_dae_to_obj(bytes: &[u8], label: &str) -> Result<Vec<u8>, String> 
                     let sem = get_attr(inp, "semantic")
                         .unwrap_or_default()
                         .to_ascii_uppercase();
-                    let off = get_attr(inp, "offset")
-                        .and_then(|s| s.parse::<usize>().ok())
-                        .unwrap_or(0);
+                    let off = match get_attr(inp, "offset") {
+                        Some(raw_off) => {
+                            let trimmed = raw_off.trim();
+                            if trimmed.starts_with('-') || trimmed.starts_with('+') {
+                                return Err(format!(
+                                    "Collada '{label}' has invalid signed offset '{raw_off}' in <{prim_tag}>"
+                                ));
+                            }
+                            let parsed = trimmed.parse::<usize>().map_err(|_| {
+                                format!(
+                                    "Collada '{label}' has invalid offset '{raw_off}' in <{prim_tag}>"
+                                )
+                            })?;
+                            if parsed > MAX_DAE_OFFSET {
+                                return Err(format!(
+                                    "Collada '{label}' offset {parsed} exceeds maximum ({MAX_DAE_OFFSET}) in <{prim_tag}>"
+                                ));
+                            }
+                            parsed
+                        }
+                        None => 0,
+                    };
                     max_offset = max_offset.max(off);
                     let src =
                         get_attr(inp, "source").map(|s| s.trim_start_matches('#').to_string());
@@ -171,67 +232,118 @@ pub fn convert_dae_to_obj(bytes: &[u8], label: &str) -> Result<Vec<u8>, String> 
                 let (Some(v_off), Some(v_src_id)) = (vert_offset, vert_source_id) else {
                     continue;
                 };
-                let Some(pos_floats) = sources.get(&v_src_id) else {
-                    continue;
-                };
-                let pos_count = pos_floats.len() / 3;
-                if pos_count < 3 {
-                    continue;
-                }
 
-                let v_base_1 = total_verts + 1;
-                for i in 0..pos_count {
-                    let raw = [
-                        pos_floats[i * 3] * unit_scale,
-                        pos_floats[i * 3 + 1] * unit_scale,
-                        pos_floats[i * 3 + 2] * unit_scale,
-                    ];
-                    let p = transform_axis(raw, up_axis);
-                    let _ = writeln!(obj, "v {:.6} {:.6} {:.6}", p[0], p[1], p[2]);
-                }
-                total_verts += pos_count;
-
-                let norm_info = norm_offset.and_then(|n_off| {
-                    let n_src_id = norm_source_id.as_ref()?;
-                    let n_floats = sources.get(n_src_id)?;
-                    let n_count = n_floats.len() / 3;
-                    if n_count == 0 {
-                        return None;
+                let (v_base_1, pos_count) = if let Some(&cached) =
+                    emitted_pos_sources.get(&v_src_id)
+                {
+                    cached
+                } else {
+                    let Some(pos_floats) = sources.get(&v_src_id) else {
+                        continue;
+                    };
+                    let pos_count = pos_floats.len() / 3;
+                    if pos_count < 3 {
+                        continue;
                     }
-                    let n_base_1 = total_norms + 1;
-                    for i in 0..n_count {
-                        let raw = [n_floats[i * 3], n_floats[i * 3 + 1], n_floats[i * 3 + 2]];
-                        let mut n = transform_axis(raw, up_axis);
-                        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-                        if len > 1e-12 {
-                            n[0] /= len;
-                            n[1] /= len;
-                            n[2] /= len;
-                        } else {
-                            n = [0.0, 0.0, 1.0];
+                    let new_total_verts = total_verts
+                        .checked_add(pos_count)
+                        .ok_or_else(|| format!("Collada '{label}' vertex count overflow"))?;
+                    if new_total_verts > MAX_DAE_VERTICES {
+                        return Err(format!(
+                            "Collada '{label}' exceeds maximum vertex count ({MAX_DAE_VERTICES})"
+                        ));
+                    }
+                    let v_base_1 = total_verts
+                        .checked_add(1)
+                        .ok_or_else(|| format!("Collada '{label}' vertex index overflow"))?;
+                    for i in 0..pos_count {
+                        let raw = [
+                            pos_floats[i * 3] * unit_scale,
+                            pos_floats[i * 3 + 1] * unit_scale,
+                            pos_floats[i * 3 + 2] * unit_scale,
+                        ];
+                        let p = transform_axis(raw, up_axis);
+                        let _ = writeln!(obj, "v {:.6} {:.6} {:.6}", p[0], p[1], p[2]);
+                        if obj.len() > max_output_bytes {
+                            return Err(format!(
+                                "Collada '{label}' OBJ output exceeds maximum size limit ({max_output_bytes} bytes)"
+                            ));
                         }
-                        let _ = writeln!(obj, "vn {:.6} {:.6} {:.6}", n[0], n[1], n[2]);
                     }
-                    total_norms += n_count;
-                    Some((n_off, n_base_1, n_count))
-                });
+                    total_verts = new_total_verts;
+                    emitted_pos_sources.insert(v_src_id.clone(), (v_base_1, pos_count));
+                    (v_base_1, pos_count)
+                };
 
-                let stride = max_offset + 1;
+                let norm_info: Option<(usize, usize, usize)> = if let Some(n_off) = norm_offset {
+                    if let Some(ref n_src_id) = norm_source_id {
+                        if let Some(&(n_base_1, n_count)) = emitted_norm_sources.get(n_src_id) {
+                            Some((n_off, n_base_1, n_count))
+                        } else if let Some(n_floats) = sources.get(n_src_id) {
+                            let n_count = n_floats.len() / 3;
+                            if n_count == 0 {
+                                None
+                            } else {
+                                let new_total_norms =
+                                    total_norms.checked_add(n_count).ok_or_else(|| {
+                                        format!("Collada '{label}' normal count overflow")
+                                    })?;
+                                if new_total_norms > MAX_DAE_NORMALS {
+                                    return Err(format!(
+                                        "Collada '{label}' exceeds maximum normal count ({MAX_DAE_NORMALS})"
+                                    ));
+                                }
+                                let n_base_1 = total_norms.checked_add(1).ok_or_else(|| {
+                                    format!("Collada '{label}' normal index overflow")
+                                })?;
+                                for i in 0..n_count {
+                                    let raw =
+                                        [n_floats[i * 3], n_floats[i * 3 + 1], n_floats[i * 3 + 2]];
+                                    let mut n = transform_axis(raw, up_axis);
+                                    let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                                    if len > 1e-12 {
+                                        n[0] /= len;
+                                        n[1] /= len;
+                                        n[2] /= len;
+                                    } else {
+                                        n = [0.0, 0.0, 1.0];
+                                    }
+                                    let _ = writeln!(obj, "vn {:.6} {:.6} {:.6}", n[0], n[1], n[2]);
+                                    if obj.len() > max_output_bytes {
+                                        return Err(format!(
+                                            "Collada '{label}' OBJ output exceeds maximum size limit ({max_output_bytes} bytes)"
+                                        ));
+                                    }
+                                }
+                                total_norms = new_total_norms;
+                                emitted_norm_sources.insert(n_src_id.clone(), (n_base_1, n_count));
+                                Some((n_off, n_base_1, n_count))
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let stride = max_offset.checked_add(1).ok_or_else(|| {
+                    format!("Collada '{label}' input stride overflow in <{prim_tag}>")
+                })?;
                 let mut vc_pos = 0usize;
                 let vcounts: Option<Vec<usize>> =
-                    find_next_element_body(p_body, "vcount", &mut vc_pos).map(|s| {
-                        s.split_whitespace()
-                            .filter_map(|t| t.parse::<usize>().ok())
-                            .collect()
-                    });
+                    if let Some(s) = find_next_element_body(p_body, "vcount", &mut vc_pos) {
+                        Some(parse_strict_usize_list(s, label, "vcount")?)
+                    } else {
+                        None
+                    };
 
                 let mut p_tag_pos = 0usize;
                 while let Some(p_indices_str) = find_next_element_body(p_body, "p", &mut p_tag_pos)
                 {
-                    let indices: Vec<usize> = p_indices_str
-                        .split_whitespace()
-                        .filter_map(|t| t.parse::<usize>().ok())
-                        .collect();
+                    let indices = parse_strict_usize_list(p_indices_str, label, "p")?;
 
                     let poly_sizes: Vec<usize> = if prim_tag == "triangles" {
                         let n_verts_in_p = indices.len() / stride;
@@ -250,54 +362,114 @@ pub fn convert_dae_to_obj(bytes: &[u8], label: &str) -> Result<Vec<u8>, String> 
 
                     let mut cursor = 0usize;
                     for poly_n in poly_sizes {
-                        if poly_n < 3 || cursor + poly_n * stride > indices.len() {
-                            cursor = cursor.saturating_add(poly_n * stride);
+                        let poly_span = poly_n.checked_mul(stride).ok_or_else(|| {
+                            format!(
+                                "Collada '{label}' polygon index span overflow ({poly_n} * {stride})"
+                            )
+                        })?;
+                        let next_cursor = cursor.checked_add(poly_span).ok_or_else(|| {
+                            format!("Collada '{label}' polygon index cursor overflow")
+                        })?;
+                        if next_cursor > indices.len() {
+                            return Err(format!(
+                                "Collada '{label}' <p> index list truncated: need {next_cursor} entries, got {}",
+                                indices.len()
+                            ));
+                        }
+                        if poly_n < 3 {
+                            cursor = next_cursor;
                             continue;
                         }
                         // Fan triangulation: (0, k, k+1)
                         for k in 1..(poly_n - 1) {
-                            total_tris += 1;
+                            total_tris = total_tris.checked_add(1).ok_or_else(|| {
+                                format!("Collada '{label}' triangle count overflow")
+                            })?;
                             if total_tris > MAX_DAE_TRIANGLES {
                                 return Err(format!(
                                     "Collada '{label}' exceeds maximum triangle count ({MAX_DAE_TRIANGLES})"
                                 ));
                             }
                             let c0 = cursor;
-                            let c1 = cursor + k * stride;
-                            let c2 = cursor + (k + 1) * stride;
-                            let v0 = indices[c0 + v_off];
-                            let v1 = indices[c1 + v_off];
-                            let v2 = indices[c2 + v_off];
+                            let off1 = k.checked_mul(stride).ok_or_else(|| {
+                                format!("Collada '{label}' index offset overflow")
+                            })?;
+                            let off2 = k
+                                .checked_add(1)
+                                .and_then(|kp1| kp1.checked_mul(stride))
+                                .ok_or_else(|| {
+                                    format!("Collada '{label}' index offset overflow")
+                                })?;
+                            let c1 = cursor.checked_add(off1).ok_or_else(|| {
+                                format!("Collada '{label}' index cursor overflow")
+                            })?;
+                            let c2 = cursor.checked_add(off2).ok_or_else(|| {
+                                format!("Collada '{label}' index cursor overflow")
+                            })?;
+                            let i0 = c0.checked_add(v_off).ok_or_else(|| {
+                                format!("Collada '{label}' vertex offset overflow")
+                            })?;
+                            let i1 = c1.checked_add(v_off).ok_or_else(|| {
+                                format!("Collada '{label}' vertex offset overflow")
+                            })?;
+                            let i2 = c2.checked_add(v_off).ok_or_else(|| {
+                                format!("Collada '{label}' vertex offset overflow")
+                            })?;
+                            let v0 = indices[i0];
+                            let v1 = indices[i1];
+                            let v2 = indices[i2];
                             if v0 >= pos_count || v1 >= pos_count || v2 >= pos_count {
-                                continue;
+                                return Err(format!(
+                                    "Collada '{label}' vertex index out of bounds (count={pos_count}, got {v0}/{v1}/{v2})"
+                                ));
                             }
+                            let fv0 = v_base_1.checked_add(v0).ok_or_else(|| {
+                                format!("Collada '{label}' OBJ vertex index overflow")
+                            })?;
+                            let fv1 = v_base_1.checked_add(v1).ok_or_else(|| {
+                                format!("Collada '{label}' OBJ vertex index overflow")
+                            })?;
+                            let fv2 = v_base_1.checked_add(v2).ok_or_else(|| {
+                                format!("Collada '{label}' OBJ vertex index overflow")
+                            })?;
                             if let Some((n_off, n_base_1, n_count)) = norm_info {
-                                let n0 = indices[c0 + n_off];
-                                let n1 = indices[c1 + n_off];
-                                let n2 = indices[c2 + n_off];
-                                if n0 < n_count && n1 < n_count && n2 < n_count {
-                                    let _ = writeln!(
-                                        obj,
-                                        "f {}//{} {}//{} {}//{}",
-                                        v_base_1 + v0,
-                                        n_base_1 + n0,
-                                        v_base_1 + v1,
-                                        n_base_1 + n1,
-                                        v_base_1 + v2,
-                                        n_base_1 + n2
-                                    );
-                                    continue;
+                                let ni0 = c0.checked_add(n_off).ok_or_else(|| {
+                                    format!("Collada '{label}' normal offset overflow")
+                                })?;
+                                let ni1 = c1.checked_add(n_off).ok_or_else(|| {
+                                    format!("Collada '{label}' normal offset overflow")
+                                })?;
+                                let ni2 = c2.checked_add(n_off).ok_or_else(|| {
+                                    format!("Collada '{label}' normal offset overflow")
+                                })?;
+                                let n0 = indices[ni0];
+                                let n1 = indices[ni1];
+                                let n2 = indices[ni2];
+                                if n0 >= n_count || n1 >= n_count || n2 >= n_count {
+                                    return Err(format!(
+                                        "Collada '{label}' normal index out of bounds (count={n_count}, got {n0}/{n1}/{n2})"
+                                    ));
                                 }
+                                let fn0 = n_base_1.checked_add(n0).ok_or_else(|| {
+                                    format!("Collada '{label}' OBJ normal index overflow")
+                                })?;
+                                let fn1 = n_base_1.checked_add(n1).ok_or_else(|| {
+                                    format!("Collada '{label}' OBJ normal index overflow")
+                                })?;
+                                let fn2 = n_base_1.checked_add(n2).ok_or_else(|| {
+                                    format!("Collada '{label}' OBJ normal index overflow")
+                                })?;
+                                let _ = writeln!(obj, "f {fv0}//{fn0} {fv1}//{fn1} {fv2}//{fn2}");
+                            } else {
+                                let _ = writeln!(obj, "f {fv0} {fv1} {fv2}");
                             }
-                            let _ = writeln!(
-                                obj,
-                                "f {} {} {}",
-                                v_base_1 + v0,
-                                v_base_1 + v1,
-                                v_base_1 + v2
-                            );
+                            if obj.len() > max_output_bytes {
+                                return Err(format!(
+                                    "Collada '{label}' OBJ output exceeds maximum size limit ({max_output_bytes} bytes)"
+                                ));
+                            }
                         }
-                        cursor += poly_n * stride;
+                        cursor = next_cursor;
                     }
                 }
             }
@@ -503,5 +675,159 @@ mod tests {
     fn rejects_collada_xxe_doctype() {
         let evil = b"<!DOCTYPE x [ <!ENTITY e SYSTEM \"file:///etc/passwd\"> ]><COLLADA/>";
         assert!(convert_dae_to_obj(evil, "evil.dae").is_err());
+    }
+
+    #[test]
+    fn rejects_u64_max_offset_without_overflow_or_div_by_zero() {
+        let dae = r##"<?xml version="1.0" encoding="utf-8"?>
+<COLLADA version="1.4.1">
+  <library_geometries><geometry id="g"><mesh>
+    <source id="p"><float_array count="9">0 0 0 1 0 0 0 1 0</float_array></source>
+    <vertices id="v"><input semantic="POSITION" source="#p"/></vertices>
+    <triangles count="1">
+      <input semantic="VERTEX" source="#v" offset="18446744073709551615"/>
+      <p>0 1 2</p>
+    </triangles>
+  </mesh></geometry></library_geometries>
+</COLLADA>"##;
+        let err = convert_dae_to_obj(dae.as_bytes(), "overflow_offset.dae")
+            .expect_err("u64::MAX offset must return Err without panic/div-by-zero");
+        assert!(
+            err.contains("offset") || err.contains("invalid"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn rejects_vcount_stride_mul_overflow() {
+        let dae = r##"<?xml version="1.0" encoding="utf-8"?>
+<COLLADA version="1.4.1">
+  <library_geometries><geometry id="g"><mesh>
+    <source id="p"><float_array count="9">0 0 0 1 0 0 0 1 0</float_array></source>
+    <source id="n"><float_array count="3">0 0 1</float_array></source>
+    <vertices id="v"><input semantic="POSITION" source="#p"/></vertices>
+    <polylist count="1">
+      <input semantic="VERTEX" source="#v" offset="0"/>
+      <input semantic="NORMAL" source="#n" offset="1"/>
+      <vcount>9223372036854775808</vcount>
+      <p>0 0 1 0 2 0</p>
+    </polylist>
+  </mesh></geometry></library_geometries>
+</COLLADA>"##;
+        let err = convert_dae_to_obj(dae.as_bytes(), "overflow_vcount.dae")
+            .expect_err("vcount * stride overflow must return Err");
+        assert!(
+            err.contains("overflow") || err.contains("invalid") || err.contains("truncated"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn rejects_negative_non_numeric_and_oob_tokens_in_p_and_vcount() {
+        let bad_cases = [
+            // Negative token in <p>
+            (
+                "neg_p.dae",
+                "<vcount>3</vcount><p>0 0 -1 0 2 0</p>",
+                "signed integer",
+            ),
+            // Non-numeric token in <p>
+            (
+                "nan_p.dae",
+                "<vcount>3</vcount><p>0 0 foo 0 2 0</p>",
+                "invalid integer",
+            ),
+            // Negative token in <vcount>
+            (
+                "neg_vc.dae",
+                "<vcount>-3</vcount><p>0 0 1 0 2 0</p>",
+                "signed integer",
+            ),
+            // Non-numeric token in <vcount>
+            (
+                "nan_vc.dae",
+                "<vcount>abc</vcount><p>0 0 1 0 2 0</p>",
+                "invalid integer",
+            ),
+            // Out-of-bounds vertex index in <p>
+            (
+                "oob_v.dae",
+                "<vcount>3</vcount><p>0 0 99 0 2 0</p>",
+                "out of bounds",
+            ),
+        ];
+
+        for (name, body_snippet, expected_substr) in bad_cases {
+            let dae = format!(
+                r##"<?xml version="1.0" encoding="utf-8"?>
+<COLLADA version="1.4.1">
+  <library_geometries><geometry id="g"><mesh>
+    <source id="p"><float_array count="9">0 0 0 1 0 0 0 1 0</float_array></source>
+    <source id="n"><float_array count="3">0 0 1</float_array></source>
+    <vertices id="v"><input semantic="POSITION" source="#p"/></vertices>
+    <polylist count="1">
+      <input semantic="VERTEX" source="#v" offset="0"/>
+      <input semantic="NORMAL" source="#n" offset="1"/>
+      {body_snippet}
+    </polylist>
+  </mesh></geometry></library_geometries>
+</COLLADA>"##
+            );
+            let err = convert_dae_to_obj(dae.as_bytes(), name).unwrap_err();
+            assert!(
+                err.contains(expected_substr),
+                "case '{name}': expected error containing '{expected_substr}', got '{err}'"
+            );
+        }
+    }
+
+    #[test]
+    fn deduplicates_shared_sources_across_primitives_and_rejects_oversized_output() {
+        // 50 <triangles> blocks referencing the exact same 4-vertex <source>
+        let mut prims = String::new();
+        for _ in 0..50 {
+            prims.push_str(
+                r##"<triangles count="1">
+      <input semantic="VERTEX" source="#tet-vertices" offset="0"/>
+      <input semantic="NORMAL" source="#tet-normals" offset="1"/>
+      <p>0 0 1 0 2 0</p>
+    </triangles>"##,
+            );
+        }
+        let dae = format!(
+            r##"<?xml version="1.0" encoding="utf-8"?>
+<COLLADA version="1.4.1">
+  <library_geometries><geometry id="g"><mesh>
+    <source id="tet-positions"><float_array count="12">0 0 0 1 0 0 0 1 0 0 0 1</float_array></source>
+    <source id="tet-normals"><float_array count="6">0 0 1 0 1 0</float_array></source>
+    <vertices id="tet-vertices"><input semantic="POSITION" source="#tet-positions"/></vertices>
+    {prims}
+  </mesh></geometry></library_geometries>
+</COLLADA>"##
+        );
+
+        let obj_bytes = convert_dae_to_obj(dae.as_bytes(), "shared.dae").unwrap();
+        let obj_str = String::from_utf8(obj_bytes).unwrap();
+        let v_lines = obj_str.lines().filter(|l| l.starts_with("v ")).count();
+        let vn_lines = obj_str.lines().filter(|l| l.starts_with("vn ")).count();
+        let f_lines = obj_str.lines().filter(|l| l.starts_with("f ")).count();
+        assert_eq!(
+            v_lines, 4,
+            "shared vertex source must be emitted ONCE (not 50x), got {v_lines}"
+        );
+        assert_eq!(
+            vn_lines, 2,
+            "shared normal source must be emitted ONCE (not 50x), got {vn_lines}"
+        );
+        assert_eq!(f_lines, 50, "all 50 primitive triangles must be emitted");
+        assert!(obj_str.contains("f 1//1 2//1 3//1"));
+
+        // Oversized OBJ output cap cleanly returns Err without OOM
+        let err = convert_dae_to_obj_with_limits(dae.as_bytes(), "oversized.dae", 256)
+            .expect_err("oversized OBJ output must be cleanly rejected");
+        assert!(
+            err.contains("exceeds maximum size limit"),
+            "unexpected error: {err}"
+        );
     }
 }

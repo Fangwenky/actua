@@ -14,6 +14,7 @@ use crate::robot_manifests::{
 };
 use sha2::{Digest, Sha256};
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -144,6 +145,32 @@ pub fn verify_file_sha256(path: &Path, expected_sha256: &str) -> Result<bool, St
     Ok(sha256_hex(&bytes).eq_ignore_ascii_case(expected_sha256))
 }
 
+/// Build hardened `curl` arguments enforcing HTTPS-only, bounded redirects, timeouts,
+/// max filesize (64 MiB), and `--` option terminator before the URL.
+fn build_curl_args(url: &str, dest: &Path) -> Vec<OsString> {
+    vec![
+        OsString::from("-fsSL"),
+        OsString::from("--retry"),
+        OsString::from("3"),
+        OsString::from("--proto"),
+        OsString::from("=https"),
+        OsString::from("--proto-redir"),
+        OsString::from("=https"),
+        OsString::from("--max-redirs"),
+        OsString::from("3"),
+        OsString::from("--connect-timeout"),
+        OsString::from("15"),
+        OsString::from("--max-time"),
+        OsString::from("120"),
+        OsString::from("--max-filesize"),
+        OsString::from("67108864"),
+        OsString::from("-o"),
+        dest.as_os_str().to_os_string(),
+        OsString::from("--"),
+        OsString::from(url),
+    ]
+}
+
 fn download_url_to_file(url: &str, dest: &Path) -> Result<(), String> {
     if !is_allowlisted_url(url) {
         return Err(format!("blocked non-allowlisted URL '{url}'"));
@@ -154,9 +181,7 @@ fn download_url_to_file(url: &str, dest: &Path) -> Result<(), String> {
         "curl"
     };
     let status = Command::new(curl_bin)
-        .args(["-fsSL", "--retry", "3", "--proto", "=https", "-o"])
-        .arg(dest)
-        .arg(url)
+        .args(build_curl_args(url, dest))
         .status()
         .map_err(|e| format!("failed to execute {curl_bin}: {e}"))?;
     if !status.success() {
@@ -165,6 +190,79 @@ fn download_url_to_file(url: &str, dest: &Path) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Reject any existing symlink (including dangling symlinks) at `path`.
+fn reject_if_symlink(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to write through symlink destination '{}'",
+                    path.display()
+                ));
+            }
+            if meta.is_dir() {
+                return Err(format!(
+                    "destination '{}' is a directory, expected regular file",
+                    path.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "failed to inspect destination '{}': {e}",
+            path.display()
+        )),
+    }
+}
+
+/// Validate `rel_path`, create parent directories safely inside `canon_base`, verify that the
+/// canonical parent stays within `canon_base`, and reject any symlink (including dangling)
+/// at the intermediate directories or final destination path.
+fn prepare_safe_dest_path(canon_base: &Path, rel_path: &str) -> Result<PathBuf, String> {
+    validate_relative_asset_path(rel_path)?;
+    let dest_path = canon_base.join(rel_path);
+    if !dest_path.starts_with(canon_base) {
+        return Err(format!("path traversal blocked for '{rel_path}'"));
+    }
+
+    // Check existing parent directory prefix components for symlinks before creating subdirectories
+    // so an escaping symlink directory cannot cause directory creation outside `canon_base`.
+    if let Some(rel_parent) = Path::new(rel_path).parent() {
+        let mut walk = canon_base.to_path_buf();
+        for comp in rel_parent.components() {
+            if let Component::Normal(part) = comp {
+                walk.push(part);
+                if let Ok(meta) = fs::symlink_metadata(&walk) {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "destination parent symlink rejected at '{}'",
+                            walk.display()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(parent) = dest_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create directory '{}': {e}", parent.display()))?;
+        let canon_parent = fs::canonicalize(parent)
+            .map_err(|e| format!("failed to canonicalize '{}': {e}", parent.display()))?;
+        if !canon_parent.starts_with(canon_base) {
+            return Err(format!(
+                "destination parent '{}' escapes base directory '{}'",
+                canon_parent.display(),
+                canon_base.display()
+            ));
+        }
+    }
+
+    reject_if_symlink(&dest_path)?;
+    Ok(dest_path)
 }
 
 pub fn cmd_fetch_robot(args: &[String]) -> ExitCode {
@@ -283,15 +381,7 @@ fn fetch_robot_into(robot: &FetchableRobot, target_dir: &Path) -> Result<(), Str
     let pid = std::process::id();
 
     for entry in robot.files {
-        validate_relative_asset_path(entry.rel_path)?;
-        let dest_path = canon_base.join(entry.rel_path);
-        if !dest_path.starts_with(&canon_base) {
-            return Err(format!("path traversal blocked for '{}'", entry.rel_path));
-        }
-        if let Some(parent) = dest_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create directory '{}': {e}", parent.display()))?;
-        }
+        let dest_path = prepare_safe_dest_path(&canon_base, entry.rel_path)?;
 
         // Skip download if file already exists with exact matching SHA-256
         if dest_path.is_file() && verify_file_sha256(&dest_path, entry.sha256).unwrap_or(false) {
@@ -309,6 +399,7 @@ fn fetch_robot_into(robot: &FetchableRobot, target_dir: &Path) -> Result<(), Str
             pid
         );
         let tmp_path = dest_path.parent().unwrap_or(&canon_base).join(tmp_name);
+        reject_if_symlink(&tmp_path)?;
 
         if let Err(e) = download_url_to_file(&url, &tmp_path) {
             let _ = fs::remove_file(&tmp_path);
@@ -317,6 +408,10 @@ fn fetch_robot_into(robot: &FetchableRobot, target_dir: &Path) -> Result<(), Str
 
         match verify_file_sha256(&tmp_path, entry.sha256) {
             Ok(true) => {
+                if let Err(e) = reject_if_symlink(&dest_path) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(e);
+                }
                 if let Err(e) = fs::rename(&tmp_path, &dest_path) {
                     let _ = fs::remove_file(&tmp_path);
                     return Err(format!(
@@ -428,5 +523,87 @@ mod tests {
         assert!(verify_file_sha256(&tmp, &digest).unwrap());
         assert!(!verify_file_sha256(&tmp, "0".repeat(64).as_str()).unwrap());
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn builds_hardened_curl_arguments() {
+        let url = "https://raw.githubusercontent.com/google-deepmind/mujoco_menagerie/abc/panda/panda.xml";
+        let dest = Path::new("/tmp/panda.xml.part");
+        let args: Vec<String> = build_curl_args(url, dest)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "-fsSL",
+                "--retry",
+                "3",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--max-redirs",
+                "3",
+                "--connect-timeout",
+                "15",
+                "--max-time",
+                "120",
+                "--max-filesize",
+                "67108864",
+                "-o",
+                "/tmp/panda.xml.part",
+                "--",
+                url,
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_escaping_parent_symlink_and_dangling_file_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let root =
+            std::env::temp_dir().join(format!("actua-fetch-symlink-test-{}", std::process::id()));
+        let base = root.join("base");
+        let outside = root.join("outside");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let canon_base = fs::canonicalize(&base).unwrap();
+
+        // 1. Escaping parent directory symlink -> rejected, nothing created outside
+        let link_dir = canon_base.join("assets");
+        symlink(&outside, &link_dir).unwrap();
+        let err_parent = prepare_safe_dest_path(&canon_base, "assets/sub/mesh.stl")
+            .expect_err("escaping parent symlink must be rejected");
+        assert!(
+            err_parent.contains("symlink") || err_parent.contains("escapes"),
+            "unexpected parent symlink error: {err_parent}"
+        );
+        assert!(
+            !outside.join("sub").exists(),
+            "subdirectory must not be created inside outside target"
+        );
+
+        // 2. Dangling file symlink at destination -> rejected
+        let dangling_target = outside.join("should_not_be_created.xml");
+        let dangling_link = canon_base.join("panda.xml");
+        symlink(&dangling_target, &dangling_link).unwrap();
+        let err_file = prepare_safe_dest_path(&canon_base, "panda.xml")
+            .expect_err("dangling destination file symlink must be rejected");
+        assert!(
+            err_file.contains("symlink"),
+            "unexpected dangling symlink error: {err_file}"
+        );
+        assert!(!dangling_target.exists());
+
+        // 3. Normal safe relative path succeeds
+        let ok_path = prepare_safe_dest_path(&canon_base, "clean/model.xml")
+            .expect("normal safe path inside base must succeed");
+        assert!(ok_path.starts_with(&canon_base));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

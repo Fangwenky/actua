@@ -19,7 +19,9 @@ use actua_kernel::{
 use actua_mcp::{run_stdio_server, Sandbox};
 use actua_mj::{DragIkConfig, DragIkTarget, MuJoCoKernel};
 use actua_render::{render_four_view_sheet, render_four_views, RgbdCamera, RgbdRenderer};
-use actua_server::{encode_base64, spawn_server, StudioSession};
+use actua_server::{
+    encode_base64, spawn_server_with_config, validate_bind_addr, ServerConfig, StudioSession,
+};
 use actua_timeline::{
     collect_dsl_vfs_assets, export_lerobot_v2, export_rlds, is_human_intervention_state,
     record_actuabundle, record_dataset_episode, replay_and_verify_bundle, ActorKind, ActuaBundle,
@@ -844,70 +846,122 @@ fn cmd_run_or_replay(mode: &str, args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn cmd_serve(args: &[String]) -> ExitCode {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ServeCliOptions {
+    file: String,
+    host: String,
+    port: u16,
+    export_root: Option<PathBuf>,
+    allow_non_loopback: bool,
+}
+
+enum ParseServeResult {
+    Help,
+    Ok(ServeCliOptions),
+    Err(String),
+}
+
+fn parse_serve_args(args: &[String]) -> ParseServeResult {
     let mut file: Option<String> = None;
     let mut host = "127.0.0.1".to_string();
     let mut port: u16 = 7310;
     let mut export_root: Option<PathBuf> = None;
+    let mut allow_non_loopback = false;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "-h" | "--help" => {
-                println!(
-                    "usage: actua serve <file.actua> [--host 127.0.0.1] [--port 7310] [--root <dir>]"
-                );
-                return ExitCode::SUCCESS;
-            }
+            "-h" | "--help" => return ParseServeResult::Help,
             "--host" => {
                 if i + 1 >= args.len() {
-                    eprintln!("error: --host requires an address");
-                    return ExitCode::from(2);
+                    return ParseServeResult::Err("error: --host requires an address".to_string());
                 }
                 host = args[i + 1].clone();
                 i += 2;
             }
             "--port" => {
                 if i + 1 >= args.len() {
-                    eprintln!("error: --port requires a port number");
-                    return ExitCode::from(2);
+                    return ParseServeResult::Err(
+                        "error: --port requires a port number".to_string(),
+                    );
                 }
                 match args[i + 1].parse::<u16>() {
                     Ok(p) => port = p,
                     Err(_) => {
-                        eprintln!("error: invalid --port '{}'", args[i + 1]);
-                        return ExitCode::from(2);
+                        return ParseServeResult::Err(format!(
+                            "error: invalid --port '{}'",
+                            args[i + 1]
+                        ));
                     }
                 }
                 i += 2;
             }
             "--root" => {
                 if i + 1 >= args.len() {
-                    eprintln!("error: --root requires a directory path");
-                    return ExitCode::from(2);
+                    return ParseServeResult::Err(
+                        "error: --root requires a directory path".to_string(),
+                    );
                 }
                 export_root = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
+            }
+            "--allow-non-loopback" => {
+                allow_non_loopback = true;
+                i += 1;
             }
             a if !a.starts_with('-') && file.is_none() => {
                 file = Some(a.to_string());
                 i += 1;
             }
             other => {
-                eprintln!("error: unknown or unexpected argument '{other}'");
-                return ExitCode::from(2);
+                return ParseServeResult::Err(format!(
+                    "error: unknown or unexpected argument '{other}'"
+                ));
             }
         }
     }
 
     let Some(file) = file else {
-        eprintln!(
-            "usage: actua serve <file.actua> [--host 127.0.0.1] [--port 7310] [--root <dir>]"
+        return ParseServeResult::Err(
+            "usage: actua serve <file.actua> [--host 127.0.0.1] [--port 7310] [--root <dir>] [--allow-non-loopback]"
+                .to_string(),
         );
-        return ExitCode::from(2);
     };
 
-    let loaded = match load_model_from_file(Path::new(&file), None) {
+    let bind_check = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    if let Err(e) = validate_bind_addr(&bind_check, allow_non_loopback) {
+        return ParseServeResult::Err(format!("security error: {e}"));
+    }
+
+    ParseServeResult::Ok(ServeCliOptions {
+        file,
+        host,
+        port,
+        export_root,
+        allow_non_loopback,
+    })
+}
+
+fn cmd_serve(args: &[String]) -> ExitCode {
+    let opts = match parse_serve_args(args) {
+        ParseServeResult::Help => {
+            println!(
+                "usage: actua serve <file.actua> [--host 127.0.0.1] [--port 7310] [--root <dir>] [--allow-non-loopback]"
+            );
+            return ExitCode::SUCCESS;
+        }
+        ParseServeResult::Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::from(2);
+        }
+        ParseServeResult::Ok(opts) => opts,
+    };
+
+    let loaded = match load_model_from_file(Path::new(&opts.file), None) {
         Ok(x) => x,
         Err(e) => {
             eprintln!("serve compile error: {e}");
@@ -922,7 +976,7 @@ fn cmd_serve(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let asset_roots: Vec<PathBuf> = Path::new(&file)
+    let asset_roots: Vec<PathBuf> = Path::new(&opts.file)
         .parent()
         .map(|p| {
             if p.as_os_str().is_empty() {
@@ -934,11 +988,18 @@ fn cmd_serve(args: &[String]) -> ExitCode {
         .into_iter()
         .collect();
     session = session.with_asset_search_roots(asset_roots);
-    if let Some(root) = export_root {
+    if let Some(root) = opts.export_root {
         session = session.with_export_root(root);
     }
 
-    let bind = format!("{host}:{port}");
+    let bind = if opts.host.contains(':') && !opts.host.starts_with('[') {
+        format!("[{}]:{}", opts.host, opts.port)
+    } else {
+        format!("{}:{}", opts.host, opts.port)
+    };
+    let srv_cfg = ServerConfig {
+        allow_non_loopback: opts.allow_non_loopback,
+    };
     let rt = match tokio::runtime::Runtime::new() {
         Ok(r) => r,
         Err(e) => {
@@ -947,7 +1008,7 @@ fn cmd_serve(args: &[String]) -> ExitCode {
         }
     };
     rt.block_on(async move {
-        match spawn_server(&bind, session).await {
+        match spawn_server_with_config(&bind, session, srv_cfg).await {
             Ok(srv) => {
                 println!(
                     "actua-server listening on {} (health: http://{}/health, scene-graph: http://{}/api/scene-graph)",
@@ -2912,4 +2973,60 @@ fn run_takeover_trace_rollout(
         );
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serve_cli_rejects_non_loopback_host_without_opt_in_flag() {
+        let args: Vec<String> = ["scene.actua", "--host", "0.0.0.0", "--port", "7310"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        match parse_serve_args(&args) {
+            ParseServeResult::Err(msg) => {
+                assert!(
+                    msg.contains("--allow-non-loopback"),
+                    "expected --allow-non-loopback guidance, got: {msg}"
+                );
+            }
+            _ => panic!("expected 0.0.0.0 without --allow-non-loopback to fail"),
+        }
+
+        let allowed_args: Vec<String> = [
+            "scene.actua",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "7310",
+            "--allow-non-loopback",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        match parse_serve_args(&allowed_args) {
+            ParseServeResult::Ok(opts) => {
+                assert_eq!(opts.host, "0.0.0.0");
+                assert_eq!(opts.port, 7310);
+                assert!(opts.allow_non_loopback);
+            }
+            ParseServeResult::Err(e) => panic!("expected opt-in 0.0.0.0 to succeed, got {e}"),
+            ParseServeResult::Help => panic!("unexpected Help"),
+        }
+
+        let loopback_args: Vec<String> = ["scene.actua", "--host", "127.0.0.1"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        match parse_serve_args(&loopback_args) {
+            ParseServeResult::Ok(opts) => {
+                assert_eq!(opts.host, "127.0.0.1");
+                assert!(!opts.allow_non_loopback);
+            }
+            ParseServeResult::Err(e) => panic!("expected loopback to succeed, got {e}"),
+            ParseServeResult::Help => panic!("unexpected Help"),
+        }
+    }
 }

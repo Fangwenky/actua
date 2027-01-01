@@ -432,8 +432,12 @@ fn load_mesh_model(
         max_hulls: 1,
         threshold: 0.04,
     };
-    let cache = match opts.cache_dir {
-        Some(ref dir) => AssetCache::new(dir.clone()),
+    let cache = match opts
+        .cache_dir
+        .clone()
+        .or_else(|| canon.parent().map(|d| d.join(".actua-cache")))
+    {
+        Some(dir) => AssetCache::new(dir),
         None => AssetCache::default_workspace_cache(),
     };
     let analysis = cache.analyze_and_decompose(&mesh, mat.density_kg_m3, None, &collider, true);

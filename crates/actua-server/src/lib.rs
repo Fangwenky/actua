@@ -22,5 +22,7 @@ pub use protocol::{
     MAX_UPLOAD_SINGLE_FILE_BYTES, MAX_UPLOAD_TOTAL_BYTES, MIN_HANDOFF_BLEND_MS,
     STUDIO_PROTOCOL_VERSION,
 };
-pub use server::{spawn_server, RunningServer};
+pub use server::{
+    spawn_server, spawn_server_with_config, validate_bind_addr, RunningServer, ServerConfig,
+};
 pub use session::StudioSession;
