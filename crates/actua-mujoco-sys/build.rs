@@ -16,17 +16,29 @@ const SHA256_LINUX_X86_64: &str =
     "dcee29be206ff8a6505e976c92276943eefc5b7dc74a5ff3cd2522ef03df3152";
 const SHA256_LINUX_AARCH64: &str =
     "0c4d33b02f9089bfa3b935b5801e53fedd5907aed27a776e8ace91b0f8c18db8";
+const SHA256_MACOS_ARM64: &str = "88957351b58ed052e06d1c905083f745796ea2b61119800ff3b32c311047f5bf";
 const SHA256_WINDOWS_X86_64: &str =
     "3e423ba77687a34cdca54d25db443542708c746a46373e7e0673006c699872ff";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum LinkMode {
     Static,
     Dynamic,
+    Framework,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArchiveKind {
+    TarGz,
+    MacOsDmg,
+    WindowsZip,
 }
 
 struct ResolvedMuJoCo {
     include_dir: PathBuf,
     lib_dir: PathBuf,
+    framework_dir: Option<PathBuf>,
+    bin_dir: Option<PathBuf>,
     link_mode: LinkMode,
 }
 
@@ -35,10 +47,15 @@ fn main() {
     println!("cargo:rerun-if-env-changed=MUJOCO_DIR");
     println!("cargo:rerun-if-env-changed=MUJOCO_SOURCE_DIR");
     println!("cargo:rerun-if-env-changed=ACTUA_MUJOCO_CACHE_DIR");
+    println!("cargo:rerun-if-env-changed=XDG_CACHE_HOME");
+    println!("cargo:rerun-if-env-changed=HOME");
+    println!("cargo:rerun-if-env-changed=LOCALAPPDATA");
+    println!("cargo:rerun-if-env-changed=USERPROFILE");
     println!("cargo:rerun-if-changed=csrc/actua_mj_bridge.c");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
 
     let resolved = resolve_mujoco(&target_os, &target_arch);
 
@@ -52,28 +69,59 @@ fn main() {
     }
 
     // Compile the tiny ABI-safe C accessor bridge against the real MuJoCo 4.2.x headers.
-    cc::Build::new()
+    let mut cc_build = cc::Build::new();
+    cc_build
         .file("csrc/actua_mj_bridge.c")
         .include(&resolved.include_dir)
-        .flag_if_supported("-std=c11")
-        .warnings(true)
-        .compile("actua_mj_bridge");
-
-    println!(
-        "cargo:rustc-link-search=native={}",
-        resolved.lib_dir.display()
-    );
+        .warnings(true);
+    if target_env == "msvc" {
+        cc_build.flag_if_supported("/std:c11");
+    } else {
+        cc_build.flag_if_supported("-std=c11");
+    }
+    if target_os == "macos" {
+        if let Some(ref fw_dir) = resolved.framework_dir {
+            cc_build.flag(format!("-F{}", fw_dir.display()));
+        }
+    }
+    cc_build.compile("actua_mj_bridge");
 
     match resolved.link_mode {
         LinkMode::Static => {
+            println!(
+                "cargo:rustc-link-search=native={}",
+                resolved.lib_dir.display()
+            );
             println!("cargo:rustc-link-lib=static=mujoco");
             link_static_sublibs(&resolved.lib_dir, &target_os);
             println!("cargo:link_mode=static");
         }
+        LinkMode::Framework => {
+            let fw_dir = resolved
+                .framework_dir
+                .as_deref()
+                .unwrap_or(&resolved.lib_dir);
+            println!("cargo:rustc-link-search=framework={}", fw_dir.display());
+            println!("cargo:rustc-link-lib=framework=mujoco");
+            emit_rpath(fw_dir, &target_os);
+            println!("cargo:framework_dir={}", fw_dir.display());
+            println!("cargo:link_mode=framework");
+        }
         LinkMode::Dynamic => {
+            println!(
+                "cargo:rustc-link-search=native={}",
+                resolved.lib_dir.display()
+            );
             println!("cargo:rustc-link-lib=dylib=mujoco");
             emit_rpath(&resolved.lib_dir, &target_os);
             println!("cargo:link_mode=dynamic");
+        }
+    }
+
+    if target_os == "windows" && resolved.link_mode == LinkMode::Dynamic {
+        if let Some(ref bin_dir) = resolved.bin_dir {
+            println!("cargo:bin_dir={}", bin_dir.display());
+            stage_windows_mujoco_dll(bin_dir);
         }
     }
 
@@ -93,6 +141,8 @@ fn resolve_mujoco(target_os: &str, target_arch: &str) -> ResolvedMuJoCo {
             return ResolvedMuJoCo {
                 include_dir,
                 lib_dir,
+                framework_dir: None,
+                bin_dir: None,
                 link_mode: LinkMode::Static,
             };
         }
@@ -107,33 +157,110 @@ fn resolve_mujoco(target_os: &str, target_arch: &str) -> ResolvedMuJoCo {
     if let Ok(mj_dir) = env::var("MUJOCO_DIR") {
         if !mj_dir.is_empty() {
             let root = PathBuf::from(&mj_dir);
-            let lib_dir = find_lib_dir(&root);
-            let include_dir = find_include_dir(&root);
-            return ResolvedMuJoCo {
-                include_dir,
-                lib_dir,
-                link_mode: LinkMode::Dynamic,
-            };
+            return resolve_existing_root(&root, target_os);
         }
     }
 
     // 4. Default: cached official Apache-2.0 MuJoCo 4.2.0 prebuilt archive with SHA-256 verification
-    let cache_dir = default_cache_dir();
+    let cache_dir = default_cache_dir(target_os);
     if !verify_cache_integrity(&cache_dir, target_os) {
         download_and_extract_prebuilt(&cache_dir, target_os, target_arch);
     }
 
-    let lib_dir = find_lib_dir(&cache_dir);
-    let include_dir = find_include_dir(&cache_dir);
+    resolve_existing_root(&cache_dir, target_os)
+}
+
+fn resolve_existing_root(root: &Path, target_os: &str) -> ResolvedMuJoCo {
+    if target_os == "macos" && has_macos_framework(root) {
+        let include_dir = ensure_framework_include_dir(root);
+        return ResolvedMuJoCo {
+            include_dir,
+            lib_dir: root.to_path_buf(),
+            framework_dir: Some(root.to_path_buf()),
+            bin_dir: None,
+            link_mode: LinkMode::Framework,
+        };
+    }
+
+    let lib_dir = find_lib_dir(root);
+    let include_dir = find_include_dir(root);
+    let bin_dir = if target_os == "windows" {
+        find_windows_bin_dir(root)
+    } else {
+        None
+    };
     ResolvedMuJoCo {
         include_dir,
         lib_dir,
+        framework_dir: None,
+        bin_dir,
         link_mode: LinkMode::Dynamic,
     }
 }
 
+fn has_macos_framework(root: &Path) -> bool {
+    let fw = root.join("mujoco.framework");
+    fw.join("mujoco").exists() || fw.join("Versions").join("A").join("mujoco").exists()
+}
+
+fn find_framework_headers_dir(root: &Path) -> Option<PathBuf> {
+    let fw = root.join("mujoco.framework");
+    [
+        fw.join("Headers"),
+        fw.join("Versions").join("Current").join("Headers"),
+        fw.join("Versions").join("A").join("Headers"),
+    ]
+    .into_iter()
+    .find(|candidate| candidate.join("mujoco.h").is_file())
+}
+
+fn ensure_framework_include_dir(root: &Path) -> PathBuf {
+    let existing = root.join("include");
+    if existing.join("mujoco").join("mujoco.h").is_file() {
+        return existing;
+    }
+    // Synthesize `<OUT_DIR>/mujoco-fw-include/mujoco` pointing at `mujoco.framework/Headers`
+    // so `#include <mujoco/mujoco.h>` resolves cleanly even for read-only MUJOCO_DIR mounts.
+    let out_inc =
+        PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set")).join("mujoco-fw-include");
+    let mj_inc = out_inc.join("mujoco");
+    if mj_inc.join("mujoco.h").is_file() {
+        return out_inc;
+    }
+    let headers = find_framework_headers_dir(root).unwrap_or_else(|| {
+        panic!(
+            "actua-mujoco-sys: mujoco.framework under {} is missing Headers/mujoco.h",
+            root.display()
+        )
+    });
+    fs::create_dir_all(&out_inc).expect("failed to create framework include shim dir");
+    link_or_copy_headers_dir(&headers, &mj_inc);
+    out_inc
+}
+
+fn link_or_copy_headers_dir(src_headers: &Path, dst_mujoco_dir: &Path) {
+    if dst_mujoco_dir.exists() || fs::symlink_metadata(dst_mujoco_dir).is_ok() {
+        let _ = fs::remove_file(dst_mujoco_dir);
+        let _ = fs::remove_dir_all(dst_mujoco_dir);
+    }
+    #[cfg(unix)]
+    {
+        if std::os::unix::fs::symlink(src_headers, dst_mujoco_dir).is_ok() {
+            return;
+        }
+    }
+    fs::create_dir_all(dst_mujoco_dir).expect("failed to create include/mujoco directory");
+    let entries = fs::read_dir(src_headers).expect("failed to read framework Headers directory");
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() {
+            let dst = dst_mujoco_dir.join(entry.file_name());
+            fs::copy(&p, &dst).expect("failed to copy MuJoCo header file");
+        }
+    }
+}
+
 fn verify_cache_integrity(cache_dir: &Path, target_os: &str) -> bool {
-    let inc_mj = find_include_dir(cache_dir).join("mujoco");
     let required_headers = [
         "mujoco.h",
         "mjmodel.h",
@@ -142,26 +269,80 @@ fn verify_cache_integrity(cache_dir: &Path, target_os: &str) -> bool {
         "mjspec.h",
         "mjexport.h",
     ];
-    for header in required_headers {
+    let inc_mj = find_include_dir(cache_dir).join("mujoco");
+    let headers_ok = required_headers.iter().all(|header| {
         let p = inc_mj.join(header);
-        let ok = fs::metadata(&p)
+        fs::metadata(&p)
             .map(|m| m.is_file() && m.len() > 0)
-            .unwrap_or(false);
-        if !ok {
-            return false;
+            .unwrap_or(false)
+    });
+    if !headers_ok {
+        return false;
+    }
+
+    match target_os {
+        "macos" => {
+            if has_macos_framework(cache_dir) {
+                let fw = cache_dir.join("mujoco.framework");
+                let bin = if fw.join("mujoco").exists() {
+                    fw.join("mujoco")
+                } else {
+                    fw.join("Versions").join("A").join("mujoco")
+                };
+                fs::metadata(&bin)
+                    .map(|m| m.is_file() && m.len() > 0)
+                    .unwrap_or(false)
+            } else {
+                let lib_dir = find_lib_dir(cache_dir);
+                fs::metadata(lib_dir.join("libmujoco.dylib"))
+                    .map(|m| m.is_file() && m.len() > 0)
+                    .unwrap_or(false)
+            }
+        }
+        "windows" => {
+            let lib_ok = fs::metadata(find_lib_dir(cache_dir).join("mujoco.lib"))
+                .map(|m| m.is_file() && m.len() > 0)
+                .unwrap_or(false);
+            let dll_ok = find_windows_bin_dir(cache_dir)
+                .map(|b| {
+                    fs::metadata(b.join("mujoco.dll"))
+                        .map(|m| m.is_file() && m.len() > 0)
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false);
+            lib_ok && dll_ok
+        }
+        _ => {
+            let lib_dir = find_lib_dir(cache_dir);
+            let expected_lib = expected_shared_lib_path(&lib_dir, target_os);
+            fs::metadata(&expected_lib)
+                .map(|m| m.is_file() && m.len() > 0)
+                .unwrap_or(false)
         }
     }
-    let lib_dir = find_lib_dir(cache_dir);
-    let expected_lib = expected_shared_lib_path(&lib_dir, target_os);
-    fs::metadata(&expected_lib)
-        .map(|m| m.is_file() && m.len() > 0)
-        .unwrap_or(false)
 }
 
-fn default_cache_dir() -> PathBuf {
+fn default_cache_dir(target_os: &str) -> PathBuf {
     if let Ok(custom) = env::var("ACTUA_MUJOCO_CACHE_DIR") {
         if !custom.is_empty() {
             return PathBuf::from(custom);
+        }
+    }
+    if target_os == "windows" {
+        if let Ok(local_app) = env::var("LOCALAPPDATA") {
+            if !local_app.is_empty() {
+                return PathBuf::from(local_app)
+                    .join("actua")
+                    .join(format!("mujoco-{MUJOCO_VERSION}"));
+            }
+        }
+        if let Ok(profile) = env::var("USERPROFILE") {
+            if !profile.is_empty() {
+                return PathBuf::from(profile)
+                    .join(".cache")
+                    .join("actua")
+                    .join(format!("mujoco-{MUJOCO_VERSION}"));
+            }
         }
     }
     if let Ok(xdg) = env::var("XDG_CACHE_HOME") {
@@ -192,6 +373,12 @@ fn find_lib_dir(root: &Path) -> PathBuf {
     root.join("lib")
 }
 
+fn find_windows_bin_dir(root: &Path) -> Option<PathBuf> {
+    [root.join("bin"), root.join("lib"), root.to_path_buf()]
+        .into_iter()
+        .find(|candidate| candidate.join("mujoco.dll").is_file())
+}
+
 fn find_include_dir(root: &Path) -> PathBuf {
     let inc = root.join("include");
     if inc.is_dir() {
@@ -211,26 +398,32 @@ fn expected_shared_lib_path(lib_dir: &Path, target_os: &str) -> PathBuf {
 }
 
 fn download_and_extract_prebuilt(cache_dir: &Path, target_os: &str, target_arch: &str) {
-    let (asset_name, expected_sha256, is_zip) = match (target_os, target_arch) {
+    let (asset_name, expected_sha256, kind) = match (target_os, target_arch) {
         ("linux", "x86_64") => (
             format!("mujoco-{MUJOCO_VERSION}-linux-x86_64.tar.gz"),
             SHA256_LINUX_X86_64,
-            false,
+            ArchiveKind::TarGz,
         ),
         ("linux", "aarch64") => (
             format!("mujoco-{MUJOCO_VERSION}-linux-aarch64.tar.gz"),
             SHA256_LINUX_AARCH64,
-            false,
+            ArchiveKind::TarGz,
+        ),
+        ("macos", "aarch64") => (
+            format!("mujoco-{MUJOCO_VERSION}-macos-arm64.dmg"),
+            SHA256_MACOS_ARM64,
+            ArchiveKind::MacOsDmg,
         ),
         ("windows", "x86_64") => (
             format!("mujoco-{MUJOCO_VERSION}-windows-x86_64.zip"),
             SHA256_WINDOWS_X86_64,
-            true,
+            ArchiveKind::WindowsZip,
         ),
         _ => {
             panic!(
-                "actua-mujoco-sys: automatic prebuilt download is not configured for {target_os}/{target_arch}. \
-                 Set MUJOCO_DIR or MUJOCO_STATIC_DIR to a local MuJoCo {MUJOCO_VERSION} installation."
+                "actua-mujoco-sys: automatic prebuilt download is not published by MuJoCo {MUJOCO_VERSION} for {target_os}/{target_arch}. \
+                 Set MUJOCO_DIR or MUJOCO_STATIC_DIR (or enable feature `static-from-source` with MUJOCO_SOURCE_DIR) \
+                 to use a local MuJoCo {MUJOCO_VERSION} installation."
             );
         }
     };
@@ -253,18 +446,7 @@ fn download_and_extract_prebuilt(cache_dir: &Path, target_os: &str, target_arch:
     }
     fs::create_dir_all(&staging_dir).expect("failed to create staging directory");
 
-    let status = Command::new("curl")
-        .args(["-fSL", "--retry", "3", "-o"])
-        .arg(&archive_path)
-        .arg(&url)
-        .status()
-        .expect("failed to invoke curl to download official MuJoCo 4.2.0 archive");
-
-    if !status.success() {
-        let _ = fs::remove_file(&archive_path);
-        let _ = fs::remove_dir_all(&staging_dir);
-        panic!("actua-mujoco-sys: curl download failed for {url} (exit={status})");
-    }
+    download_file(&url, &archive_path, target_os, &staging_dir);
 
     let actual_sha256 = sha256_file(&archive_path);
     if !actual_sha256.eq_ignore_ascii_case(expected_sha256) {
@@ -275,35 +457,37 @@ fn download_and_extract_prebuilt(cache_dir: &Path, target_os: &str, target_arch:
         );
     }
 
-    let extract_status = if is_zip {
-        Command::new("tar")
-            .arg("-xf")
-            .arg(&archive_path)
-            .arg("-C")
-            .arg(&staging_dir)
-            .status()
-    } else {
-        Command::new("tar")
-            .arg("-xzf")
-            .arg(&archive_path)
-            .arg("--strip-components=1")
-            .arg("-C")
-            .arg(&staging_dir)
-            .status()
-    }
-    .expect("failed to invoke tar to extract MuJoCo archive");
-
-    let _ = fs::remove_file(&archive_path);
-
-    if !extract_status.success() {
-        let _ = fs::remove_dir_all(&staging_dir);
-        panic!("actua-mujoco-sys: failed to extract {asset_name} (exit={extract_status})");
+    match kind {
+        ArchiveKind::TarGz => {
+            let status = Command::new("tar")
+                .arg("-xzf")
+                .arg(&archive_path)
+                .arg("--strip-components=1")
+                .arg("-C")
+                .arg(&staging_dir)
+                .status()
+                .expect("failed to invoke tar to extract MuJoCo .tar.gz archive");
+            let _ = fs::remove_file(&archive_path);
+            if !status.success() {
+                let _ = fs::remove_dir_all(&staging_dir);
+                panic!("actua-mujoco-sys: failed to extract {asset_name} (exit={status})");
+            }
+        }
+        ArchiveKind::MacOsDmg => {
+            extract_macos_dmg(&archive_path, &staging_dir, parent, pid);
+            let _ = fs::remove_file(&archive_path);
+        }
+        ArchiveKind::WindowsZip => {
+            extract_windows_zip(&archive_path, &staging_dir);
+            let _ = fs::remove_file(&archive_path);
+            unwrap_single_subdir_if_needed(&staging_dir);
+        }
     }
 
     if !verify_cache_integrity(&staging_dir, target_os) {
         let _ = fs::remove_dir_all(&staging_dir);
         panic!(
-            "actua-mujoco-sys: extracted archive {asset_name} failed integrity verification (missing headers or shared library)"
+            "actua-mujoco-sys: extracted archive {asset_name} failed integrity verification (missing headers or library)"
         );
     }
 
@@ -331,6 +515,303 @@ fn download_and_extract_prebuilt(cache_dir: &Path, target_os: &str, target_arch:
                 cache_dir.display()
             );
         }
+    }
+}
+
+fn download_file(url: &str, archive_path: &Path, target_os: &str, staging_dir: &Path) {
+    let curl_bin = if target_os == "windows" {
+        "curl.exe"
+    } else {
+        "curl"
+    };
+    let curl_res = Command::new(curl_bin)
+        .args(["-fsSL", "--retry", "3", "-o"])
+        .arg(archive_path)
+        .arg(url)
+        .status();
+
+    match curl_res {
+        Ok(status) if status.success() => {}
+        Ok(status) if target_os != "windows" => {
+            let _ = fs::remove_file(archive_path);
+            let _ = fs::remove_dir_all(staging_dir);
+            panic!("actua-mujoco-sys: curl download failed for {url} (exit={status})");
+        }
+        Err(e) if target_os != "windows" => {
+            let _ = fs::remove_file(archive_path);
+            let _ = fs::remove_dir_all(staging_dir);
+            panic!("actua-mujoco-sys: failed to invoke curl for {url}: {e}");
+        }
+        _ => {
+            // Windows fallback: PowerShell Invoke-WebRequest
+            let ps_script = format!(
+                "$ProgressPreference='SilentlyContinue'; Invoke-WebRequest -Uri '{}' -OutFile '{}' -UseBasicParsing",
+                url.replace('\'', "''"),
+                archive_path.display().to_string().replace('\'', "''"),
+            );
+            let ps_status = Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
+                .status();
+            match ps_status {
+                Ok(s) if s.success() => {}
+                Ok(s) => {
+                    let _ = fs::remove_file(archive_path);
+                    let _ = fs::remove_dir_all(staging_dir);
+                    panic!(
+                        "actua-mujoco-sys: both curl.exe and PowerShell Invoke-WebRequest failed for {url} (exit={s})"
+                    );
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(archive_path);
+                    let _ = fs::remove_dir_all(staging_dir);
+                    panic!("actua-mujoco-sys: failed to invoke PowerShell download for {url}: {e}");
+                }
+            }
+        }
+    }
+}
+
+struct HdiutilMountGuard {
+    mountpoint: PathBuf,
+    mounted: bool,
+}
+
+impl Drop for HdiutilMountGuard {
+    fn drop(&mut self) {
+        if self.mounted {
+            let _ = Command::new("hdiutil")
+                .arg("detach")
+                .arg(&self.mountpoint)
+                .arg("-force")
+                .status();
+        }
+        let _ = fs::remove_dir_all(&self.mountpoint);
+    }
+}
+
+fn extract_macos_dmg(dmg_path: &Path, staging_dir: &Path, parent: &Path, pid: u32) {
+    let mountpoint = parent.join(format!("mujoco-{MUJOCO_VERSION}.mnt.{pid}"));
+    if mountpoint.exists() {
+        let _ = fs::remove_dir_all(&mountpoint);
+    }
+    fs::create_dir_all(&mountpoint).expect("failed to create temporary DMG mountpoint");
+
+    let mut guard = HdiutilMountGuard {
+        mountpoint: mountpoint.clone(),
+        mounted: false,
+    };
+
+    let attach_status = Command::new("hdiutil")
+        .args(["attach", "-nobrowse", "-readonly", "-mountpoint"])
+        .arg(&mountpoint)
+        .arg(dmg_path)
+        .status()
+        .expect("failed to invoke hdiutil to mount MuJoCo macOS DMG");
+    if !attach_status.success() {
+        panic!(
+            "actua-mujoco-sys: hdiutil attach failed for {} (exit={attach_status})",
+            dmg_path.display()
+        );
+    }
+    guard.mounted = true;
+
+    let src_fw = find_mounted_framework(&mountpoint).unwrap_or_else(|| {
+        panic!(
+            "actua-mujoco-sys: mujoco.framework not found inside mounted DMG at {}",
+            mountpoint.display()
+        )
+    });
+    let dst_fw = staging_dir.join("mujoco.framework");
+
+    // `ditto` preserves macOS framework symlinks (`Versions/Current`, `Headers`, `mujoco`).
+    let copy_status = Command::new("ditto")
+        .arg(&src_fw)
+        .arg(&dst_fw)
+        .status()
+        .or_else(|_| {
+            Command::new("cp")
+                .arg("-R")
+                .arg(&src_fw)
+                .arg(&dst_fw)
+                .status()
+        })
+        .expect("failed to copy mujoco.framework out of mounted DMG");
+    if !copy_status.success() {
+        panic!("actua-mujoco-sys: failed to copy mujoco.framework (exit={copy_status})");
+    }
+
+    // Expose `<staging_dir>/include/mujoco -> ../mujoco.framework/Headers` so `<mujoco/mujoco.h>`
+    // compiles cleanly with both standard `-I<include_dir>` and framework `-F<cache_dir>`.
+    let inc_root = staging_dir.join("include");
+    fs::create_dir_all(&inc_root).expect("failed to create include dir in macOS staging");
+    let mj_inc_link = inc_root.join("mujoco");
+    let rel_headers = if dst_fw.join("Headers").join("mujoco.h").is_file() {
+        PathBuf::from("../mujoco.framework/Headers")
+    } else if dst_fw
+        .join("Versions")
+        .join("A")
+        .join("Headers")
+        .join("mujoco.h")
+        .is_file()
+    {
+        PathBuf::from("../mujoco.framework/Versions/A/Headers")
+    } else {
+        panic!("actua-mujoco-sys: extracted mujoco.framework is missing Headers/mujoco.h");
+    };
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&rel_headers, &mj_inc_link).unwrap_or_else(|_| {
+            let abs_headers = find_framework_headers_dir(staging_dir)
+                .expect("mujoco.framework Headers directory must exist");
+            link_or_copy_headers_dir(&abs_headers, &mj_inc_link);
+        });
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = rel_headers;
+        let abs_headers = find_framework_headers_dir(staging_dir)
+            .expect("mujoco.framework Headers directory must exist");
+        link_or_copy_headers_dir(&abs_headers, &mj_inc_link);
+    }
+
+    // Guard drops here and always executes `hdiutil detach <mountpoint> -force`.
+    drop(guard);
+}
+
+fn find_mounted_framework(mountpoint: &Path) -> Option<PathBuf> {
+    let direct = mountpoint.join("mujoco.framework");
+    if direct.is_dir() {
+        return Some(direct);
+    }
+    if let Ok(entries) = fs::read_dir(mountpoint) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                let nested = p.join("mujoco.framework");
+                if nested.is_dir() {
+                    return Some(nested);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_windows_zip(archive_path: &Path, staging_dir: &Path) {
+    let tar_res = Command::new("tar.exe")
+        .arg("-xf")
+        .arg(archive_path)
+        .arg("-C")
+        .arg(staging_dir)
+        .status()
+        .or_else(|_| {
+            Command::new("tar")
+                .arg("-xf")
+                .arg(archive_path)
+                .arg("-C")
+                .arg(staging_dir)
+                .status()
+        });
+
+    if let Ok(status) = tar_res {
+        if status.success() {
+            return;
+        }
+    }
+
+    // PowerShell fallback if tar.exe is unavailable or fails on ZIP
+    let ps_script = format!(
+        "$ProgressPreference='SilentlyContinue'; Expand-Archive -Path '{}' -DestinationPath '{}' -Force",
+        archive_path.display().to_string().replace('\'', "''"),
+        staging_dir.display().to_string().replace('\'', "''"),
+    );
+    let ps_status = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
+        .status()
+        .expect("failed to invoke tar or PowerShell Expand-Archive to extract MuJoCo ZIP");
+    if !ps_status.success() {
+        let _ = fs::remove_dir_all(staging_dir);
+        panic!(
+            "actua-mujoco-sys: failed to extract {} (exit={ps_status})",
+            archive_path.display()
+        );
+    }
+}
+
+fn unwrap_single_subdir_if_needed(staging_dir: &Path) {
+    if staging_dir.join("include").is_dir() {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(staging_dir) else {
+        return;
+    };
+    let entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    if entries.len() == 1 && entries[0].is_dir() && entries[0].join("include").is_dir() {
+        let nested = &entries[0];
+        if let Ok(inner) = fs::read_dir(nested) {
+            for item in inner.flatten() {
+                let src = item.path();
+                let dst = staging_dir.join(item.file_name());
+                let _ = fs::rename(&src, &dst);
+            }
+        }
+        let _ = fs::remove_dir_all(nested);
+    }
+}
+
+fn stage_windows_mujoco_dll(bin_dir: &Path) {
+    let src_dll = bin_dir.join("mujoco.dll");
+    if !src_dll.is_file() {
+        return;
+    }
+    let Ok(out_dir_str) = env::var("OUT_DIR") else {
+        return;
+    };
+    let out_dir = PathBuf::from(out_dir_str);
+    // OUT_DIR = <target_dir>/<profile>/build/<pkg>-<hash>/out
+    let Some(profile_dir) = out_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("build"))
+        .and_then(|p| p.parent())
+    else {
+        return;
+    };
+
+    for dest_dir in [profile_dir.to_path_buf(), profile_dir.join("deps")] {
+        if fs::create_dir_all(&dest_dir).is_err() {
+            continue;
+        }
+        let dst_dll = dest_dir.join("mujoco.dll");
+        if is_dll_up_to_date(&src_dll, &dst_dll) {
+            continue;
+        }
+        // Best-effort atomic-ish copy; ignore benign concurrent copy races from parallel builds.
+        let tmp_dst = dest_dir.join(format!("mujoco.dll.{}.tmp", std::process::id()));
+        if fs::copy(&src_dll, &tmp_dst).is_ok() {
+            if fs::rename(&tmp_dst, &dst_dll).is_err() {
+                let _ = fs::remove_file(&tmp_dst);
+                if !dst_dll.is_file() {
+                    let _ = fs::copy(&src_dll, &dst_dll);
+                }
+            }
+        } else if !dst_dll.is_file() {
+            let _ = fs::copy(&src_dll, &dst_dll);
+        }
+    }
+}
+
+fn is_dll_up_to_date(src: &Path, dst: &Path) -> bool {
+    let (Ok(sm), Ok(dm)) = (fs::metadata(src), fs::metadata(dst)) else {
+        return false;
+    };
+    if sm.len() != dm.len() {
+        return false;
+    }
+    match (sm.modified(), dm.modified()) {
+        (Ok(st), Ok(dt)) => dt >= st,
+        _ => true,
     }
 }
 
@@ -403,6 +884,8 @@ fn build_static_from_source() -> ResolvedMuJoCo {
     ResolvedMuJoCo {
         include_dir: find_include_dir(&install_dir),
         lib_dir: find_lib_dir(&install_dir),
+        framework_dir: None,
+        bin_dir: None,
         link_mode: LinkMode::Static,
     }
 }
@@ -436,10 +919,17 @@ fn link_static_sublibs(lib_dir: &Path, target_os: &str) {
     }
 }
 
-fn emit_rpath(lib_dir: &Path, target_os: &str) {
+fn emit_rpath(dir: &Path, target_os: &str) {
     match target_os {
-        "linux" | "macos" => {
-            println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib_dir.display());
+        "linux" => {
+            println!("cargo:rustc-link-arg=-Wl,-rpath,{}", dir.display());
+            println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN");
+            println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/../lib");
+        }
+        "macos" => {
+            println!("cargo:rustc-link-arg=-Wl,-rpath,{}", dir.display());
+            println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path");
+            println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/../Frameworks");
         }
         _ => {}
     }

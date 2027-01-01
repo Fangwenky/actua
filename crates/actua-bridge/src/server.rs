@@ -410,6 +410,23 @@ pub fn spawn_uds_bridge(
     })
 }
 
+/// On non-Unix platforms (such as Windows), Unix Domain Sockets are not supported.
+/// Returns `io::ErrorKind::Unsupported` with guidance to use TCP (`127.0.0.1`) or WebSocket transport.
+#[cfg(not(unix))]
+pub fn spawn_uds_bridge(
+    sock_path: impl Into<PathBuf>,
+    _config: BridgeConfig,
+) -> Result<RunningBridgeServer, std::io::Error> {
+    let sock_path = sock_path.into();
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "Unix domain sockets (--uds '{}') are not supported on this platform; use --tcp 127.0.0.1:<port> or Binary WebSocket transport instead",
+            sock_path.display()
+        ),
+    ))
+}
+
 /// Returns `true` iff `origin` is a strict localhost `http://` or `https://` origin.
 fn is_allowed_local_origin(origin: &str) -> bool {
     let trimmed = origin.trim();

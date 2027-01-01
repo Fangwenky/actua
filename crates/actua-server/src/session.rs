@@ -2538,6 +2538,23 @@ fn resolve_sandboxed_export_path(root: &Path, raw_out: &str) -> Result<PathBuf, 
     if raw_out.is_empty() || raw_out.contains('\0') {
         return Err("export path must be a non-empty valid path".to_string());
     }
+    let raw_bytes = raw_out.as_bytes();
+    let has_win_drive =
+        raw_bytes.len() >= 2 && raw_bytes[0].is_ascii_alphabetic() && raw_bytes[1] == b':';
+    if has_win_drive && (raw_bytes.len() == 2 || (raw_bytes[2] != b'\\' && raw_bytes[2] != b'/')) {
+        return Err(format!(
+            "export path '{raw_out}' uses unsupported drive-relative Windows path"
+        ));
+    }
+    if raw_out.starts_with(r"\\") || raw_out.starts_with("//") {
+        return Err(format!(
+            "export path '{raw_out}' escapes sandbox via UNC/network path"
+        ));
+    }
+    if raw_out.contains('\\') && raw_out.split(['\\', '/']).any(|seg| seg == "..") {
+        return Err(format!("export path '{raw_out}' escapes sandbox via '..'"));
+    }
+
     let canon_root = fs::canonicalize(root)
         .map_err(|e| format!("export root '{}' invalid: {e}", root.display()))?;
     let p = Path::new(raw_out);
@@ -2546,7 +2563,12 @@ fn resolve_sandboxed_export_path(root: &Path, raw_out: &str) -> Result<PathBuf, 
             return Err(format!("export path '{raw_out}' escapes sandbox via '..'"));
         }
     }
-    let candidate = if p.is_absolute() {
+    let is_non_rel = p.is_absolute()
+        || p.has_root()
+        || raw_out.starts_with('/')
+        || raw_out.starts_with('\\')
+        || has_win_drive;
+    let candidate = if is_non_rel {
         p.to_path_buf()
     } else {
         canon_root.join(p)
@@ -2618,6 +2640,39 @@ fn resolve_sandboxed_export_path(root: &Path, raw_out: &str) -> Result<PathBuf, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_sandboxed_export_path_rejects_cross_platform_escapes() {
+        let base =
+            std::env::temp_dir().join(format!("actua-export-xplat-sandbox-{}", std::process::id()));
+        let root = base.join("root");
+        let outside = base.join("outside");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        // Valid relative and absolute paths inside root
+        assert!(resolve_sandboxed_export_path(&root, "nested/out.actuabundle").is_ok());
+        assert!(resolve_sandboxed_export_path(
+            &root,
+            &root.join("abs_ok.actuabundle").display().to_string()
+        )
+        .is_ok());
+
+        // Traversal, outside absolute, UNC, drive-relative, and backslash traversal rejected
+        assert!(resolve_sandboxed_export_path(&root, "../outside/pwn.actuabundle").is_err());
+        assert!(resolve_sandboxed_export_path(&root, r"..\outside\pwn.actuabundle").is_err());
+        assert!(resolve_sandboxed_export_path(
+            &root,
+            &outside.join("pwn.actuabundle").display().to_string()
+        )
+        .is_err());
+        assert!(resolve_sandboxed_export_path(&root, r"\\server\share\pwn.actuabundle").is_err());
+        assert!(resolve_sandboxed_export_path(&root, "C:pwn.actuabundle").is_err());
+        assert!(resolve_sandboxed_export_path(&root, "/etc/pwn.actuabundle").is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
 
     #[cfg(unix)]
     #[test]

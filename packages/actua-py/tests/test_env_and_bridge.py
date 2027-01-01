@@ -12,7 +12,10 @@ import threading
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 import actua
+from actua.client import ActuaBridgeClient, parse_endpoint
 from actua.eval_scenario_c import evaluate_scenario_c
 from actua.protocol import (
     CAMERA_HEADER_STRUCT,
@@ -137,34 +140,56 @@ class _LoopbackActbServer:
             self._tmpdir.cleanup()
 
 
-def test_actua_env_tcp_and_uds_reset_step_render() -> None:
-    for use_uds in (False, True):
-        srv = _LoopbackActbServer(use_uds=use_uds)
-        try:
-            with actua.connect(srv.endpoint, cameras=["cam_wrist", "cam_front"], max_steps=10) as env:
-                assert env.action_space.shape == (8,)
-                obs, info = env.reset(seed=2026)
-                assert info["sim_step"] == 0
-                assert info["control_owner"] == "POLICY_AUTONOMOUS"
-                assert "cam_wrist" in obs["cameras"]
-                assert "cam_front" in obs["cameras"]
+def _exercise_actua_env_roundtrip(srv: _LoopbackActbServer) -> None:
+    try:
+        with actua.connect(srv.endpoint, cameras=["cam_wrist", "cam_front"], max_steps=10) as env:
+            assert env.action_space.shape == (8,)
+            obs, info = env.reset(seed=2026)
+            assert info["sim_step"] == 0
+            assert info["control_owner"] == "POLICY_AUTONOMOUS"
+            assert "cam_wrist" in obs["cameras"]
+            assert "cam_front" in obs["cameras"]
 
-                wrist = env.render("cam_wrist")
-                assert wrist is not None
-                assert wrist["width"] == 8 and wrist["height"] == 8
+            wrist = env.render("cam_wrist")
+            assert wrist is not None
+            assert wrist["width"] == 8 and wrist["height"] == 8
 
-                for i in range(5):
-                    obs, reward, terminated, truncated, info = env.step([0.1, 0.5, 1.2, 1.4, 0.0, 0.0, 0.0, 0.5])
-                    assert reward == 0.0
-                    assert not terminated
-                    assert not truncated
-                    assert info["sim_step"] == (i + 1) * 10
+            for i in range(5):
+                obs, reward, terminated, truncated, info = env.step([0.1, 0.5, 1.2, 1.4, 0.0, 0.0, 0.0, 0.5])
+                assert reward == 0.0
+                assert not terminated
+                assert not truncated
+                assert info["sim_step"] == (i + 1) * 10
 
-                obs2, info2 = env.reset(seed=2026)
-                assert info2["sim_step"] == 0
-                assert float(obs2["proprio"]["qpos"][1]) == 0.45
-        finally:
-            srv.stop()
+            obs2, info2 = env.reset(seed=2026)
+            assert info2["sim_step"] == 0
+            assert float(obs2["proprio"]["qpos"][1]) == 0.45
+    finally:
+        srv.stop()
+
+
+def test_actua_env_tcp_reset_step_render() -> None:
+    srv = _LoopbackActbServer(use_uds=False)
+    assert srv.endpoint.startswith("tcp://")
+    _exercise_actua_env_roundtrip(srv)
+
+
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="AF_UNIX sockets are not supported on Windows")
+def test_actua_env_uds_reset_step_render() -> None:
+    srv = _LoopbackActbServer(use_uds=True)
+    assert srv.endpoint.startswith("unix://")
+    _exercise_actua_env_roundtrip(srv)
+
+
+def test_parse_endpoint_and_windows_uds_guard() -> None:
+    assert parse_endpoint("tcp://127.0.0.1:7320") == ("tcp", "127.0.0.1:7320")
+    assert parse_endpoint("127.0.0.1:7320") == ("tcp", "127.0.0.1:7320")
+    assert parse_endpoint("unix:///tmp/actua.sock") == ("uds", "/tmp/actua.sock")
+    assert parse_endpoint("bridge.sock") == ("uds", "bridge.sock")
+    if not hasattr(socket, "AF_UNIX"):
+        client = ActuaBridgeClient("unix:///tmp/actua.sock")
+        with pytest.raises(RuntimeError, match="AF_UNIX"):
+            client.connect()
 
 
 def test_eval_scenario_c_deterministic_rollout_export(tmp_path: Path) -> None:

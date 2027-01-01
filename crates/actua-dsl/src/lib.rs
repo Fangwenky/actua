@@ -362,10 +362,8 @@ endsolid tetra
         std::fs::write(&out_file, stl_text).unwrap();
 
         // Attempt to load mesh outside sandbox with load_meshes=true -> MUST NOT load
-        let dsl_out = format!(
-            "part = mesh(\"{}\", unit=\"m\") | at(0, 0, 0.5m)\n",
-            out_file.to_string_lossy()
-        );
+        let out_file_dsl = out_file.to_string_lossy().replace('\\', "/");
+        let dsl_out = format!("part = mesh(\"{out_file_dsl}\", unit=\"m\") | at(0, 0, 0.5m)\n");
         let opts = CompileOptions {
             sandbox_roots: vec![root_dir.clone()],
             cache_dir: Some(root_dir.join(".actua-cache")),
@@ -393,10 +391,8 @@ endsolid tetra
         assert!(lint_out.error_codes().contains(&"PHY-E006"));
 
         // Mesh inside sandbox loads cleanly
-        let dsl_in = format!(
-            "part = mesh(\"{}\", unit=\"m\") | at(0, 0, 0.5m)\n",
-            in_file.to_string_lossy()
-        );
+        let in_file_dsl = in_file.to_string_lossy().replace('\\', "/");
+        let dsl_in = format!("part = mesh(\"{in_file_dsl}\", unit=\"m\") | at(0, 0, 0.5m)\n");
         let scene_in = compile_dsl(&dsl_in, &opts).unwrap();
         let part_in = scene_in.find_entity("part").unwrap();
         assert!(part_in.mesh_analysis.is_some());

@@ -654,7 +654,7 @@ impl SanitizeCtx {
             });
         }
         let p = Path::new(raw);
-        let cand = if p.is_absolute() {
+        let cand = if p.is_absolute() || p.has_root() {
             p.to_path_buf()
         } else {
             xml_dir.join(p)
@@ -695,7 +695,7 @@ impl SanitizeCtx {
                 .map(|s| format!("/{s}"))
                 .unwrap_or_else(|| rest.to_string());
             let p = PathBuf::from(&stripped);
-            if !p.is_absolute() {
+            if !p.is_absolute() && !p.has_root() {
                 return Err(RobotXmlError::UnsupportedUri {
                     uri: raw.to_string(),
                     detail: "relative file:// URI rejected".to_string(),
@@ -772,7 +772,7 @@ impl SanitizeCtx {
         }
 
         let p = Path::new(raw);
-        if p.is_absolute() {
+        if p.is_absolute() || p.has_root() {
             let canon = fs::canonicalize(p).map_err(|_| RobotXmlError::SandboxViolation {
                 reference: raw.to_string(),
                 detail: "absolute path does not exist or escapes configured --root sandbox"
@@ -872,8 +872,12 @@ impl SanitizeCtx {
 }
 
 fn has_parent_traversal(p: &Path) -> bool {
-    p.components()
-        .any(|c| matches!(c, Component::ParentDir | Component::RootDir))
+    p.components().any(|c| {
+        matches!(
+            c,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    })
 }
 
 fn safe_extension(path: &Path, default_ext: &str) -> String {

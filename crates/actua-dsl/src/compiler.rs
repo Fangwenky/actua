@@ -1629,7 +1629,7 @@ fn eval_string_list(expr: &Expr, span: SourceSpan) -> Result<Vec<String>, Compil
 /// strictly enforcing `is_path_within_sandbox` BEFORE returning any path to be read.
 fn resolve_asset_path_multi(raw: &str, opts: &CompileOptions) -> Option<PathBuf> {
     let p = PathBuf::from(raw);
-    if p.is_absolute() {
+    if p.is_absolute() || p.has_root() {
         if p.exists() && is_path_within_sandbox(&p, &opts.sandbox_roots) {
             return Some(p);
         }

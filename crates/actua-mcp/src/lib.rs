@@ -799,12 +799,21 @@ f 3 1 4
         assert!(rlds_dir.join("dataset_info.json").exists());
         assert!(rlds_dir.join("episodes/episode_000000.jsonl").exists());
 
-        // 6. Path traversal outside --root must be rejected by sandbox
+        // 6. Path traversal & absolute escapes outside --root must be rejected by sandbox
+        let outside_bundle = std::env::temp_dir().join("actua_escape_evil.actuabundle");
         let bad_exp = session.dispatch_tool(
+            "export",
+            &json!({ "format": "actuabundle", "out": outside_bundle.to_string_lossy() }),
+        );
+        assert!(bad_exp.is_err(), "export outside --root must be rejected");
+        let bad_exp_unix = session.dispatch_tool(
             "export",
             &json!({ "format": "actuabundle", "out": "/tmp/actua_escape_evil.actuabundle" }),
         );
-        assert!(bad_exp.is_err(), "export outside --root must be rejected");
+        assert!(
+            bad_exp_unix.is_err(),
+            "rooted export outside --root must be rejected on all OSes"
+        );
         let bad_lr = session.dispatch_tool(
             "export",
             &json!({ "format": "lerobot", "out": "../../escape_lerobot" }),

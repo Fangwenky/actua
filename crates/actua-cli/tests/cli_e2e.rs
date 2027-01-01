@@ -480,9 +480,12 @@ cam_wrist = camera(res=(224, 224), fov=65deg, channels=["rgb", "depth"]) | mount
     );
 
     // 5. Robot path escaping sandbox must be rejected with PHY-E006 via MCP --root!
+    let escape_urdf = root
+        .join("examples/assets/actua_arm6.urdf")
+        .to_string_lossy()
+        .replace('\\', "/");
     let escape_dsl = format!(
-        "world {{ gravity: -9.81 m/s^2, dt: 2ms, seed: 1 }}\nfloor = plane() | mat(\"concrete\")\narm = robot(\"{}\", format=\"urdf\")\n",
-        root.join("examples/assets/actua_arm6.urdf").display()
+        "world {{ gravity: -9.81 m/s^2, dt: 2ms, seed: 1 }}\nfloor = plane() | mat(\"concrete\")\narm = robot(\"{escape_urdf}\", format=\"urdf\")\n"
     );
     let mut mcp = Command::new(actua_bin())
         .args(["mcp", "--root", tmp.to_str().unwrap()])

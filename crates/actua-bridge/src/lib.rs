@@ -21,11 +21,9 @@ pub use rollout::{
     save_rollout_log, DetachedReplayOutput, RobotActuatorMap, RolloutError, RolloutEvent,
     RolloutLog, StepDigest,
 };
-#[cfg(unix)]
-pub use server::spawn_uds_bridge;
 pub use server::{
-    spawn_tcp_bridge, spawn_ws_bridge, BridgeArbiterCommand, BridgeArbiterHandle, BridgeConfig,
-    BridgeStats, RunningBridgeServer,
+    spawn_tcp_bridge, spawn_uds_bridge, spawn_ws_bridge, BridgeArbiterCommand, BridgeArbiterHandle,
+    BridgeConfig, BridgeStats, RunningBridgeServer,
 };
 pub use vla::{
     ActionChunkQueue, VlaActionChunk, VlaError, VlaHealth, VlaHttpClient, VlaObservationRequest,
@@ -402,6 +400,21 @@ mod tests {
         tampered.events[20].q_target[0] = f64::from_bits(orig.to_bits() + 1);
         let tampered_rep = replay_rollout_detached(&src, &scene, &tampered, None).unwrap();
         assert_ne!(tampered_rep.trajectory_sha256, recorded.trajectory_sha256);
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn uds_bridge_returns_clear_unsupported_error_on_windows() {
+        let (src, scene) = load_scenario_c();
+        let cfg = BridgeConfig::from_scene(src, scene);
+        let err = spawn_uds_bridge("actua_test.sock", cfg)
+            .err()
+            .expect("UDS bridge must return Unsupported error on Windows");
+        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+        assert!(
+            err.to_string().contains("--tcp"),
+            "expected actionable TCP guidance in error, got: {err}"
+        );
     }
 
     #[cfg(unix)]

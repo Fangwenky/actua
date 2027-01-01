@@ -424,8 +424,12 @@ mod tests {
 
         let mut renderer = RgbdRenderer::new();
         println!(
-            "active_render_backend = {} ({})",
+            "[actua-render-probe] os={} arch={} backend={} api={} device_type={} adapter='{}'",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
             renderer.backend().as_str(),
+            renderer.graphics_api(),
+            renderer.device_type(),
             renderer.adapter_name()
         );
 

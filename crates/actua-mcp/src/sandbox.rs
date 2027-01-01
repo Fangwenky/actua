@@ -3,9 +3,9 @@
 
 //! Strict `--root` filesystem sandbox for `actua-mcp`.
 //!
-//! Rejects path traversal (`..`), absolute paths outside configured roots,
-//! symlinks whose canonical target escapes `--root`, and dangling intermediate
-//! directory symlinks pointing outside `--root`.
+//! Rejects path traversal (`..` and Windows `..\`), absolute/rooted/UNC/drive-prefixed paths
+//! outside configured roots, symlinks whose canonical target escapes `--root`, and dangling
+//! intermediate directory symlinks pointing outside `--root`.
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -30,6 +30,7 @@ pub enum SandboxError {
 #[derive(Debug, Clone)]
 pub struct Sandbox {
     roots: Vec<PathBuf>,
+    comparable_roots: Vec<PathBuf>,
 }
 
 impl Sandbox {
@@ -39,15 +40,18 @@ impl Sandbox {
             return Err(SandboxError::NoRoots);
         }
         let mut canonical_roots = Vec::with_capacity(roots.len());
+        let mut comparable_roots = Vec::with_capacity(roots.len());
         for r in roots {
             let canon = fs::canonicalize(&r).map_err(|source| SandboxError::Io {
                 path: r.display().to_string(),
                 source,
             })?;
+            comparable_roots.push(normalize_for_compare(&canon));
             canonical_roots.push(canon);
         }
         Ok(Self {
             roots: canonical_roots,
+            comparable_roots,
         })
     }
 
@@ -64,16 +68,21 @@ impl Sandbox {
     /// For relative paths, searches ALL configured `--root` directories in order,
     /// returning the first existing canonical path that remains strictly inside a root.
     pub fn resolve_read(&self, raw: &str) -> Result<PathBuf, SandboxError> {
-        if raw.trim().is_empty() {
-            return Err(SandboxError::EmptyPath);
-        }
+        validate_raw_input(raw)?;
         let p = Path::new(raw);
-        if p.is_absolute() {
+        if is_non_relative_path(raw, p) {
+            if is_drive_relative_windows_path(raw) {
+                return Err(SandboxError::EscapeAttempt(raw.to_string()));
+            }
             let canon =
                 fs::canonicalize(p).map_err(|_| SandboxError::EscapeAttempt(raw.to_string()))?;
             if self.is_inside_any_root(&canon) {
                 return Ok(canon);
             }
+            return Err(SandboxError::EscapeAttempt(raw.to_string()));
+        }
+
+        if has_backslash_traversal(raw) {
             return Err(SandboxError::EscapeAttempt(raw.to_string()));
         }
 
@@ -95,12 +104,19 @@ impl Sandbox {
     /// Walks ancestors using `fs::symlink_metadata` (NOT `Path::exists`) so dangling
     /// intermediate directory symlinks pointing outside `--root` are caught and rejected.
     pub fn resolve_write(&self, raw: &str) -> Result<PathBuf, SandboxError> {
-        if raw.trim().is_empty() {
-            return Err(SandboxError::EmptyPath);
+        validate_raw_input(raw)?;
+        let p = Path::new(raw);
+        if is_drive_relative_windows_path(raw) {
+            return Err(SandboxError::EscapeAttempt(raw.to_string()));
         }
-        let candidate = self.candidate_write_path(raw)?;
+        if !is_non_relative_path(raw, p) && has_backslash_traversal(raw) {
+            return Err(SandboxError::EscapeAttempt(raw.to_string()));
+        }
 
-        // Reject lexical `..` escaping before touching filesystem
+        let candidate = self.candidate_write_path(raw, p)?;
+
+        // Reject lexical `..` escaping before touching filesystem.
+        // Normalize verbatim `\\?\` prefixes so `C:\...` and `\\?\C:\...` compare cleanly on Windows.
         let normalized = normalize_lexical(&candidate)
             .ok_or_else(|| SandboxError::EscapeAttempt(raw.to_string()))?;
         if !self.is_inside_any_root(&normalized) {
@@ -121,7 +137,6 @@ impl Sandbox {
                     if !self.is_inside_any_root(&canon) {
                         return Err(SandboxError::EscapeAttempt(raw.to_string()));
                     }
-                    // Also reject if any non-terminal ancestor is a symlink escaping root
                     let _ = meta;
                     let mut resolved = canon;
                     for comp in tail.into_iter().rev() {
@@ -146,9 +161,8 @@ impl Sandbox {
         }
     }
 
-    fn candidate_write_path(&self, raw: &str) -> Result<PathBuf, SandboxError> {
-        let p = Path::new(raw);
-        if p.is_absolute() {
+    fn candidate_write_path(&self, raw: &str, p: &Path) -> Result<PathBuf, SandboxError> {
+        if is_non_relative_path(raw, p) {
             Ok(p.to_path_buf())
         } else {
             Ok(self.roots[0].join(p))
@@ -156,8 +170,79 @@ impl Sandbox {
     }
 
     fn is_inside_any_root(&self, path: &Path) -> bool {
-        self.roots.iter().any(|r| path.starts_with(r))
+        let comparable = normalize_for_compare(path);
+        self.comparable_roots
+            .iter()
+            .any(|r| comparable.starts_with(r))
     }
+}
+
+fn validate_raw_input(raw: &str) -> Result<(), SandboxError> {
+    if raw.trim().is_empty() {
+        return Err(SandboxError::EmptyPath);
+    }
+    if raw.contains('\0') {
+        return Err(SandboxError::EscapeAttempt(raw.to_string()));
+    }
+    Ok(())
+}
+
+/// Detect Windows UNC (`\\server\share`), drive prefixes (`C:\...`, `C:/...`, `C:foo`),
+/// or rooted POSIX/Windows paths (`/foo`, `\foo`) across all platforms.
+fn is_non_relative_path(raw: &str, p: &Path) -> bool {
+    if p.is_absolute() || p.has_root() {
+        return true;
+    }
+    if raw.starts_with('/') || raw.starts_with('\\') {
+        return true;
+    }
+    has_windows_drive_prefix(raw)
+}
+
+fn has_windows_drive_prefix(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+fn is_drive_relative_windows_path(raw: &str) -> bool {
+    if !has_windows_drive_prefix(raw) {
+        return false;
+    }
+    let b = raw.as_bytes();
+    b.len() == 2 || (b[2] != b'\\' && b[2] != b'/')
+}
+
+fn has_backslash_traversal(raw: &str) -> bool {
+    raw.contains('\\') && raw.split(['\\', '/']).any(|seg| seg == "..")
+}
+
+/// Strip Windows `\\?\` / `\\?\UNC\` verbatim prefixes and normalize drive letter casing so
+/// lexical paths (`C:\Users\...`) and `fs::canonicalize` paths (`\\?\C:\Users\...`) compare cleanly.
+fn normalize_for_compare(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let stripped = if let Some(unc) = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\unc\"))
+    {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.into_owned()
+    };
+
+    #[cfg(windows)]
+    let normalized = {
+        let mut bytes = stripped.into_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            bytes[0] = bytes[0].to_ascii_uppercase();
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    #[cfg(not(windows))]
+    let normalized = stripped;
+
+    PathBuf::from(normalized)
 }
 
 fn normalize_lexical(path: &Path) -> Option<PathBuf> {
@@ -169,8 +254,14 @@ fn normalize_lexical(path: &Path) -> Option<PathBuf> {
             Component::CurDir => {}
             Component::Normal(s) => stack.push(s),
             Component::ParentDir => {
-                if !stack.pop() {
-                    return None;
+                // Never allow popping past prefix or root directory
+                match stack.components().next_back() {
+                    Some(Component::Normal(_)) => {
+                        if !stack.pop() {
+                            return None;
+                        }
+                    }
+                    _ => return None,
                 }
             }
         }
@@ -213,19 +304,31 @@ mod tests {
 
         let sb = Sandbox::new(vec![root1.clone(), root2.clone()]).unwrap();
 
-        // Allowed read across multi-root & write inside root
+        // Allowed read across multi-root & write inside root (both relative and non-verbatim absolute)
         assert!(sb.resolve_read("ok1.txt").is_ok());
         assert!(
             sb.resolve_read("ok2.txt").is_ok(),
             "relative read must resolve across all configured --root directories"
         );
         assert!(sb.resolve_write("exports/report.json").is_ok());
+        assert!(
+            sb.resolve_write(&root1.join("nested/inside_abs.json").display().to_string())
+                .is_ok(),
+            "non-verbatim absolute path inside --root must resolve cleanly on all OSes"
+        );
+        assert!(
+            sb.resolve_write(&root2.join("inside_root2.json").display().to_string())
+                .is_ok(),
+            "non-verbatim absolute path inside secondary --root must resolve cleanly"
+        );
 
-        // Traversal escape blocked
+        // Traversal escape blocked (POSIX `/` and Windows `\`)
         assert!(sb.resolve_read("../outside/secret.txt").is_err());
         assert!(sb.resolve_write("../outside/pwn.txt").is_err());
+        assert!(sb.resolve_read(r"..\outside\secret.txt").is_err());
+        assert!(sb.resolve_write(r"..\outside\pwn.txt").is_err());
 
-        // Absolute escape blocked
+        // Absolute, rooted, Windows drive-letter, drive-relative, and UNC escapes blocked
         assert!(sb
             .resolve_read(&outside.join("secret.txt").display().to_string())
             .is_err());
@@ -233,6 +336,13 @@ mod tests {
             .resolve_write(&outside.join("pwn.txt").display().to_string())
             .is_err());
         assert!(sb.resolve_read("/etc/passwd").is_err());
+        assert!(sb.resolve_write("/tmp/actua_sandbox_escape.txt").is_err());
+        assert!(sb
+            .resolve_read(r"C:\Windows\System32\drivers\etc\hosts")
+            .is_err());
+        assert!(sb.resolve_write(r"C:\Windows\Temp\evil.txt").is_err());
+        assert!(sb.resolve_write(r"\\server\share\evil.txt").is_err());
+        assert!(sb.resolve_write("C:drive_relative_evil.txt").is_err());
 
         // Symlink AND dangling intermediate directory symlink escapes blocked
         #[cfg(unix)]

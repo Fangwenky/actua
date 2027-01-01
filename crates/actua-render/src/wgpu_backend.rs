@@ -104,6 +104,8 @@ pub struct WgpuHeadlessBackend {
     cache_hits: u64,
     backend_kind: RenderBackendKind,
     adapter_name: String,
+    graphics_api: String,
+    device_type: String,
 }
 
 impl WgpuHeadlessBackend {
@@ -140,6 +142,8 @@ impl WgpuHeadlessBackend {
             wgpu::DeviceType::Cpu => RenderBackendKind::WgpuLavapipe,
             _ => RenderBackendKind::WgpuHardwareGpu,
         };
+        let graphics_api = format!("{:?}", info.backend);
+        let device_type = format!("{:?}", info.device_type);
         let adapter_name = format!("{} ({:?})", info.name, info.backend);
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -273,6 +277,8 @@ impl WgpuHeadlessBackend {
             cache_hits: 0,
             backend_kind,
             adapter_name,
+            graphics_api,
+            device_type,
         })
     }
 
@@ -282,6 +288,14 @@ impl WgpuHeadlessBackend {
 
     pub fn adapter_name(&self) -> &str {
         &self.adapter_name
+    }
+
+    pub fn graphics_api(&self) -> &str {
+        &self.graphics_api
+    }
+
+    pub fn device_type(&self) -> &str {
+        &self.device_type
     }
 
     pub fn target_allocations(&self) -> u64 {
