@@ -427,9 +427,9 @@ export function getOfflineSceneGraphForPreset(presetId: string): SceneGraphPaylo
   const normalized =
     key === 'so_arm100' || key === 'so100_urdf'
       ? 'so_arm100'
-      : key === 'iso9409_flange' || key === 'scene_b_bracket_drop'
+      : key === 'iso9409_flange' || key === 'iso_flange_cad' || key === 'scene_b_bracket_drop'
         ? 'iso9409_flange'
-        : key === 'physics_lab' || key === 'scene_a_inclined_plane'
+        : key === 'physics_lab' || key === 'physics_ramp' || key === 'scene_a_inclined_plane'
           ? 'physics_lab'
           : 'franka_panda';
 

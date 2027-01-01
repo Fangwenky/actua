@@ -23,6 +23,10 @@ export interface StandaloneExportPayload {
   /** Optional v0.2 compact SceneGraph snapshot for real model + PBR color playback */
   sceneGraph?: SceneGraphPayload | null;
   jointQpos?: Record<string, number>;
+  /** True when sceneGraph comes from live actua-server (bodies[].initial_pos are world coords) */
+  isLiveSceneGraph?: boolean;
+  /** Optional latest live Float32Array world body poses (`nbody * 7`) */
+  bodyPosesF32?: Float32Array | null;
 }
 
 export function downsampleFrames(frames: SimFrame[], targetCount = 120): SimFrame[] {
@@ -84,7 +88,9 @@ export function generateStandaloneHtmlSnapshot(payload: StandaloneExportPayload)
 
   if (payload.sceneGraph && payload.sceneGraph.bodies.length > 0) {
     const sg = payload.sceneGraph;
-    const fkPoses = evaluateSceneGraphFK(sg, payload.jointQpos ?? {});
+    const fkPoses = payload.isLiveSceneGraph
+      ? (payload.bodyPosesF32 ?? null)
+      : evaluateSceneGraphFK(sg, payload.jointQpos ?? {});
     const geomByBody = new Map<number, { color: string; radius: number }>();
     for (const g of sg.geoms) {
       if (!g.is_visual || g.geom_type === 'plane') continue;
@@ -104,9 +110,10 @@ export function generateStandaloneHtmlSnapshot(payload: StandaloneExportPayload)
         .filter((b) => b.body_id !== 0)
         .map((b) => {
           const off = b.body_id * 7;
-          const px = fkPoses[off] ?? b.initial_pos[0];
-          const py = fkPoses[off + 1] ?? b.initial_pos[1];
-          const pz = fkPoses[off + 2] ?? b.initial_pos[2];
+          const hasPose = fkPoses !== null && off + 2 < fkPoses.length;
+          const px = hasPose ? fkPoses[off]! : b.initial_pos[0];
+          const py = hasPose ? fkPoses[off + 1]! : b.initial_pos[1];
+          const pz = hasPose ? fkPoses[off + 2]! : b.initial_pos[2];
           // Map MuJoCo Z-up (x, y, z) -> Y-up (x, z, -y) for lightweight 2D canvas projection
           const visual = geomByBody.get(b.body_id);
           return {

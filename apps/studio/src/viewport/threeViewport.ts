@@ -561,6 +561,9 @@ export class ThreeViewport {
 
   private resizeObserver: ResizeObserver | null = null;
   private webglReady = false;
+  private sceneDirty = true;
+  private shadowDirty = true;
+  private lastRenderSig = '';
 
   constructor(host: HTMLElement, impulseHudEl: HTMLElement | null, callbacks: ViewportCallbacks) {
     this.host = host;
@@ -724,6 +727,8 @@ export class ThreeViewport {
       renderer.toneMappingExposure = isLight ? PBR_EXPOSURE_LIGHT : PBR_EXPOSURE_DARK;
       renderer.shadowMap.enabled = true;
       renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      renderer.shadowMap.autoUpdate = false;
+      renderer.shadowMap.needsUpdate = true;
 
       // Zero-texture procedural studio IBL (SimDesigner §1.2)
       const pmremGenerator = new THREE.PMREMGenerator(renderer);
@@ -747,6 +752,9 @@ export class ThreeViewport {
       controls.maxPolarAngle = Math.PI * 0.495;
       controls.target.set(0, 0.24, 0);
       controls.update();
+      controls.addEventListener('change', () => {
+        this.sceneDirty = true;
+      });
       this.controls = controls;
 
       this.bindPointerEvents(renderer.domElement);
@@ -767,6 +775,13 @@ export class ThreeViewport {
     this.resizeObserver.observe(this.host);
   }
 
+  markDirty(updateShadow = false): void {
+    this.sceneDirty = true;
+    if (updateShadow) {
+      this.shadowDirty = true;
+    }
+  }
+
   resize(): void {
     if (!this.renderer) return;
     const w = Math.max(10, this.host.clientWidth);
@@ -774,6 +789,7 @@ export class ThreeViewport {
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h, false);
+    this.markDirty(false);
   }
 
   private buildFadingMetricGrid(): void {
@@ -1019,6 +1035,7 @@ export class ThreeViewport {
     if (autoFit) {
       this.fitView(false);
     }
+    this.markDirty(true);
   }
 
   isSceneGraphActive(): boolean {
@@ -1031,11 +1048,15 @@ export class ThreeViewport {
     if (eeSites) {
       this.sceneGraphRenderer.updateEeSites(eeSites);
     }
+    if (ok) {
+      this.markDirty(true);
+    }
     return ok;
   }
 
   setSceneGraphVisibilityFlags(flags: Partial<SceneGraphVisibilityFlags>): void {
     this.sceneGraphRenderer.setVisibilityFlags(flags);
+    this.markDirty(true);
   }
 
   getCameraQuaternion(): THREE.Quaternion {
@@ -1136,8 +1157,10 @@ export class ThreeViewport {
       this.camera.position.copy(toPos);
       this.controls.target.copy(toTarget);
       this.controls.update();
+      this.markDirty(false);
       return;
     }
+    this.markDirty(false);
     this.cameraAnim = {
       startMs: performance.now(),
       durationMs,
@@ -1229,6 +1252,7 @@ export class ThreeViewport {
     this.selectedEntityId = sceneDef.defaultSelectedEntity;
     this.resetCameraForScene(sceneDef.id);
     this.refreshSelectionStyles();
+    this.markDirty(true);
   }
 
   updateRampSlope(slopeDeg: number): void {
@@ -1327,6 +1351,7 @@ export class ThreeViewport {
       }
     }
     this.refreshSelectionStyles();
+    this.markDirty(true);
   }
 
   setTool(tool: ViewportTool): void {
@@ -1337,11 +1362,13 @@ export class ThreeViewport {
 
   setOverlays(flags: PhysicsOverlayFlags): void {
     this.overlays = { ...flags };
+    this.markDirty(false);
   }
 
   setSelectedEntity(entityId: string | null): void {
     this.selectedEntityId = entityId;
     this.refreshSelectionStyles();
+    this.markDirty(false);
   }
 
   setEntityVisibility(entityId: string, visible: boolean): void {
@@ -1560,8 +1587,34 @@ export class ThreeViewport {
     }
 
     if (this.controls) this.controls.update();
-    if (this.renderer && this.webglReady) {
+
+    const sig = this.sceneGraphActive
+      ? `${options.takeoverActive ? 1 : 0}:${options.isReadOnly ? 1 : 0}:${
+          options.eePosOverride ? options.eePosOverride.map((v) => v.toFixed(4)).join(',') : ''
+        }:${options.activeFrame.step}:${options.activeFrame.contacts.length}:${
+          this.overlays.forces ? 1 : 0
+        }:${this.overlays.com ? 1 : 0}`
+      : '';
+    if (!this.sceneGraphActive || sig !== this.lastRenderSig) {
+      this.sceneDirty = true;
+      this.lastRenderSig = sig;
+    }
+
+    const needsRender =
+      !this.sceneGraphActive ||
+      this.sceneDirty ||
+      this.cameraAnim !== null ||
+      this.dragState !== null ||
+      this.dragIkState !== null ||
+      this.pulseRing !== null;
+
+    if (this.renderer && this.webglReady && needsRender) {
+      if (this.shadowDirty || !this.sceneGraphActive) {
+        this.renderer.shadowMap.needsUpdate = true;
+        this.shadowDirty = false;
+      }
       this.renderer.render(this.scene, this.camera);
+      this.sceneDirty = false;
     }
   }
 
@@ -1731,8 +1784,8 @@ export class ThreeViewport {
       }
     }
 
-    // Velocity vectors (pooled non-shared arrows)
-    if (this.overlays.vel) {
+    // Velocity vectors (skip legacy shifted bodies in SceneGraph mode)
+    if (this.overlays.vel && !this.sceneGraphActive) {
       for (const pose of activeBodies) {
         const speed = Math.hypot(pose.lin_vel[0], pose.lin_vel[1], pose.lin_vel[2]);
         if (speed < 0.04) continue;
@@ -1746,8 +1799,8 @@ export class ThreeViewport {
 
     this.resetPooledArrows();
 
-    // Trajectory ribbons
-    if (this.overlays.traj && activeTrail.length >= 2) {
+    // Trajectory ribbons (skip offline legacy replay ribbons when live SceneGraphRenderer is active)
+    if (this.overlays.traj && !this.sceneGraphActive && activeTrail.length >= 2) {
       const pts = activeTrail.map((p) => new THREE.Vector3(p[0], p[1], p[2]));
       const geo = new THREE.BufferGeometry().setFromPoints(pts);
       const trailColor =
@@ -1776,7 +1829,7 @@ export class ThreeViewport {
     }
 
     // Ghost displacement ruler line between primary baseline and active body
-    if (baselineFrame && this.currentScene) {
+    if (baselineFrame && !this.sceneGraphActive && this.currentScene) {
       const primary = this.currentScene.primaryDynamicEntity;
       const ab = activeBodies.find((b) => b.entity === primary);
       const bb = baselineFrame.bodies.find((b) => b.entity === primary);

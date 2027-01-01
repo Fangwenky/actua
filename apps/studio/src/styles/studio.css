@@ -1110,14 +1110,14 @@ input[type="range"].actua-slider::-webkit-slider-thumb {
   color: var(--text-primary);
   font-weight: 600;
   min-width: 0;
-  max-width: 78px;
+  max-width: 112px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .pip-window.collapsed .pip-policy-name {
-  max-width: 68px;
+  max-width: 104px;
 }
 
 .pip-status-dot {
@@ -2364,9 +2364,9 @@ input[type="range"].actua-slider::-webkit-slider-thumb {
  * ========================================================= */
 .toast {
   position: fixed;
-  top: 52px;
+  bottom: 134px;
   left: 50%;
-  transform: translateX(-50%) translateY(-10px);
+  transform: translateX(-50%) translateY(10px);
   opacity: 0;
   pointer-events: none;
   padding: 7px 14px;

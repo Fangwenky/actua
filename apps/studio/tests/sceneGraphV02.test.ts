@@ -51,6 +51,9 @@ import {
   computeDragIkLiftHandleTransform,
   disposeObject3D,
 } from '../src/viewport/threeViewport';
+import { generateStandaloneHtmlSnapshot } from '../src/viewer/exporter';
+import { OfflineReplayEngine } from '../src/sim/replayEngine';
+import { SCENE_C_TABLETOP_GRASP } from '../src/sim/scenes';
 
 class MockSocket implements WebSocketLike {
   readyState = 0;
@@ -251,6 +254,19 @@ describe('v0.2 Universal SceneGraphRenderer (7 Primitives, Z-up Root, PBR Classi
     expect(table.kind).toBe('workbench_table');
     expect(table.material.roughness).toBeCloseTo(0.74, 2);
     table.material.dispose();
+
+    const floorPlane = classifyPbrMaterial({
+      ...baseGeom,
+      name: 'floor',
+      body_id: 0,
+      body_name: 'world',
+      geom_type: 'plane',
+      rgba: [0.6, 0.65, 0.72, 1.0],
+    });
+    expect(floorPlane.kind).not.toBe('cnc_aluminum');
+    expect(floorPlane.material.metalness).toBe(0);
+    expect(floorPlane.material.roughness).toBeGreaterThanOrEqual(0.9);
+    floorPlane.material.dispose();
   });
 
   it('applies native MuJoCo Z-up body_poses_f32 directly under single sceneRoot (-PI/2), supports layers/isolation, deduplicates meshes, and disposes with zero leaks', () => {
@@ -970,5 +986,127 @@ describe('PR #18 SimQA Review Regressions (P1-1, P1-3, P1-4, P1-5, P2-1, P2-2, P
     expect(validateModelUploadFiles([{ name: 'panda\n.xml', size: 100 }]).valid).toBe(false);
     expect(validateModelUploadFiles([{ name: 'panda\x7f.xml', size: 100 }]).valid).toBe(false);
     expect(validateModelUploadFiles([{ name: 'clean_panda_v2.xml', size: 512 }]).valid).toBe(true);
+  });
+
+  it('Live E2E regressions: accepts tendon actuators, matches actua-server /api/load & /api/presets schemas, skips If-None-Match on cold cache, and preserves MuJoCo world poses on standalone HTML export', async () => {
+    // 1. Franka Panda gripper tendon actuator (tendon_name present, joint_id/joint_name omitted)
+    const franka = buildFrankaPandaSceneGraph();
+    const withTendon: SceneGraphPayload = {
+      ...franka,
+      actuators: [
+        ...franka.actuators,
+        {
+          actuator_id: 99,
+          name: 'arm.actuator8',
+          tendon_name: 'arm.split',
+          ctrl_range: [0, 255],
+          ctrl_limited: true,
+          force_limited: true,
+          force_range: [-100, 100],
+          home_ctrl: 255,
+        },
+      ],
+    };
+    const validated = validateSceneGraphPayload(withTendon);
+    expect(validated).not.toBeNull();
+    expect(validated?.actuators.at(-1)?.tendon_name).toBe('arm.split');
+
+    // 2. Cold fetchSceneGraph MUST NOT send If-None-Match on cache miss (avoids 304 empty-body null)
+    const sentHeaders: Array<HeadersInit | undefined> = [];
+    const seenBodies: Array<{ url: string; body: string }> = [];
+    const api = new ActuaApiClient({
+      baseUrl: 'http://127.0.0.1:7310',
+      fetchFn: async (url, init) => {
+        sentHeaders.push(init?.headers);
+        if (typeof init?.body === 'string') {
+          seenBodies.push({ url: String(url), body: init.body });
+        }
+        if (String(url).includes('/api/scene-graph')) {
+          return new Response(JSON.stringify(franka), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (String(url).includes('/api/presets')) {
+          return new Response(
+            JSON.stringify({
+              presets: [
+                { id: 'franka_panda', name: 'Franka Panda', kind: 'mjcf', dof: 9, available: true },
+                { id: 'iso_flange_cad', name: 'ISO Flange', kind: 'mesh', dof: 0, available: true },
+                { id: 'physics_ramp', name: 'Ramp', kind: 'actua', dof: 0, available: true },
+                { id: 'missing_bot', name: 'Missing', kind: 'urdf', dof: 6, available: false },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(JSON.stringify({ ok: true, scene_graph_hash: franka.scene_graph_hash }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      },
+    });
+
+    const cold = await api.fetchSceneGraph('/api/scene-graph', franka.scene_graph_hash);
+    expect(cold).not.toBeNull();
+    expect(cold?.fromCache).toBe(false);
+    const firstHeaderObj = (sentHeaders[0] ?? {}) as Record<string, string>;
+    expect(firstHeaderObj['If-None-Match']).toBeUndefined();
+
+    // 3. GET /api/presets maps server `kind` (mesh->cad, actua->physics) and omits available:false
+    const presetRes = await api.fetchPresets();
+    expect(presetRes.live).toBe(true);
+    expect(presetRes.presets.map((p) => `${p.id}:${p.category}`)).toEqual([
+      'franka_panda:robot',
+      'iso_flange_cad:cad',
+      'physics_ramp:physics',
+    ]);
+
+    // 4. POST /api/load preset sends `{ preset }` (matching actua-server::LoadModelRequest)
+    const loadRes = await api.loadPreset('so_arm100');
+    expect(loadRes.ok).toBe(true);
+    const presetPost = seenBodies.find((b) => b.url.endsWith('/api/load'));
+    expect(presetPost).toBeDefined();
+    expect(JSON.parse(presetPost!.body)).toEqual({ preset: 'so_arm100' });
+
+    // 5. POST /api/load upload sends JSON `{ files: [{ filename, content_b64 }] }`
+    const file = new File(['<mujoco/>'], 'custom_arm.xml', { type: 'application/xml' });
+    const uploadRes = await api.uploadModelFiles([file]);
+    expect(uploadRes.ok).toBe(true);
+    const uploadPost = seenBodies.at(-1)!;
+    const parsedUpload = JSON.parse(uploadPost.body) as { files: Array<{ filename: string; content_b64: string }> };
+    expect(parsedUpload.files).toHaveLength(1);
+    expect(parsedUpload.files[0]!.filename).toBe('custom_arm.xml');
+    expect(parsedUpload.files[0]!.content_b64).toBe(btoa('<mujoco/>'));
+
+    // 6. Standalone HTML exporter preserves live MuJoCo world bodyPosesF32 without re-running offline parent-relative FK
+    const livePoses = new Float32Array(franka.bodies.length * 7);
+    for (let i = 0; i < franka.bodies.length; i++) {
+      livePoses[i * 7] = i * 0.1;
+      livePoses[i * 7 + 1] = 0;
+      livePoses[i * 7 + 2] = 0.5;
+      livePoses[i * 7 + 3] = 1;
+    }
+    const engine = new OfflineReplayEngine();
+    const mainBranch = SCENE_C_TABLETOP_GRASP.initialBranches[0]!;
+    const diff = engine.computeBranchDiff(SCENE_C_TABLETOP_GRASP, mainBranch, mainBranch);
+    const html = generateStandaloneHtmlSnapshot({
+      scene: SCENE_C_TABLETOP_GRASP,
+      theme: 'dark',
+      authority: 'native',
+      platformTag: 'linux-x86_64-mj4.2.0',
+      activeBranchName: 'Main Baseline',
+      baselineBranchName: 'Main Baseline',
+      activeFrames: engine.getTrajectory(SCENE_C_TABLETOP_GRASP, mainBranch).slice(0, 5),
+      baselineFrames: engine.getTrajectory(SCENE_C_TABLETOP_GRASP, mainBranch).slice(0, 5),
+      diff,
+      sceneGraph: franka,
+      isLiveSceneGraph: true,
+      bodyPosesF32: livePoses,
+    });
+    expect(html).toContain('Native · linux-x86_64-mj4.2.0');
+    expect(html).toContain('"sceneGraph"');
+    // Live world pose Z=0.5 should appear directly (not accumulated by offline parent-relative FK)
+    expect(html).toContain('0.5');
   });
 });

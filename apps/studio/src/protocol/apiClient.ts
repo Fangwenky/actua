@@ -1,5 +1,6 @@
 import {
   SceneGraphPayload,
+  encodeBytesToBase64,
   isValidSceneGraphUrl,
   validateSceneGraphPayload,
 } from './types';
@@ -69,7 +70,7 @@ export const BUILTIN_MODEL_PRESETS: readonly ScenePresetInfo[] = [
     dof_count: 6,
     has_cameras: true,
     default_mode: 'C',
-    source_hint: 'examples/robots/so_arm100/so_arm100.xml',
+    source_hint: 'examples/robots/trs_so_arm100/so_arm100.xml',
   },
   {
     id: 'so100_urdf',
@@ -79,21 +80,21 @@ export const BUILTIN_MODEL_PRESETS: readonly ScenePresetInfo[] = [
     dof_count: 6,
     has_cameras: true,
     default_mode: 'C',
-    source_hint: 'examples/robots/so100_urdf/so100.urdf',
+    source_hint: 'examples/robots/trs_so_arm100/so100.urdf',
   },
   {
-    id: 'iso9409_flange',
+    id: 'iso_flange_cad',
     name: 'ISO-9409 Flange CAD',
-    subtitle: 'Multi-part CNC aluminum flange & bracket CoM / drop inspection',
+    subtitle: 'Watertight eccentric robot vision flange & gusseted bracket STL',
     category: 'cad',
     dof_count: 0,
     has_cameras: false,
     default_mode: 'B',
-    source_hint: 'examples/cad/iso9409_flange.stl',
+    source_hint: 'examples/assets/iso_flange_bracket.stl',
   },
   {
-    id: 'physics_lab',
-    name: 'Physics Lab',
+    id: 'physics_ramp',
+    name: 'Physics Lab Ramp',
     subtitle: 'Inclined plane friction, restitution & impulse exploration bench',
     category: 'physics',
     dof_count: 0,
@@ -207,14 +208,21 @@ function parsePresetList(raw: unknown): ScenePresetInfo[] | null {
   const out: ScenePresetInfo[] = [];
   for (const item of arr) {
     if (!isRecord(item)) continue;
+    if (item.available === false) continue;
     const id = typeof item.id === 'string' ? item.id.trim() : '';
     const name = typeof item.name === 'string' ? item.name.trim() : '';
     if (!id || !name) continue;
-    const cat =
+    const builtin = BUILTIN_MODEL_PRESETS.find((b) => b.id === id);
+    const kindStr = typeof item.kind === 'string' ? item.kind.trim().toLowerCase() : '';
+    const cat: ScenePresetInfo['category'] =
       item.category === 'robot' || item.category === 'cad' || item.category === 'physics'
         ? item.category
-        : 'robot';
-    const mode =
+        : kindStr === 'mesh' || kindStr === 'cad' || kindStr === 'stl' || kindStr === 'glb'
+          ? 'cad'
+          : kindStr === 'actua' || kindStr === 'physics'
+            ? 'physics'
+            : builtin?.category ?? 'robot';
+    const mode: ScenePresetInfo['default_mode'] =
       item.default_mode === 'A' || item.default_mode === 'B' || item.default_mode === 'C'
         ? item.default_mode
         : cat === 'robot'
@@ -225,7 +233,7 @@ function parsePresetList(raw: unknown): ScenePresetInfo[] | null {
     const dof =
       typeof item.dof_count === 'number' && Number.isFinite(item.dof_count) && item.dof_count >= 0
         ? Math.round(item.dof_count)
-        : 0;
+        : builtin?.dof_count ?? 0;
     out.push({
       id,
       name,
@@ -378,7 +386,9 @@ export class ActuaApiClient {
     if (!fullUrl) return null;
 
     const headers: Record<string, string> = { Accept: 'application/json' };
-    if (cleanHash) {
+    // Only send If-None-Match if we actually have a cached copy for cleanHash;
+    // sending the server's advertised hash on a cache miss causes HTTP 304 with empty body!
+    if (cleanHash && this.sceneGraphCache.has(cleanHash)) {
       headers['If-None-Match'] = `"${cleanHash}"`;
     }
 
@@ -503,7 +513,7 @@ export class ActuaApiClient {
           'Content-Type': 'application/json',
           Accept: 'application/json',
         },
-        body: JSON.stringify({ preset_id: cleanId }),
+        body: JSON.stringify({ preset: cleanId }),
         signal,
       });
       const raw: unknown = await res.json().catch(() => null);
@@ -536,13 +546,21 @@ export class ActuaApiClient {
       return { ok: false, error: 'Offline: connect to actua-server to compile local models' };
     }
     try {
-      const form = new FormData();
+      const encodedFiles: Array<{ filename: string; content_b64: string }> = [];
       for (const file of files) {
-        form.append('files', file, file.name);
+        const buf = await file.arrayBuffer();
+        encodedFiles.push({
+          filename: file.name,
+          content_b64: encodeBytesToBase64(new Uint8Array(buf)),
+        });
       }
       const res = await this.fetchFn(fullUrl, {
         method: 'POST',
-        body: form,
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({ files: encodedFiles }),
         signal,
       });
       const raw: unknown = await res.json().catch(() => null);
