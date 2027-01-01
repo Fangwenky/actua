@@ -207,9 +207,8 @@ fn stage_windows_mujoco_dll(bin_dir: &Path) {
     };
     let out_dir = PathBuf::from(out_dir_str);
     let Some(profile_dir) = out_dir
-        .parent()
-        .and_then(|p| p.parent())
-        .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("build"))
+        .ancestors()
+        .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("build"))
         .and_then(|p| p.parent())
     else {
         return;

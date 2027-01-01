@@ -120,6 +120,10 @@ fn main() {
 
     if target_os == "windows" && resolved.link_mode == LinkMode::Dynamic {
         if let Some(ref bin_dir) = resolved.bin_dir {
+            // Expose `<cache>/bin` (containing `mujoco.dll`) as a native search path so
+            // Cargo automatically adds it to `PATH` for `cargo test` / `cargo run` across
+            // all workspace crates (including new `target/<profile>/build/<pkg>/<hash>/out` layouts).
+            println!("cargo:rustc-link-search=native={}", bin_dir.display());
             println!("cargo:bin_dir={}", bin_dir.display());
             stage_windows_mujoco_dll(bin_dir);
         }
@@ -806,11 +810,11 @@ fn stage_windows_mujoco_dll(bin_dir: &Path) {
         return;
     };
     let out_dir = PathBuf::from(out_dir_str);
-    // OUT_DIR = <target_dir>/<profile>/build/<pkg>-<hash>/out
+    // Walk ancestors to locate the Cargo `build` directory regardless of whether Cargo uses
+    // `<profile>/build/<pkg>-<hash>/out` or `<profile>/build/<pkg>/<hash>/out`.
     let Some(profile_dir) = out_dir
-        .parent()
-        .and_then(|p| p.parent())
-        .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("build"))
+        .ancestors()
+        .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("build"))
         .and_then(|p| p.parent())
     else {
         return;

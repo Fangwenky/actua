@@ -116,12 +116,11 @@ impl Sandbox {
         let candidate = self.candidate_write_path(raw, p)?;
 
         // Reject lexical `..` escaping before touching filesystem.
-        // Normalize verbatim `\\?\` prefixes so `C:\...` and `\\?\C:\...` compare cleanly on Windows.
+        // Note: do NOT compare `normalized` against `self.comparable_roots` before walking up
+        // and canonicalizing the deepest existing ancestor, because OS-level directory symlinks
+        // (e.g. macOS `/var -> /private/var`) may differ lexically from canonicalized roots.
         let normalized = normalize_lexical(&candidate)
             .ok_or_else(|| SandboxError::EscapeAttempt(raw.to_string()))?;
-        if !self.is_inside_any_root(&normalized) {
-            return Err(SandboxError::EscapeAttempt(raw.to_string()));
-        }
 
         // Walk up using `symlink_metadata` (detects dangling symlinks!) until we hit
         // the deepest existing filesystem entry (file, dir, or symlink).
