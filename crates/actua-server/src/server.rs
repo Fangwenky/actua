@@ -10,7 +10,7 @@ use crate::session::StudioSession;
 use futures_util::{SinkExt, StreamExt};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, watch, Mutex};
 use tokio::time::{interval, Duration};
@@ -20,6 +20,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 
 const HTTP_PEEK_BUF_BYTES: usize = 8192;
+const HTTP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const WS_MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 const WS_MAX_FRAME_BYTES: usize = 1024 * 1024;
 
@@ -158,15 +159,36 @@ pub async fn spawn_server(
     Ok(RunningServer { addr, shutdown_tx })
 }
 
+async fn peek_header_with_timeout(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    timeout_dur: Duration,
+) -> std::io::Result<usize> {
+    match tokio::time::timeout(timeout_dur, stream.peek(buf)).await {
+        Ok(res) => res,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "HTTP handshake peek timed out",
+        )),
+    }
+}
+
 async fn handle_connection(
     mut stream: TcpStream,
     state: Arc<Mutex<StudioSession>>,
     bcast_tx: broadcast::Sender<String>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    // 8 KiB peek buffer for HTTP/WS upgrade headers
+    // 8 KiB peek buffer for HTTP/WS upgrade headers, bounded by a 5s timeout so
+    // 0-byte idle or slowloris connections cleanly drop without leaking tasks/FDs.
     let mut peek_buf = vec![0u8; HTTP_PEEK_BUF_BYTES];
-    let n = stream.peek(&mut peek_buf).await?;
+    let n = match peek_header_with_timeout(&mut stream, &mut peek_buf, HTTP_HANDSHAKE_TIMEOUT).await
+    {
+        Ok(0) => return Ok(()),
+        Ok(n) => n,
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return Ok(()),
+        Err(e) => return Err(Box::new(e)),
+    };
     let head = std::str::from_utf8(&peek_buf[..n]).unwrap_or("");
     let is_upgrade = head.to_ascii_lowercase().contains("upgrade: websocket");
 
@@ -195,9 +217,22 @@ async fn handle_connection(
             body.len(),
             body
         );
-        stream.write_all(resp.as_bytes()).await?;
-        stream.shutdown().await?;
-        return Ok(());
+        let io_res = tokio::time::timeout(HTTP_HANDSHAKE_TIMEOUT, async {
+            // Drain the peeked HTTP request from the kernel receive buffer before closing,
+            // preventing BSD/macOS TCP from emitting a RST (ECONNRESET) on close with unread data.
+            if n > 0 {
+                let _ = stream.read(&mut peek_buf[..n]).await;
+            }
+            stream.write_all(resp.as_bytes()).await?;
+            stream.flush().await?;
+            stream.shutdown().await
+        })
+        .await;
+        match io_res {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(e)) => return Err(Box::new(e)),
+            Err(_) => return Ok(()),
+        }
     }
 
     let ws_cfg = WebSocketConfig {
@@ -295,4 +330,39 @@ fn extract_header_value(head: &str, header_name: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn idle_zero_byte_connection_times_out_cleanly() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // 1. 0-byte idle client triggers TimedOut cleanly within timeout budget
+        let _idle_client = TcpStream::connect(addr).await.unwrap();
+        let (mut srv_idle, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 64];
+        let err = peek_header_with_timeout(&mut srv_idle, &mut buf, Duration::from_millis(80))
+            .await
+            .expect_err("0-byte idle connection must time out");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+
+        // 2. Normal request bytes arrive immediately without timing out
+        let mut active_client = TcpStream::connect(addr).await.unwrap();
+        active_client
+            .write_all(b"GET /health HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        let (mut srv_active, _) = listener.accept().await.unwrap();
+        let n = peek_header_with_timeout(&mut srv_active, &mut buf, Duration::from_secs(1))
+            .await
+            .expect("normal HTTP request should peek cleanly");
+        assert!(n > 0);
+        assert!(std::str::from_utf8(&buf[..n])
+            .unwrap()
+            .starts_with("GET /health"));
+    }
 }

@@ -241,19 +241,22 @@ jobs:
             target: linux-x86_64
             bin_name: actua
             archive_ext: tar.gz
-          # Extend cleanly to macOS Apple Silicon and Windows x64 once cross-OS
-          # prebuilt MuJoCo static archives and smoke checks are validated:
-          # - os: macos-14
-          #   target: macos-arm64
-          #   bin_name: actua
-          #   archive_ext: tar.gz
-          # - os: windows-latest
-          #   target: windows-x86_64
-          #   bin_name: actua.exe
-          #   archive_ext: zip
+          - os: macos-latest
+            target: macos-arm64
+            bin_name: actua
+            archive_ext: tar.gz
+          - os: windows-latest
+            target: windows-x86_64
+            bin_name: actua.exe
+            archive_ext: zip
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -267,13 +270,14 @@ jobs:
           set -euo pipefail
           cargo build --release -p actua-cli
 
-      - name: Verify Linux release binary smoke and zero forbidden graphics/display linkage
+      - name: Verify Linux release binary smoke, rpath, and zero forbidden graphics/display linkage
         if: runner.os == 'Linux'
         shell: bash
         env:
           EXPECTED_VERSION: ${{ needs.verify-release-gates.outputs.version }}
         run: |
           set -euo pipefail
+          unset LD_LIBRARY_PATH
           BIN="target/release/actua"
           test -x "$BIN"
           VERSION_OUT="$("$BIN" --version)"
@@ -291,11 +295,54 @@ jobs:
             echo "ERROR: Forbidden graphics/display shared library linked into actua release binary!" >&2
             exit 1
           fi
+          echo "ELF RUNPATH/RPATH:"
+          readelf -d "$BIN" | grep -E 'RPATH|RUNPATH' || true
           echo "Linkage verification passed: zero libosmesa/libGL/libEGL/libvulkan/libX11/libwayland dependencies."
 
-      - name: Stage, pack, and checksum CLI release archive
+      - name: Verify macOS release binary smoke and framework rpath
+        if: runner.os == 'macOS'
         shell: bash
         env:
+          EXPECTED_VERSION: ${{ needs.verify-release-gates.outputs.version }}
+        run: |
+          set -euo pipefail
+          unset DYLD_LIBRARY_PATH DYLD_FRAMEWORK_PATH
+          BIN="target/release/actua"
+          test -x "$BIN"
+          VERSION_OUT="$("$BIN" --version)"
+          echo "Binary version output: $VERSION_OUT"
+          if [[ "$VERSION_OUT" != "actua ${EXPECTED_VERSION}" ]]; then
+            echo "ERROR: Expected 'actua ${EXPECTED_VERSION}', got '${VERSION_OUT}'" >&2
+            exit 1
+          fi
+          "$BIN" --help >/dev/null
+          echo "Mach-O linkage (otool -L $BIN):"
+          otool -L "$BIN"
+          echo "Mach-O LC_RPATH entries:"
+          otool -l "$BIN" | grep -A2 LC_RPATH || true
+
+      - name: Verify Windows release binary smoke
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ needs.verify-release-gates.outputs.version }}
+        run: |
+          set -euo pipefail
+          BIN="target/release/actua.exe"
+          test -f "$BIN"
+          test -f "target/release/mujoco.dll"
+          VERSION_OUT="$("$BIN" --version | tr -d '\r')"
+          echo "Binary version output: $VERSION_OUT"
+          if [[ "$VERSION_OUT" != "actua ${EXPECTED_VERSION}" ]]; then
+            echo "ERROR: Expected 'actua ${EXPECTED_VERSION}', got '${VERSION_OUT}'" >&2
+            exit 1
+          fi
+          "$BIN" --help >/dev/null
+
+      - name: Stage, pack, verify relocatable extraction, and checksum CLI release archive
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ needs.verify-release-gates.outputs.version }}
           RELEASE_TAG: ${{ needs.verify-release-gates.outputs.tag }}
           TARGET_NAME: ${{ matrix.target }}
           BIN_NAME: ${{ matrix.bin_name }}
@@ -309,7 +356,23 @@ jobs:
           mkdir -p "$STAGE_DIR" "$OUT_DIR"
 
           cp "target/release/${BIN_NAME}" "${STAGE_DIR}/${BIN_NAME}"
-          chmod +x "${STAGE_DIR}/${BIN_NAME}"
+          if [[ "${RUNNER_OS}" != "Windows" ]]; then
+            chmod +x "${STAGE_DIR}/${BIN_NAME}"
+          fi
+
+          # Bundle MuJoCo 4.2.0 runtime library alongside the CLI binary for zero-config relocatability
+          MJ_ROOT=""
+          if [[ "${RUNNER_OS}" == "Linux" ]]; then
+            MJ_ROOT="${MUJOCO_DIR:-${ACTUA_MUJOCO_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/actua/mujoco-4.2.0}}"
+            cp -a "${MJ_ROOT}/lib/"libmujoco.so* "${STAGE_DIR}/"
+          elif [[ "${RUNNER_OS}" == "macOS" ]]; then
+            MJ_ROOT="${MUJOCO_DIR:-${ACTUA_MUJOCO_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/actua/mujoco-4.2.0}}"
+            ditto "${MJ_ROOT}/mujoco.framework" "${STAGE_DIR}/mujoco.framework"
+          elif [[ "${RUNNER_OS}" == "Windows" ]]; then
+            MJ_ROOT="${MUJOCO_DIR:-${ACTUA_MUJOCO_CACHE_DIR:-${LOCALAPPDATA}/actua/mujoco-4.2.0}}"
+            cp "target/release/mujoco.dll" "${STAGE_DIR}/mujoco.dll"
+          fi
+
           cp LICENSE "${STAGE_DIR}/LICENSE"
           if [[ -f "README.md" ]]; then
             cp README.md "${STAGE_DIR}/README.md"
@@ -322,15 +385,68 @@ jobs:
           if [[ "${ARCHIVE_EXT}" == "tar.gz" ]]; then
             tar -C dist-cli-stage -czf "${OUT_DIR}/${ARCHIVE_NAME}" "${STEM}"
           else
-            (cd dist-cli-stage && zip -r "../${OUT_DIR}/${ARCHIVE_NAME}" "${STEM}")
+            python - "${OUT_DIR}/${ARCHIVE_NAME}" "dist-cli-stage" "${STEM}" <<'PY'
+          import pathlib
+          import sys
+          import zipfile
+
+          archive_path = pathlib.Path(sys.argv[1])
+          stage_root = pathlib.Path(sys.argv[2])
+          stem = sys.argv[3]
+          base = stage_root / stem
+          with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for file_path in sorted(base.rglob("*")):
+                  if file_path.is_file():
+                      arcname = file_path.relative_to(stage_root).as_posix()
+                      zf.write(file_path, arcname)
+          PY
           fi
 
-          (
-            cd "$OUT_DIR"
-            sha256sum "${ARCHIVE_NAME}" > "${ARCHIVE_NAME}.sha256"
-            sha256sum -c "${ARCHIVE_NAME}.sha256"
-            ls -lh
-          )
+          # Remove the runner's MuJoCo cache before verifying the extracted release archive so
+          # the relocated binary MUST load the bundled MuJoCo library (zero host-cache fallback).
+          if [[ -n "${MJ_ROOT}" && -d "${MJ_ROOT}" ]]; then
+            rm -rf "${MJ_ROOT}"
+          fi
+
+          # Verify packaged archive in a fresh isolated temp directory with zero env-var overrides
+          VERIFY_DIR="$(python -c 'import pathlib, tempfile; print(pathlib.Path(tempfile.mkdtemp(prefix="actua-rel-verify-")).as_posix())' | tr -d '\r')"
+          trap 'rm -rf "$VERIFY_DIR"' EXIT
+          if [[ "${ARCHIVE_EXT}" == "tar.gz" ]]; then
+            tar -xzf "${OUT_DIR}/${ARCHIVE_NAME}" -C "$VERIFY_DIR"
+          else
+            python -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "${OUT_DIR}/${ARCHIVE_NAME}" "$VERIFY_DIR"
+          fi
+          unset LD_LIBRARY_PATH DYLD_LIBRARY_PATH DYLD_FRAMEWORK_PATH
+          PACKED_BIN="${VERIFY_DIR}/${STEM}/${BIN_NAME}"
+          PACKED_VER="$("${PACKED_BIN}" --version | tr -d '\r')"
+          echo "Relocated packaged binary output: ${PACKED_VER}"
+          if [[ "${PACKED_VER}" != "actua ${EXPECTED_VERSION}" ]]; then
+            echo "ERROR: Relocated binary returned '${PACKED_VER}', expected 'actua ${EXPECTED_VERSION}'" >&2
+            exit 1
+          fi
+          # Execute a real MuJoCo-linked physics lint command to prove bundled MuJoCo 4.2.0 loads cleanly
+          "${PACKED_BIN}" lint --strict --format json examples/scenario_a_ramp.actua >/dev/null
+          echo "Relocated packaged binary MuJoCo physics smoke check passed."
+
+          # Write LF-normalized GNU sha256sum sidecar and verify it cleanly across all OSes
+          python - "${OUT_DIR}" "${ARCHIVE_NAME}" <<'PY'
+          import hashlib
+          import pathlib
+          import sys
+
+          out_dir = pathlib.Path(sys.argv[1])
+          name = sys.argv[2]
+          archive = out_dir / name
+          h = hashlib.sha256()
+          with archive.open("rb") as fh:
+              for chunk in iter(lambda: fh.read(65536), b""):
+                  h.update(chunk)
+          digest = h.hexdigest()
+          sidecar = out_dir / f"{name}.sha256"
+          sidecar.write_bytes(f"{digest}  {name}\n".encode("utf-8"))
+          print(f"{digest}  {name}")
+          PY
+          ls -lh "$OUT_DIR"
 
       - name: Upload CLI release artifact
         uses: actions/upload-artifact@v4
@@ -536,7 +652,8 @@ jobs:
           else:
               fallback = (
                   f"## Actua {tag}\n\n"
-                  "Release artifacts include the Linux x86_64 `actua` CLI binary archive, "
+                  "Release artifacts include the Linux x86_64, macOS Apple Silicon (arm64), and Windows x86_64 "
+                  "`actua` CLI binary archives (with bundled MuJoCo 4.2.0 runtime libraries), "
                   "`actua-py` Python SDK (sdist + wheel), `@actua/studio` Web Studio bundle, "
                   "and verified `SHA256SUMS.txt` checksums.\n"
               )

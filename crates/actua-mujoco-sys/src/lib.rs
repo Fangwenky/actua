@@ -237,7 +237,15 @@ pub const mjNWARNING: c_int = 7;
 
 extern "C" {
     // 1. Version & error/warning callbacks
+    /// Direct MuJoCo error callback global (non-MSVC only).
+    /// MSVC builds must use `actua_mj_get_user_error` / `actua_mj_set_user_error` from the C
+    /// bridge to avoid `__declspec(dllimport)` data-symbol linkage mismatches against `mujoco.dll`.
+    #[cfg(not(target_env = "msvc"))]
     pub static mut mju_user_error: Option<unsafe extern "C" fn(*const c_char)>;
+    /// Direct MuJoCo warning callback global (non-MSVC only).
+    /// MSVC builds must use `actua_mj_get_user_warning` / `actua_mj_set_user_warning` from the C
+    /// bridge to avoid `__declspec(dllimport)` data-symbol linkage mismatches against `mujoco.dll`.
+    #[cfg(not(target_env = "msvc"))]
     pub static mut mju_user_warning: Option<unsafe extern "C" fn(*const c_char)>;
     pub fn mj_version() -> c_int;
     pub fn mj_versionString() -> *const c_char;
@@ -575,6 +583,10 @@ extern "C" {
     pub fn actua_mj_warn_badqacc_idx() -> c_int;
     pub fn actua_mj_warn_badctrl_idx() -> c_int;
     pub fn actua_mj_nwarning_count() -> c_int;
+    pub fn actua_mj_get_user_warning() -> Option<unsafe extern "C" fn(*const c_char)>;
+    pub fn actua_mj_set_user_warning(cb: Option<unsafe extern "C" fn(*const c_char)>);
+    pub fn actua_mj_get_user_error() -> Option<unsafe extern "C" fn(*const c_char)>;
+    pub fn actua_mj_set_user_error(cb: Option<unsafe extern "C" fn(*const c_char)>);
 
     pub fn actua_mj_data_solver_niter_max(d: *const mjData) -> c_int;
     pub fn actua_mj_data_warning_count(d: *const mjData, warning_idx: c_int) -> c_int;

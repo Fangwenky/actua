@@ -362,10 +362,8 @@ endsolid tetra
         std::fs::write(&out_file, stl_text).unwrap();
 
         // Attempt to load mesh outside sandbox with load_meshes=true -> MUST NOT load
-        let dsl_out = format!(
-            "part = mesh(\"{}\", unit=\"m\") | at(0, 0, 0.5m)\n",
-            out_file.to_string_lossy()
-        );
+        let out_file_dsl = out_file.to_string_lossy().replace('\\', "/");
+        let dsl_out = format!("part = mesh(\"{out_file_dsl}\", unit=\"m\") | at(0, 0, 0.5m)\n");
         let opts = CompileOptions {
             sandbox_roots: vec![root_dir.clone()],
             cache_dir: Some(root_dir.join(".actua-cache")),
@@ -393,13 +391,41 @@ endsolid tetra
         assert!(lint_out.error_codes().contains(&"PHY-E006"));
 
         // Mesh inside sandbox loads cleanly
-        let dsl_in = format!(
-            "part = mesh(\"{}\", unit=\"m\") | at(0, 0, 0.5m)\n",
-            in_file.to_string_lossy()
-        );
+        let in_file_dsl = in_file.to_string_lossy().replace('\\', "/");
+        let dsl_in = format!("part = mesh(\"{in_file_dsl}\", unit=\"m\") | at(0, 0, 0.5m)\n");
         let scene_in = compile_dsl(&dsl_in, &opts).unwrap();
         let part_in = scene_in.find_entity("part").unwrap();
         assert!(part_in.mesh_analysis.is_some());
+
+        // Windows drive-relative paths (e.g. `C:foo`, `d:bar/baz`) are rejected upfront on all OSes
+        for drive_rel in ["C:ok.stl", "d:sub/secret.stl"] {
+            let dsl_dr = format!("part = mesh(\"{drive_rel}\", unit=\"m\") | at(0, 0, 0.5m)\n");
+            let scene_dr = compile_dsl(
+                &dsl_dr,
+                &CompileOptions {
+                    base_dir: Some(root_dir.clone()),
+                    ..opts.clone()
+                },
+            )
+            .unwrap();
+            let part_dr = scene_dr.find_entity("part").unwrap();
+            assert!(
+                part_dr.mesh_analysis.is_none(),
+                "drive-relative path '{drive_rel}' must not load"
+            );
+            let lint_dr = actua_kernel::lint_scene_static(
+                &scene_dr,
+                &actua_kernel::LintConfig {
+                    sandbox_roots: vec![root_dir.clone()],
+                    ..Default::default()
+                },
+            );
+            assert!(
+                lint_dr.error_codes().contains(&"PHY-E006"),
+                "expected PHY-E006 for drive-relative path '{drive_rel}', got {:?}",
+                lint_dr.diagnostics
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&root_dir);
         let _ = std::fs::remove_dir_all(&outside_dir);

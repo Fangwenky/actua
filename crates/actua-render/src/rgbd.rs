@@ -241,6 +241,8 @@ pub struct RgbdRenderer {
     backend_kind: RenderBackendKind,
     wgpu: Option<WgpuHeadlessBackend>,
     adapter_name: String,
+    graphics_api: String,
+    device_type: String,
 }
 
 impl Default for RgbdRenderer {
@@ -256,10 +258,14 @@ impl RgbdRenderer {
             Some(gpu) => {
                 let kind = gpu.backend_kind();
                 let name = gpu.adapter_name().to_string();
+                let api = gpu.graphics_api().to_string();
+                let dev_type = gpu.device_type().to_string();
                 Self {
                     backend_kind: kind,
                     wgpu: Some(gpu),
                     adapter_name: name,
+                    graphics_api: api,
+                    device_type: dev_type,
                 }
             }
             None => Self::new_cpu_only(),
@@ -272,6 +278,8 @@ impl RgbdRenderer {
             backend_kind: RenderBackendKind::CpuFallback,
             wgpu: None,
             adapter_name: "pure-rust-cpu-rasterizer".to_string(),
+            graphics_api: "CpuFallback".to_string(),
+            device_type: "Cpu".to_string(),
         }
     }
 
@@ -281,6 +289,14 @@ impl RgbdRenderer {
 
     pub fn adapter_name(&self) -> &str {
         &self.adapter_name
+    }
+
+    pub fn graphics_api(&self) -> &str {
+        &self.graphics_api
+    }
+
+    pub fn device_type(&self) -> &str {
+        &self.device_type
     }
 
     /// Render a single RGB-D (+ optional SegID) frame from a live `RenderSnapshot`.

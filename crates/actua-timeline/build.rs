@@ -12,24 +12,40 @@ fn main() {
     println!("cargo:rerun-if-env-changed=XDG_CACHE_HOME");
     println!("cargo:rerun-if-env-changed=HOME");
     println!("cargo:rerun-if-env-changed=DEP_MUJOCO_LIB_DIR");
+    println!("cargo:rerun-if-env-changed=DEP_MUJOCO_FRAMEWORK_DIR");
+    println!("cargo:rerun-if-env-changed=DEP_MUJOCO_LINK_MODE");
 
+    if env::var("DEP_MUJOCO_LINK_MODE")
+        .map(|v| v == "static")
+        .unwrap_or(false)
+    {
+        return;
+    }
     if let Ok(static_dir) = env::var("MUJOCO_STATIC_DIR") {
         if !static_dir.is_empty() {
             return;
         }
     }
-
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if !matches!(target_os.as_str(), "linux" | "macos") {
         return;
     }
-
-    if let Some(dir) = resolve_lib_dir() {
+    if let Some(dir) = resolve_runtime_dir(&target_os) {
+        if target_os == "macos" {
+            println!("cargo:rustc-link-arg-tests=-Wl,-rpath,@executable_path");
+        }
         println!("cargo:rustc-link-arg-tests=-Wl,-rpath,{}", dir.display());
     }
 }
 
-fn resolve_lib_dir() -> Option<PathBuf> {
+fn resolve_runtime_dir(target_os: &str) -> Option<PathBuf> {
+    if target_os == "macos" {
+        if let Ok(fw_dir) = env::var("DEP_MUJOCO_FRAMEWORK_DIR") {
+            if !fw_dir.is_empty() {
+                return Some(PathBuf::from(fw_dir));
+            }
+        }
+    }
     if let Ok(dep_dir) = env::var("DEP_MUJOCO_LIB_DIR") {
         if !dep_dir.is_empty() {
             return Some(PathBuf::from(dep_dir));
@@ -37,23 +53,26 @@ fn resolve_lib_dir() -> Option<PathBuf> {
     }
     if let Ok(mj_dir) = env::var("MUJOCO_DIR") {
         if !mj_dir.is_empty() {
-            return Some(find_lib_subdir(Path::new(&mj_dir)));
+            return Some(find_lib_subdir(Path::new(&mj_dir), target_os));
         }
     }
     if let Ok(cache) = env::var("ACTUA_MUJOCO_CACHE_DIR") {
         if !cache.is_empty() {
-            return Some(find_lib_subdir(Path::new(&cache)));
+            return Some(find_lib_subdir(Path::new(&cache), target_os));
         }
     }
     for base in cache_base_dirs() {
-        if let Some(found) = discover_latest_mujoco_lib(&base) {
+        if let Some(found) = discover_latest_mujoco_lib(&base, target_os) {
             return Some(found);
         }
     }
     None
 }
 
-fn find_lib_subdir(root: &Path) -> PathBuf {
+fn find_lib_subdir(root: &Path, target_os: &str) -> PathBuf {
+    if target_os == "macos" && root.join("mujoco.framework").is_dir() {
+        return root.to_path_buf();
+    }
     for candidate in [root.join("lib"), root.join("lib64"), root.join("bin")] {
         if candidate.is_dir() {
             return candidate;
@@ -77,7 +96,7 @@ fn cache_base_dirs() -> Vec<PathBuf> {
     out
 }
 
-fn discover_latest_mujoco_lib(actua_cache_dir: &Path) -> Option<PathBuf> {
+fn discover_latest_mujoco_lib(actua_cache_dir: &Path, target_os: &str) -> Option<PathBuf> {
     let mut dirs: Vec<PathBuf> = fs::read_dir(actua_cache_dir)
         .ok()?
         .filter_map(|e| e.ok().map(|de| de.path()))
@@ -90,5 +109,5 @@ fn discover_latest_mujoco_lib(actua_cache_dir: &Path) -> Option<PathBuf> {
         })
         .collect();
     dirs.sort();
-    dirs.pop().map(|d| find_lib_subdir(&d))
+    dirs.pop().map(|d| find_lib_subdir(&d, target_os))
 }

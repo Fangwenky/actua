@@ -16,45 +16,66 @@ concurrency:
 
 jobs:
   rust-check:
-    name: Rust Check
-    runs-on: ubuntu-latest
+    name: Rust Check (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: linux-x86_64
+          - os: macos-latest
+            label: macos-arm64
+          - os: windows-latest
+            label: windows-x86_64
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Check for Rust workspace
-        id: check-cargo
-        shell: bash
-        run: |
-          if [[ -f "Cargo.toml" ]]; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-            echo "Found Cargo.toml; running full Rust workspace checks."
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-            echo "Cargo.toml is not present yet (pending SimCore workspace PR); skipping rust-check cleanly."
-          fi
-
       - name: Install Rust stable toolchain
-        if: steps.check-cargo.outputs.exists == 'true'
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
 
       - name: Cache Cargo artifacts
-        if: steps.check-cargo.outputs.exists == 'true'
         uses: Swatinem/rust-cache@v2
 
       - name: Check formatting
-        if: steps.check-cargo.outputs.exists == 'true'
-        run: cargo fmt --check
+        shell: bash
+        run: cargo fmt --all -- --check
 
       - name: Run Clippy
-        if: steps.check-cargo.outputs.exists == 'true'
+        shell: bash
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run Cargo tests
-        if: steps.check-cargo.outputs.exists == 'true'
-        run: cargo test --workspace
+      - name: Run Cargo workspace tests (zero DYLD/LD_LIBRARY_PATH)
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset LD_LIBRARY_PATH DYLD_LIBRARY_PATH DYLD_FRAMEWORK_PATH
+          cargo test --workspace
+
+      - name: Probe wgpu backend & verify <2.0mm RGB-D depth reprojection
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset LD_LIBRARY_PATH DYLD_LIBRARY_PATH DYLD_FRAMEWORK_PATH
+          cargo test -p actua-render depth_reprojection_accuracy_under_2mm_on_scenario_c_dual_cameras -- --nocapture
+
+      - name: Run CLI smoke checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset LD_LIBRARY_PATH DYLD_LIBRARY_PATH DYLD_FRAMEWORK_PATH
+          BIN="target/debug/actua"
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            BIN="target/debug/actua.exe"
+          fi
+          test -f "$BIN"
+          "$BIN" --version
+          "$BIN" lint --strict --format json examples/scenario_a_ramp.actua
+          "$BIN" lint --strict --format json examples/scenario_c_grasp.actua
+          "$BIN" run examples/scenario_a_ramp.actua --steps 50 --format json
 
   web-studio:
     name: Web Studio Check
@@ -172,26 +193,23 @@ jobs:
           python3 tests/determinism/verify_determinism.py --self-test --runs 100
 
   python-sdk:
-    name: Python SDK Check
-    runs-on: ubuntu-latest
+    name: Python SDK Check (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: linux-x86_64
+          - os: macos-latest
+            label: macos-arm64
+          - os: windows-latest
+            label: windows-x86_64
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Check for Python SDK package
-        id: check-py
-        shell: bash
-        run: |
-          if [[ -f "packages/actua-py/pyproject.toml" ]]; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-            echo "Found packages/actua-py/pyproject.toml; running Python SDK checks."
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-            echo "packages/actua-py/pyproject.toml is not present yet (pending SimCore M2 actua-py PR); skipping python-sdk cleanly."
-          fi
-
       - name: Setup Python 3.12
-        if: steps.check-py.outputs.exists == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -199,33 +217,25 @@ jobs:
           cache-dependency-path: packages/actua-py/pyproject.toml
 
       - name: Install actua-py and test dependencies
-        if: steps.check-py.outputs.exists == 'true'
         shell: bash
         run: |
-          python3 -m pip install --upgrade pip
-          python3 -m pip install pytest
-          if ! python3 -m pip install -e "packages/actua-py[dev]"; then
-            if ! python3 -m pip install -e "packages/actua-py[test]"; then
-              python3 -m pip install -e packages/actua-py
-            fi
-          fi
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install pytest
+          python -m pip install -e "packages/actua-py[dev]"
 
       - name: Verify actua-py structure and importability
-        if: steps.check-py.outputs.exists == 'true'
         shell: bash
         run: |
-          python3 -c "import actua; print('Imported actua from:', getattr(actua, '__file__', 'namespace'))"
+          set -euo pipefail
+          python -c "import actua, actua_py; print('Imported actua', actua.__version__, 'from:', getattr(actua, '__file__', 'namespace'))"
 
       - name: Run actua-py pytest suite
-        if: steps.check-py.outputs.exists == 'true'
         working-directory: packages/actua-py
         shell: bash
         run: |
-          if find . -maxdepth 3 \( -name "test_*.py" -o -name "*_test.py" \) | grep -q .; then
-            pytest -v
-          else
-            echo "No pytest test files found under packages/actua-py yet; skipping pytest execution cleanly."
-          fi
+          set -euo pipefail
+          python -m pytest -v
 
   m2-gates:
     name: M2 QA Gates

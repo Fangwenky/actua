@@ -3,11 +3,9 @@
 
 //! `actua` CLI binary exposing `eval`, `lint`, `run`, `replay`, `serve`, `mcp`, `bridge`, `rollout`, and `depth-fixture`.
 
-#[cfg(unix)]
-use actua_bridge::spawn_uds_bridge;
 use actua_bridge::{
     load_rollout_log, record_rollout, replay_rollout_detached, save_rollout_log, spawn_tcp_bridge,
-    BridgeConfig, ClockMode, DepthWireFormat,
+    spawn_uds_bridge, BridgeConfig, ClockMode, DepthWireFormat,
 };
 use actua_dsl::{compile_dsl, CompileOptions};
 use actua_kernel::{
@@ -1174,12 +1172,18 @@ fn cmd_bridge(args: &[String]) -> ExitCode {
                 return ExitCode::from(1);
             }
         }
+    } else if let Some(sock) = uds_path {
+        match spawn_uds_bridge(sock, cfg) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("bridge UDS error: {e}");
+                return ExitCode::from(1);
+            }
+        }
     } else {
         #[cfg(unix)]
         {
-            let sock = uds_path.unwrap_or_else(|| {
-                env::temp_dir().join(format!("actua-bridge-{}.sock", std::process::id()))
-            });
+            let sock = env::temp_dir().join(format!("actua-bridge-{}.sock", std::process::id()));
             match spawn_uds_bridge(sock, cfg) {
                 Ok(s) => s,
                 Err(e) => {
@@ -1190,7 +1194,6 @@ fn cmd_bridge(args: &[String]) -> ExitCode {
         }
         #[cfg(not(unix))]
         {
-            let _ = uds_path;
             match spawn_tcp_bridge("127.0.0.1:0", cfg) {
                 Ok(s) => s,
                 Err(e) => {

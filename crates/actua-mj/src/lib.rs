@@ -2195,12 +2195,12 @@ mod tests {
         let kernel = MuJoCoKernel::from_scene(&sample_drop_scene(0.5)).unwrap();
         assert!(!kernel.has_non_finite_state());
         unsafe {
-            let prev_cb = sys::mju_user_warning;
-            sys::mju_user_warning = Some(silent_warning);
+            let prev_cb = sys::actua_mj_get_user_warning();
+            sys::actua_mj_set_user_warning(Some(silent_warning));
             // Inject NaN into qpos[2] and step to trigger MuJoCo 4.2.0 mjWARN_BADQPOS (index 3)
             *sys::actua_mj_data_qpos(kernel.data).add(2) = f64::NAN;
             sys::mj_step(kernel.model, kernel.data);
-            sys::mju_user_warning = prev_cb;
+            sys::actua_mj_set_user_warning(prev_cb);
             assert!(
                 sys::actua_mj_data_warning_count(kernel.data, sys::mjWARN_BADQPOS) > 0,
                 "expected mjWARN_BADQPOS (index 3) warning count > 0"

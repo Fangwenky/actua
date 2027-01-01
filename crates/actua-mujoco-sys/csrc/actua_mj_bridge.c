@@ -66,6 +66,26 @@ int actua_mj_warn_badqacc_idx(void) { return (int)mjWARN_BADQACC; }
 int actua_mj_warn_badctrl_idx(void) { return (int)mjWARN_BADCTRL; }
 int actua_mj_nwarning_count(void) { return (int)mjNWARNING; }
 
+/* ---- Cross-platform user callback accessors (MSVC DLL-import safe) ---- */
+
+typedef void (*ActuaMjUserCallback)(const char*);
+
+ActuaMjUserCallback actua_mj_get_user_warning(void) {
+    return mju_user_warning;
+}
+
+void actua_mj_set_user_warning(ActuaMjUserCallback cb) {
+    mju_user_warning = cb;
+}
+
+ActuaMjUserCallback actua_mj_get_user_error(void) {
+    return mju_user_error;
+}
+
+void actua_mj_set_user_error(ActuaMjUserCallback cb) {
+    mju_user_error = cb;
+}
+
 /* ---- VFS heap lifecycle (avoids exposing mjVFS size to Rust) ---- */
 
 mjVFS* actua_mj_vfs_create(void) {
@@ -85,21 +105,21 @@ void actua_mj_vfs_destroy(mjVFS* vfs) {
 
 /* ---- mjModel dimension & option accessors ---- */
 
-int actua_mj_model_nq(const mjModel* m) { return m->nq; }
-int actua_mj_model_nv(const mjModel* m) { return m->nv; }
-int actua_mj_model_nu(const mjModel* m) { return m->nu; }
-int actua_mj_model_na(const mjModel* m) { return m->na; }
-int actua_mj_model_nbody(const mjModel* m) { return m->nbody; }
-int actua_mj_model_njnt(const mjModel* m) { return m->njnt; }
-int actua_mj_model_ngeom(const mjModel* m) { return m->ngeom; }
-int actua_mj_model_nsite(const mjModel* m) { return m->nsite; }
-int actua_mj_model_ncam(const mjModel* m) { return m->ncam; }
-int actua_mj_model_neq(const mjModel* m) { return m->neq; }
-int actua_mj_model_nmesh(const mjModel* m) { return m->nmesh; }
+int actua_mj_model_nq(const mjModel* m) { return (int)m->nq; }
+int actua_mj_model_nv(const mjModel* m) { return (int)m->nv; }
+int actua_mj_model_nu(const mjModel* m) { return (int)m->nu; }
+int actua_mj_model_na(const mjModel* m) { return (int)m->na; }
+int actua_mj_model_nbody(const mjModel* m) { return (int)m->nbody; }
+int actua_mj_model_njnt(const mjModel* m) { return (int)m->njnt; }
+int actua_mj_model_ngeom(const mjModel* m) { return (int)m->ngeom; }
+int actua_mj_model_nsite(const mjModel* m) { return (int)m->nsite; }
+int actua_mj_model_ncam(const mjModel* m) { return (int)m->ncam; }
+int actua_mj_model_neq(const mjModel* m) { return (int)m->neq; }
+int actua_mj_model_nmesh(const mjModel* m) { return (int)m->nmesh; }
 int actua_mj_model_nmeshvert(const mjModel* m) { return (int)m->nmeshvert; }
 int actua_mj_model_nmeshface(const mjModel* m) { return (int)m->nmeshface; }
-int actua_mj_model_nsensor(const mjModel* m) { return m->nsensor; }
-int actua_mj_model_nsensordata(const mjModel* m) { return m->nsensordata; }
+int actua_mj_model_nsensor(const mjModel* m) { return (int)m->nsensor; }
+int actua_mj_model_nsensordata(const mjModel* m) { return (int)m->nsensordata; }
 
 double actua_mj_model_timestep(const mjModel* m) { return (double)m->opt.timestep; }
 void actua_mj_model_set_timestep(mjModel* m, double dt) { m->opt.timestep = (mjtNum)dt; }
@@ -168,7 +188,7 @@ const double* actua_mj_model_actuator_ctrlrange(const mjModel* m) { return m->ac
 /* ---- mjData scalar & array pointers ---- */
 
 double actua_mj_data_time(const mjData* d) { return (double)d->time; }
-int actua_mj_data_ncon(const mjData* d) { return d->ncon; }
+int actua_mj_data_ncon(const mjData* d) { return (int)d->ncon; }
 double actua_mj_data_energy_potential(const mjData* d) { return (double)d->energy[0]; }
 double actua_mj_data_energy_kinetic(const mjData* d) { return (double)d->energy[1]; }
 
