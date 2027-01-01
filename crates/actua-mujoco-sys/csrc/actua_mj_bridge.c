@@ -66,6 +66,26 @@ int actua_mj_warn_badqacc_idx(void) { return (int)mjWARN_BADQACC; }
 int actua_mj_warn_badctrl_idx(void) { return (int)mjWARN_BADCTRL; }
 int actua_mj_nwarning_count(void) { return (int)mjNWARNING; }
 
+/* ---- Cross-platform user callback accessors (MSVC DLL-import safe) ---- */
+
+typedef void (*ActuaMjUserCallback)(const char*);
+
+ActuaMjUserCallback actua_mj_get_user_warning(void) {
+    return mju_user_warning;
+}
+
+void actua_mj_set_user_warning(ActuaMjUserCallback cb) {
+    mju_user_warning = cb;
+}
+
+ActuaMjUserCallback actua_mj_get_user_error(void) {
+    return mju_user_error;
+}
+
+void actua_mj_set_user_error(ActuaMjUserCallback cb) {
+    mju_user_error = cb;
+}
+
 /* ---- VFS heap lifecycle (avoids exposing mjVFS size to Rust) ---- */
 
 mjVFS* actua_mj_vfs_create(void) {

@@ -575,6 +575,10 @@ extern "C" {
     pub fn actua_mj_warn_badqacc_idx() -> c_int;
     pub fn actua_mj_warn_badctrl_idx() -> c_int;
     pub fn actua_mj_nwarning_count() -> c_int;
+    pub fn actua_mj_get_user_warning() -> Option<unsafe extern "C" fn(*const c_char)>;
+    pub fn actua_mj_set_user_warning(cb: Option<unsafe extern "C" fn(*const c_char)>);
+    pub fn actua_mj_get_user_error() -> Option<unsafe extern "C" fn(*const c_char)>;
+    pub fn actua_mj_set_user_error(cb: Option<unsafe extern "C" fn(*const c_char)>);
 
     pub fn actua_mj_data_solver_niter_max(d: *const mjData) -> c_int;
     pub fn actua_mj_data_warning_count(d: *const mjData, warning_idx: c_int) -> c_int;

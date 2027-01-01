@@ -199,8 +199,46 @@ fn resolve_existing_root(root: &Path, target_os: &str) -> ResolvedMuJoCo {
 }
 
 fn has_macos_framework(root: &Path) -> bool {
+    find_macos_framework_binary(root).is_some()
+}
+
+fn find_macos_framework_binary(root: &Path) -> Option<PathBuf> {
     let fw = root.join("mujoco.framework");
-    fw.join("mujoco").exists() || fw.join("Versions").join("A").join("mujoco").exists()
+    for direct in [
+        fw.join("mujoco"),
+        fw.join("Versions").join("A").join("mujoco"),
+        fw.join("Versions").join("Current").join("mujoco"),
+    ] {
+        if fs::metadata(&direct)
+            .map(|m| m.is_file() && m.len() > 0)
+            .unwrap_or(false)
+        {
+            return Some(direct);
+        }
+    }
+    // MuJoCo 4.2.0 macOS framework ships `mujoco.tbd` + `Versions/A/libmujoco.4.2.0.dylib`.
+    for dir in [
+        fw.join("Versions").join("A"),
+        fw.join("Versions").join("Current"),
+        fw,
+    ] {
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if name_str.starts_with("libmujoco")
+                    && name_str.ends_with(".dylib")
+                    && fs::metadata(&p)
+                        .map(|m| m.is_file() && m.len() > 0)
+                        .unwrap_or(false)
+                {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn find_framework_headers_dir(root: &Path) -> Option<PathBuf> {
@@ -282,16 +320,15 @@ fn verify_cache_integrity(cache_dir: &Path, target_os: &str) -> bool {
 
     match target_os {
         "macos" => {
-            if has_macos_framework(cache_dir) {
+            if let Some(bin) = find_macos_framework_binary(cache_dir) {
                 let fw = cache_dir.join("mujoco.framework");
-                let bin = if fw.join("mujoco").exists() {
-                    fw.join("mujoco")
-                } else {
-                    fw.join("Versions").join("A").join("mujoco")
-                };
-                fs::metadata(&bin)
-                    .map(|m| m.is_file() && m.len() > 0)
-                    .unwrap_or(false)
+                let has_link_entry = fw.join("mujoco.tbd").exists()
+                    || fw.join("Versions").join("A").join("mujoco.tbd").exists()
+                    || fw.join("mujoco").exists();
+                has_link_entry
+                    && fs::metadata(&bin)
+                        .map(|m| m.is_file() && m.len() > 0)
+                        .unwrap_or(false)
             } else {
                 let lib_dir = find_lib_dir(cache_dir);
                 fs::metadata(lib_dir.join("libmujoco.dylib"))
