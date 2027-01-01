@@ -10,7 +10,7 @@ use crate::session::StudioSession;
 use futures_util::{SinkExt, StreamExt};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, watch, Mutex};
 use tokio::time::{interval, Duration};
@@ -172,6 +172,11 @@ async fn handle_connection(
 
     if !is_upgrade {
         let req_origin = extract_header_value(head, "origin");
+        // Drain the peeked HTTP request from the kernel receive buffer before closing,
+        // preventing BSD/macOS TCP from emitting a RST (ECONNRESET) on close with unread data.
+        if n > 0 {
+            let _ = stream.read(&mut peek_buf[..n]).await;
+        }
         let cors_header = match req_origin {
             Some(ref orig) if is_allowed_localhost_origin(orig) => {
                 format!("Access-Control-Allow-Origin: {orig}\r\nVary: Origin\r\n")
@@ -196,6 +201,7 @@ async fn handle_connection(
             body
         );
         stream.write_all(resp.as_bytes()).await?;
+        stream.flush().await?;
         stream.shutdown().await?;
         return Ok(());
     }
