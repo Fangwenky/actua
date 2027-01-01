@@ -16,6 +16,9 @@ export const MAX_CAMERA_PIP_DIMENSION = 4096;
 export const MAX_CAMERA_PIP_B64_LENGTH = 4 * 1024 * 1024; // ~3 MiB decoded ceiling
 export const MAX_SCENE_GRAPH_MESH_BYTES = 32 * 1024 * 1024; // 32 MiB ceiling
 export const MAX_SCENE_GRAPH_MESH_VERTICES = 250_000;
+export const MAX_SCENE_MESH_TRIANGLES = 500_000;
+export const MAX_SCENE_BODIES = 2048;
+export const MAX_SCENE_GEOMS = 8192;
 export const MAX_POSE_F32_B64_LENGTH = 2 * 1024 * 1024;
 export const MAX_JOINT_TELEMETRY_COUNT = 128;
 export const MAX_JOINT_TARGET_COUNT = 128;
@@ -256,6 +259,9 @@ export interface PoseFrameMsg {
   body_poses_f32_b64?: string;
   joint_qpos_f32_b64?: string;
   ee_sites?: SitePoseCompact[];
+  /** Cached decoded buffers populated once in decodeServerMessage() to avoid duplicate 60Hz base64 decode */
+  decoded_body_poses?: Float32Array;
+  decoded_joint_qpos?: Float32Array;
 }
 
 export interface TimelineSyncMsg {
@@ -1091,8 +1097,14 @@ function isValidSitePoseCompact(v: unknown): v is SitePoseCompact {
   return isNonEmptyString(v.name) && v.name.length <= 128 && isVec3(v.pos) && isQuat(v.quat_wxyz);
 }
 
-function isValidSceneGraphUrl(v: unknown): v is string {
-  return typeof v === 'string' && SAFE_SCENE_URL_RE.test(v) && !v.includes('..');
+export function isValidSceneGraphUrl(v: unknown): v is string {
+  return (
+    typeof v === 'string' &&
+    SAFE_SCENE_URL_RE.test(v) &&
+    !v.includes('..') &&
+    !v.includes('//') &&
+    !v.includes('\\')
+  );
 }
 
 function isValidSceneMeshAsset(v: unknown): v is SceneMeshAsset {
@@ -1107,6 +1119,7 @@ function isValidSceneMeshAsset(v: unknown): v is SceneMeshAsset {
     isNonNegativeInt(v.vertex_count) &&
     v.vertex_count <= MAX_SCENE_GRAPH_MESH_VERTICES &&
     isNonNegativeInt(v.triangle_count) &&
+    v.triangle_count <= MAX_SCENE_MESH_TRIANGLES &&
     typeof v.positions_f32_b64 === 'string' &&
     typeof v.normals_f32_b64 === 'string' &&
     typeof v.indices_u32_b64 === 'string'
@@ -1117,6 +1130,7 @@ function isValidSceneBodyNode(v: unknown): v is SceneBodyNode {
   if (!isRecord(v)) return false;
   return (
     isNonNegativeInt(v.body_id) &&
+    v.body_id < MAX_SCENE_BODIES &&
     typeof v.parent_id === 'number' &&
     Number.isInteger(v.parent_id) &&
     v.parent_id >= -1 &&
@@ -1137,6 +1151,7 @@ function isValidSceneGeomNode(v: unknown): v is SceneGeomNode {
     typeof v.name === 'string' &&
     v.name.length <= 256 &&
     isNonNegativeInt(v.body_id) &&
+    v.body_id < MAX_SCENE_BODIES &&
     typeof v.body_name === 'string' &&
     typeof v.geom_type === 'string' &&
     VALID_SCENE_GEOM_TYPES.has(v.geom_type as SceneGeomType) &&
@@ -1243,6 +1258,10 @@ export function validateSceneGraphPayload(raw: unknown): SceneGraphPayload | nul
     !Array.isArray(raw.cameras) ||
     !Array.isArray(raw.sites)
   ) {
+    return null;
+  }
+
+  if (raw.bodies.length > MAX_SCENE_BODIES || raw.geoms.length > MAX_SCENE_GEOMS) {
     return null;
   }
 
@@ -1430,6 +1449,8 @@ export function decodeServerMessage(raw: string): ServerToClientMessage | null {
         ) {
           return null;
         }
+        let decodedBodyPoses: Float32Array | undefined;
+        let decodedJointQpos: Float32Array | undefined;
         if (parsed.body_poses_f32_b64 !== undefined) {
           const decodedPoses = decodeFloat32ArrayBase64(
             parsed.body_poses_f32_b64,
@@ -1439,6 +1460,7 @@ export function decodeServerMessage(raw: string): ServerToClientMessage | null {
           if (!decodedPoses || decodedPoses.length % 7 !== 0) {
             return null;
           }
+          decodedBodyPoses = decodedPoses;
         }
         if (parsed.joint_qpos_f32_b64 !== undefined) {
           const decodedQpos = decodeFloat32ArrayBase64(
@@ -1449,6 +1471,7 @@ export function decodeServerMessage(raw: string): ServerToClientMessage | null {
           if (!decodedQpos) {
             return null;
           }
+          decodedJointQpos = decodedQpos;
         }
         if (
           parsed.ee_sites !== undefined &&
@@ -1456,7 +1479,18 @@ export function decodeServerMessage(raw: string): ServerToClientMessage | null {
         ) {
           return null;
         }
-        return parsed as unknown as PoseFrameMsg;
+        const poseMsg = parsed as unknown as PoseFrameMsg;
+        if (decodedBodyPoses !== undefined) {
+          poseMsg.decoded_body_poses = decodedBodyPoses;
+        } else {
+          delete poseMsg.decoded_body_poses;
+        }
+        if (decodedJointQpos !== undefined) {
+          poseMsg.decoded_joint_qpos = decodedJointQpos;
+        } else {
+          delete poseMsg.decoded_joint_qpos;
+        }
+        return poseMsg;
       }
       case 'scene_graph_invalidated': {
         if (

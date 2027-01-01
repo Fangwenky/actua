@@ -29,6 +29,37 @@ export interface PbrClassificationResult {
 
 const DEFAULT_FALLBACK_METALLIC = 0.15;
 const DEFAULT_FALLBACK_ROUGHNESS = 0.55;
+const QUAT_NORM_EPS = 1e-8;
+
+/**
+ * Safely writes a MuJoCo `[w, x, y, z]` quaternion into a Three.js `Quaternion(x, y, z, w)`
+ * with degeneracy & non-finite guard: falls back to identity `(0, 0, 0, 1)` when `norm < 1e-8`
+ * and always normalizes to unit length so Three.js transform matrices never produce `NaN`.
+ */
+export function setNormalizedQuatWxyz(
+  target: THREE.Quaternion,
+  qw: number,
+  qx: number,
+  qy: number,
+  qz: number
+): void {
+  if (
+    !Number.isFinite(qw) ||
+    !Number.isFinite(qx) ||
+    !Number.isFinite(qy) ||
+    !Number.isFinite(qz)
+  ) {
+    target.set(0, 0, 0, 1);
+    return;
+  }
+  const norm = Math.hypot(qw, qx, qy, qz);
+  if (norm < QUAT_NORM_EPS) {
+    target.set(0, 0, 0, 1);
+    return;
+  }
+  const inv = 1 / norm;
+  target.set(qx * inv, qy * inv, qz * inv, qw * inv);
+}
 
 function clamp(v: number, lo: number, hi: number): number {
   if (!Number.isFinite(v)) return lo;
@@ -464,12 +495,13 @@ export class SceneGraphRenderer {
       const group = new THREE.Group();
       group.name = b.name;
       group.position.set(b.initial_pos[0], b.initial_pos[1], b.initial_pos[2]);
-      // MuJoCo [w, x, y, z] -> Three.js Quaternion.set(x, y, z, w)
-      group.quaternion.set(
+      // MuJoCo [w, x, y, z] -> normalized Three.js Quaternion.set(x, y, z, w)
+      setNormalizedQuatWxyz(
+        group.quaternion,
+        b.initial_quat_wxyz[0],
         b.initial_quat_wxyz[1],
         b.initial_quat_wxyz[2],
-        b.initial_quat_wxyz[3],
-        b.initial_quat_wxyz[0]
+        b.initial_quat_wxyz[3]
       );
       group.userData.bodyId = b.body_id;
       group.userData.bodyName = b.name;
@@ -520,11 +552,12 @@ export class SceneGraphRenderer {
 
       const applyLocalTransform = (obj: THREE.Object3D) => {
         obj.position.set(geom.local_pos[0], geom.local_pos[1], geom.local_pos[2]);
-        obj.quaternion.set(
+        setNormalizedQuatWxyz(
+          obj.quaternion,
+          geom.local_quat_wxyz[0],
           geom.local_quat_wxyz[1],
           geom.local_quat_wxyz[2],
-          geom.local_quat_wxyz[3],
-          geom.local_quat_wxyz[0]
+          geom.local_quat_wxyz[3]
         );
         obj.userData.bodyId = rec.spec.body_id;
         obj.userData.bodyName = rec.spec.name;
@@ -589,11 +622,12 @@ export class SceneGraphRenderer {
       if (!rec || !site.is_ee) continue;
       const triad = this.buildSiteTriad(site.name);
       triad.position.set(site.local_pos[0], site.local_pos[1], site.local_pos[2]);
-      triad.quaternion.set(
+      setNormalizedQuatWxyz(
+        triad.quaternion,
+        site.local_quat_wxyz[0],
         site.local_quat_wxyz[1],
         site.local_quat_wxyz[2],
-        site.local_quat_wxyz[3],
-        site.local_quat_wxyz[0]
+        site.local_quat_wxyz[3]
       );
       rec.siteGroup.add(triad);
     }
@@ -705,8 +739,8 @@ export class SceneGraphRenderer {
         continue;
       }
       node.position.set(px, py, pz);
-      // Three.js Quaternion.set(x, y, z, w) <- MuJoCo [w, x, y, z]
-      node.quaternion.set(qx, qy, qz, qw);
+      // Three.js Quaternion.set(x, y, z, w) <- MuJoCo [w, x, y, z] with degeneracy guard
+      setNormalizedQuatWxyz(node.quaternion, qw, qx, qy, qz);
     }
     return true;
   }
@@ -715,7 +749,7 @@ export class SceneGraphRenderer {
     const rec = this.bodyByName.get(name);
     if (!rec) return false;
     rec.group.position.set(pos[0], pos[1], pos[2]);
-    rec.group.quaternion.set(quatWxyz[1], quatWxyz[2], quatWxyz[3], quatWxyz[0]);
+    setNormalizedQuatWxyz(rec.group.quaternion, quatWxyz[0], quatWxyz[1], quatWxyz[2], quatWxyz[3]);
     return true;
   }
 

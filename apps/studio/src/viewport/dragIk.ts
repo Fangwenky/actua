@@ -43,6 +43,8 @@ export interface DragIkSessionStats {
   commandCount: number;
 }
 
+export type DragIkCoordinateFrame = 'three_y_up' | 'mujoco_z_up';
+
 export const DEFAULT_DRAG_IK_BOUNDS: DragIkWorkspaceBounds = {
   minX: -0.55,
   maxX: 0.55,
@@ -50,6 +52,15 @@ export const DEFAULT_DRAG_IK_BOUNDS: DragIkWorkspaceBounds = {
   maxY: 0.68,
   minZ: -0.45,
   maxZ: 0.45,
+};
+
+export const DEFAULT_DRAG_IK_BOUNDS_Z_UP: DragIkWorkspaceBounds = {
+  minX: -0.75,
+  maxX: 0.75,
+  minY: -0.75,
+  maxY: 0.75,
+  minZ: 0.04,
+  maxZ: 1.25,
 };
 
 export const DEFAULT_DRAG_IK_LINEAR_VEL_M_S = 0.35;
@@ -121,6 +132,7 @@ export function readConnectedGamepads(
 }
 
 export interface DragIkControllerOptions {
+  coordinateFrame?: DragIkCoordinateFrame;
   bounds?: DragIkWorkspaceBounds;
   maxLinearVelMS?: number;
   keyboardTranslateStepM?: number;
@@ -134,10 +146,12 @@ export interface DragIkControllerOptions {
  * Unified 6-DoF Drag-IK target generator for Phase 3 HUMAN_TAKEOVER.
  *
  * Normalizes mouse gizmo drags, WASDQE / Shift+WASDQE / Space keyboard inputs,
- * and browser Gamepad API joystick polling into validated WS 0.3.0 `drag_ik_target`
+ * and browser Gamepad API joystick polling into validated WS 0.3.0/0.4.0 `drag_ik_target`
  * commands with strict read-only gating, workspace clamping, and unit-quaternion normalization.
  */
 export class DragIkController {
+  private coordinateFrame: DragIkCoordinateFrame;
+  private hasCustomBounds: boolean;
   private bounds: DragIkWorkspaceBounds;
   private maxLinearVelMS: number;
   private kbTranslateStep: number;
@@ -162,7 +176,13 @@ export class DragIkController {
   private commandCount = 0;
 
   constructor(options: DragIkControllerOptions = {}) {
-    this.bounds = options.bounds ?? DEFAULT_DRAG_IK_BOUNDS;
+    this.coordinateFrame = options.coordinateFrame ?? 'three_y_up';
+    this.hasCustomBounds = Boolean(options.bounds);
+    this.bounds =
+      options.bounds ??
+      (this.coordinateFrame === 'mujoco_z_up'
+        ? DEFAULT_DRAG_IK_BOUNDS_Z_UP
+        : DEFAULT_DRAG_IK_BOUNDS);
     this.maxLinearVelMS =
       typeof options.maxLinearVelMS === 'number' && Number.isFinite(options.maxLinearVelMS) && options.maxLinearVelMS > 0
         ? options.maxLinearVelMS
@@ -172,6 +192,22 @@ export class DragIkController {
     this.deadzone = options.gamepadDeadzone ?? DEFAULT_GAMEPAD_DEADZONE;
     this.gripperCooldownMs = options.gripperToggleCooldownMs ?? DEFAULT_GRIPPER_TOGGLE_COOLDOWN_MS;
     this.now = options.now ?? (() => Date.now());
+  }
+
+  setCoordinateFrame(frame: DragIkCoordinateFrame): void {
+    this.coordinateFrame = frame;
+    if (!this.hasCustomBounds) {
+      this.bounds =
+        frame === 'mujoco_z_up' ? DEFAULT_DRAG_IK_BOUNDS_Z_UP : DEFAULT_DRAG_IK_BOUNDS;
+    }
+  }
+
+  getCoordinateFrame(): DragIkCoordinateFrame {
+    return this.coordinateFrame;
+  }
+
+  getBounds(): DragIkWorkspaceBounds {
+    return { ...this.bounds };
   }
 
   setReadOnly(readOnly: boolean): void {
@@ -335,13 +371,23 @@ export class DragIkController {
     let dx = 0;
     let dy = 0;
     let dz = 0;
-    if (k === 'w') dz = -this.kbTranslateStep;
-    else if (k === 's') dz = this.kbTranslateStep;
-    else if (k === 'a') dx = -this.kbTranslateStep;
-    else if (k === 'd') dx = this.kbTranslateStep;
-    else if (k === 'q') dy = -this.kbTranslateStep;
-    else if (k === 'e') dy = this.kbTranslateStep;
-    else return null;
+    if (this.coordinateFrame === 'mujoco_z_up') {
+      if (k === 'w') dx = this.kbTranslateStep;
+      else if (k === 's') dx = -this.kbTranslateStep;
+      else if (k === 'a') dy = this.kbTranslateStep;
+      else if (k === 'd') dy = -this.kbTranslateStep;
+      else if (k === 'q') dz = -this.kbTranslateStep;
+      else if (k === 'e') dz = this.kbTranslateStep;
+      else return null;
+    } else {
+      if (k === 'w') dz = -this.kbTranslateStep;
+      else if (k === 's') dz = this.kbTranslateStep;
+      else if (k === 'a') dx = -this.kbTranslateStep;
+      else if (k === 'd') dx = this.kbTranslateStep;
+      else if (k === 'q') dy = -this.kbTranslateStep;
+      else if (k === 'e') dy = this.kbTranslateStep;
+      else return null;
+    }
 
     this.pos = this.clampPos([this.pos[0] + dx, this.pos[1] + dy, this.pos[2] + dz]);
     return this.emitTarget('keyboard');
@@ -394,19 +440,36 @@ export class DragIkController {
     const linSpeed = this.maxLinearVelMS;
     const yawSpeed = 1.6;
 
-    this.pos = this.clampPos([
-      this.pos[0] + lx * linSpeed * safeDt,
-      this.pos[1] - ry * linSpeed * safeDt,
-      this.pos[2] + ly * linSpeed * safeDt,
-    ]);
+    if (this.coordinateFrame === 'mujoco_z_up') {
+      this.pos = this.clampPos([
+        this.pos[0] - ly * linSpeed * safeDt,
+        this.pos[1] - lx * linSpeed * safeDt,
+        this.pos[2] - ry * linSpeed * safeDt,
+      ]);
 
-    if (rx !== 0) {
-      this.euler = [
-        this.euler[0],
-        clamp(this.euler[1] - rx * yawSpeed * safeDt, -Math.PI, Math.PI),
-        this.euler[2],
-      ];
-      this.quat = eulerToUnitQuat(this.euler[0], this.euler[1], this.euler[2]);
+      if (rx !== 0) {
+        this.euler = [
+          this.euler[0],
+          this.euler[1],
+          clamp(this.euler[2] - rx * yawSpeed * safeDt, -Math.PI, Math.PI),
+        ];
+        this.quat = eulerToUnitQuat(this.euler[0], this.euler[1], this.euler[2]);
+      }
+    } else {
+      this.pos = this.clampPos([
+        this.pos[0] + lx * linSpeed * safeDt,
+        this.pos[1] - ry * linSpeed * safeDt,
+        this.pos[2] + ly * linSpeed * safeDt,
+      ]);
+
+      if (rx !== 0) {
+        this.euler = [
+          this.euler[0],
+          clamp(this.euler[1] - rx * yawSpeed * safeDt, -Math.PI, Math.PI),
+          this.euler[2],
+        ];
+        this.quat = eulerToUnitQuat(this.euler[0], this.euler[1], this.euler[2]);
+      }
     }
 
     if (gripEdgeToggle) {

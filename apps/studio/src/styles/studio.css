@@ -1054,7 +1054,13 @@ input[type="range"].actua-slider::-webkit-slider-thumb {
 }
 
 .pip-window.collapsed {
-  width: 220px;
+  width: auto;
+  min-width: 220px;
+  max-width: 290px;
+}
+
+.pip-window.collapsed #btnPipDock {
+  display: none;
 }
 
 .pip-window.no-cameras {
@@ -1093,16 +1099,25 @@ input[type="range"].actua-slider::-webkit-slider-thumb {
   gap: 6px;
   font-size: 11px;
   font-weight: 500;
+  flex: 1;
   min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .pip-policy-name {
   color: var(--text-primary);
   font-weight: 600;
+  min-width: 0;
   max-width: 78px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.pip-window.collapsed .pip-policy-name {
+  max-width: 68px;
 }
 
 .pip-status-dot {
@@ -1134,7 +1149,11 @@ input[type="range"].actua-slider::-webkit-slider-thumb {
   font-variant-numeric: tabular-nums;
   font-size: 10px;
   color: var(--text-secondary);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .pip-actions {
@@ -2223,6 +2242,17 @@ input[type="range"].actua-slider::-webkit-slider-thumb {
 
 [data-view="export"] .pip-window {
   bottom: 84px;
+  display: none !important;
+}
+
+[data-view="export"] #pipWindow {
+  display: none !important;
+}
+
+.ui-icon {
+  display: inline-block;
+  vertical-align: middle;
+  flex-shrink: 0;
 }
 
 .export-title-badge {

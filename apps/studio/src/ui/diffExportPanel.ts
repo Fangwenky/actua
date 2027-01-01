@@ -5,6 +5,7 @@ import {
   HumanDiffReadyMsg,
 } from '../protocol/types';
 import { BranchDiffSummary } from '../sim/types';
+import { setButtonIconAndLabel } from './icons';
 import { canExecuteWriteAction, formatProvenanceLabel, sanitizeOrigin } from './sanitize';
 
 export interface DiffExportCardInput {
@@ -193,7 +194,13 @@ export function buildInterventionDiffExportCard(
   btnSend.type = 'button';
   btnSend.dataset.testid = 'btn-send-diff';
   btnSend.disabled = !canWrite;
-  btnSend.textContent = input.diffSentConfirmed ? '✓ Sent to Agent' : '✦ Send Diff to Agent';
+  setButtonIconAndLabel(
+    btnSend,
+    input.diffSentConfirmed ? 'check' : 'spark',
+    input.diffSentConfirmed ? 'Sent to Agent' : 'Send Diff to Agent',
+    12,
+    doc
+  );
   btnSend.addEventListener('click', () => {
     if (!canWrite) return;
     callbacks.onSendDiff();

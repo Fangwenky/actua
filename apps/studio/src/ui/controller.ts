@@ -61,6 +61,7 @@ import {
   ViewportTool,
 } from '../viewport/threeViewport';
 import { buildInterventionDiffExportCard } from './diffExportPanel';
+import { setButtonIconAndLabel, svgIconMarkup } from './icons';
 import { JointControlPanel } from './jointControlPanel';
 import { computeResponsiveWorkspaceLayout } from './layout';
 import { DEFAULT_PARAM_COMMIT_DEBOUNCE_MS, ParamSliderPanel } from './paramSliders';
@@ -99,6 +100,76 @@ function formatClock(t_s: number): string {
   const secs = Math.floor(safe % 60);
   const ms = Math.floor((safe - Math.floor(safe)) * 1000);
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${String(ms).padStart(3, '0')}`;
+}
+
+/**
+ * P1-3 pure coordinate mapper for outgoing `drag_perturb` WS interventions:
+ * - When `isSceneGraphActive === true`: completely bypasses legacy `mapStudioEntityToNative()`
+ *   and `liveZOffsetM` (+0.725m offset); maps `targetPos` via `worldToMujocoLocal()` (or pure
+ *   rotation `[x, -z, y]`) and `deltaPos` via pure rotation `[dx, -dz, dy]`.
+ * - When `isSceneGraphActive === false`: preserves legacy M1–M3 Scene A/B/C adapter path.
+ */
+export function mapDragPerturbToWire(params: {
+  isSceneGraphActive: boolean;
+  entityId: string;
+  sceneId: SceneId;
+  targetPos: Vec3;
+  deltaPos: Vec3;
+  liveZOffsetM: number;
+  worldToMujocoLocal?: (worldPos: Vec3) => Vec3;
+}): { entity: string; target_pos: Vec3; delta_pos: Vec3 } {
+  const nativeDelta: Vec3 = [params.deltaPos[0], -params.deltaPos[2], params.deltaPos[1]];
+  if (params.isSceneGraphActive) {
+    const targetMj: Vec3 = params.worldToMujocoLocal
+      ? params.worldToMujocoLocal(params.targetPos)
+      : [params.targetPos[0], -params.targetPos[2], params.targetPos[1]];
+    return {
+      entity: params.entityId,
+      target_pos: [
+        Number(targetMj[0].toFixed(4)),
+        Number(targetMj[1].toFixed(4)),
+        Number(targetMj[2].toFixed(4)),
+      ],
+      delta_pos: nativeDelta,
+    };
+  }
+  return {
+    entity: mapStudioEntityToNative(params.entityId, params.sceneId),
+    target_pos: studioPosToMujoco(params.targetPos, params.liveZOffsetM),
+    delta_pos: nativeDelta,
+  };
+}
+
+/**
+ * P1-3 pure coordinate mapper for outgoing `apply_impulse` WS interventions:
+ * - SceneGraph mode keeps native MuJoCo body name and pure rotation `[jx, -jz, jy]`.
+ * - Legacy mode maps Studio entity IDs via `mapStudioEntityToNative()`.
+ */
+export function mapImpulseToWire(params: {
+  isSceneGraphActive: boolean;
+  entityId: string;
+  sceneId: SceneId;
+  impulseNs: Vec3;
+}): { entity: string; impulse_ns: Vec3 } {
+  return {
+    entity: params.isSceneGraphActive
+      ? params.entityId
+      : mapStudioEntityToNative(params.entityId, params.sceneId),
+    impulse_ns: [params.impulseNs[0], -params.impulseNs[2], params.impulseNs[1]],
+  };
+}
+
+/**
+ * P2-3b helper: keeps the active v0.2 SceneGraph preset title in `#exportTitleText`
+ * instead of clobbering it with the legacy fallback scene title during `syncAllStaticUi()`.
+ */
+export function resolveExportTitleText(
+  currentSceneGraph: Pick<SceneGraphPayload, 'scene_name'> | null,
+  currentScene: Pick<SceneDefinition, 'exportTitle'>
+): string {
+  return currentSceneGraph && currentSceneGraph.scene_name.trim().length > 0
+    ? currentSceneGraph.scene_name
+    : currentScene.exportTitle;
 }
 
 /**
@@ -271,6 +342,9 @@ export class StudioController {
     this.bindEvents();
     this.setupSubscriptions();
 
+    // P2-5: Immediately synchronize read-only write-entry disabled state on direct `?mode=viewer` startup
+    this.syncReadOnlyWriteControls();
+
     // Load high-fidelity v0.2 SceneGraph fixture immediately so offline Demo & startup use full PBR pipeline
     this.applyLoadedSceneGraph(getOfflineSceneGraphForPreset(this.activePresetId), true);
 
@@ -329,8 +403,8 @@ export class StudioController {
           </div>
 
           <div class="topbar-right">
-            <button class="btn-subtle" id="btnToggleLeftRail" aria-label="Toggle Left Inspector Panel" aria-expanded="true" title="Toggle Inspector Rail ([)">◧</button>
-            <button class="btn-subtle" id="btnToggleRightRail" aria-label="Toggle Right Telemetry Panel" aria-expanded="true" title="Toggle Telemetry Rail (])">◨</button>
+            <button class="btn-subtle" id="btnToggleLeftRail" aria-label="Toggle Left Inspector Panel" aria-expanded="true" title="Toggle Inspector Rail ([)">${svgIconMarkup('rail-left', 14)}</button>
+            <button class="btn-subtle" id="btnToggleRightRail" aria-label="Toggle Right Telemetry Panel" aria-expanded="true" title="Toggle Telemetry Rail (])">${svgIconMarkup('rail-right', 14)}</button>
             <div class="rt-badge mono" title="Simulation speed & live viewport FPS">
               <span class="pulse-dot" id="rtDot"></span>
               <span id="rtLabel">1.0x · 60 Hz</span>
@@ -339,8 +413,8 @@ export class StudioController {
               <span class="pulse-dot cyan" id="authDot"></span>
               <span id="authLabel">Preview · Offline</span>
             </button>
-            <button class="btn-subtle" id="btnToggleTheme" title="Toggle Dark / Light theme">☾ Dark</button>
-            <button class="btn-subtle" id="btnResetCam" title="Reset 3D camera (R)">⟲</button>
+            <button class="btn-subtle" id="btnToggleTheme" title="Toggle Dark / Light theme">${svgIconMarkup('moon', 13)}<span>Dark</span></button>
+            <button class="btn-subtle" id="btnResetCam" aria-label="Reset 3D camera" title="Reset 3D camera (R)">${svgIconMarkup('reset', 14)}</button>
             <button class="btn-subtle" id="btnViewerPreview" title="Zero-Chrome Standalone Viewer preview">Viewer</button>
             <button class="btn-accent" id="btnExportHtml" title="Download self-contained interactive HTML replay">↗ Export HTML</button>
           </div>
@@ -408,7 +482,7 @@ export class StudioController {
                 <button class="inspect-btn" data-ov="com" title="Toggle Center of Mass Marker (6)">CoM</button>
               </div>
               <div class="inspect-group hud-glass" role="group" aria-label="Camera Presets">
-                <button class="inspect-btn fit-btn" id="btnFitView" title="Fit Model to View (F)">⌖ Fit (F)</button>
+                <button class="inspect-btn fit-btn" id="btnFitView" title="Fit Model to View (F)">${svgIconMarkup('fit', 13)}<span>Fit (F)</span></button>
                 <button class="inspect-btn" data-cam-preset="iso" title="Isometric 3/4 View (Shift+1)">Iso</button>
                 <button class="inspect-btn" data-cam-preset="top" title="Top Orthographic View (Shift+2)">Top</button>
                 <button class="inspect-btn" data-cam-preset="front" title="Front View (Shift+3)">Front</button>
@@ -445,7 +519,7 @@ export class StudioController {
                 </div>
                 <div class="pip-actions">
                   <button class="takeover-mini-btn" id="btnPipTakeover" title="Human Takeover (T)">Takeover</button>
-                  <button class="icon-btn-xs" id="btnPipDock" title="Dock PiP to right rail">📌</button>
+                  <button class="icon-btn-xs" id="btnPipDock" aria-label="Dock PiP to right rail" title="Dock PiP to right rail">${svgIconMarkup('pin', 12)}</button>
                   <button class="icon-btn-xs" id="btnPipCollapse" aria-expanded="false" title="Expand/collapse Robot Camera PiP">▸</button>
                 </div>
               </div>
@@ -495,8 +569,8 @@ export class StudioController {
               <button class="ov-pill" data-ov-sync="com"><span class="ov-swatch" style="background:var(--sem-com)"></span>CoM</button>
               <button class="ov-pill" data-ov-sync="forces"><span class="ov-swatch" style="background:var(--sem-force)"></span>Forces</button>
               <button class="ov-pill" data-ov-sync="ghost"><span class="ov-swatch" style="background:var(--sem-human)"></span>Ghost</button>
-              <button class="btn-subtle" id="btnExportTheme" title="Toggle theme">☾</button>
-              <button class="btn-subtle" id="btnShareViewerUrl" title="Copy Standalone Viewer URL">🔗</button>
+              <button class="btn-subtle" id="btnExportTheme" aria-label="Toggle theme" title="Toggle theme">${svgIconMarkup('moon', 13)}</button>
+              <button class="btn-subtle" id="btnShareViewerUrl" aria-label="Copy Standalone Viewer URL" title="Copy Standalone Viewer URL">${svgIconMarkup('link', 13)}</button>
               <button class="btn-accent" id="btnExitExport">✕ Workspace</button>
             </div>
 
@@ -532,7 +606,7 @@ export class StudioController {
                 <span class="mono" style="font-size:11px;color:var(--text-mono);" id="expClock">00:00.000 / 00:05.000</span>
               </div>
               <div class="export-scrubber-bar">
-                <button class="play-btn primary" id="expPlayBtn">⏸</button>
+                <button class="play-btn primary" id="expPlayBtn" aria-label="Play or Pause">${svgIconMarkup('pause', 13)}</button>
                 <div class="export-progress-track" id="expProgressTrack">
                   <div class="export-progress-fill" id="expProgressFill"></div>
                 </div>
@@ -560,7 +634,7 @@ export class StudioController {
               <details class="physics-params-accordion" id="physicsParamsAccordion">
                 <summary>
                   <span>▸ Live Physics Params (g, μ, e)</span>
-                  <button class="btn-subtle" style="height:20px;padding:0 6px;font-size:10px;" id="btnResetAllParams">↺ Reset</button>
+                  <button class="btn-subtle" style="height:20px;padding:0 6px;font-size:10px;" id="btnResetAllParams">${svgIconMarkup('reset', 11)}<span>Reset</span></button>
                 </summary>
                 <div class="param-list" id="paramList"></div>
               </details>
@@ -640,9 +714,9 @@ export class StudioController {
         <footer class="timeline-dock" id="timelineDock">
           <div class="timeline-controls">
             <div class="tl-left">
-              <button class="play-btn" id="btnStepBack" title="Step back (←)">◀|</button>
-              <button class="play-btn primary" id="btnPlayPause" title="Play / Pause (Space)">⏸</button>
-              <button class="play-btn" id="btnStepFwd" title="Step forward (→)">|▶</button>
+              <button class="play-btn" id="btnStepBack" aria-label="Step back" title="Step back (←)">${svgIconMarkup('step-back', 12)}</button>
+              <button class="play-btn primary" id="btnPlayPause" aria-label="Play or Pause" title="Play / Pause (Space)">${svgIconMarkup('pause', 13)}</button>
+              <button class="play-btn" id="btnStepFwd" aria-label="Step forward" title="Step forward (→)">${svgIconMarkup('step-fwd', 12)}</button>
               <div class="clock-readout" id="clockReadout">
                 00:00.900 <span class="clock-sub">/ 00:05.000 · Step 108</span>
               </div>
@@ -656,12 +730,12 @@ export class StudioController {
                 <option value="1" selected>1.00x</option>
                 <option value="2">2.00x</option>
               </select>
-              <button class="btn-subtle active-human" id="btnGhostToggle">◉ Ghost Diff: ON</button>
+              <button class="btn-subtle active-human" id="btnGhostToggle">${svgIconMarkup('ghost-on', 12)}<span>Ghost Diff: ON</span></button>
             </div>
 
             <div class="tl-right">
-              <button class="btn-subtle" id="btnForkNow" title="Fork a new branch at playhead">⎇ Fork</button>
-              <button class="btn-subtle" id="btnRevertMain" title="Switch back to main baseline">↺ Revert Main</button>
+              <button class="btn-subtle" id="btnForkNow" title="Fork a new branch at playhead">${svgIconMarkup('branch', 12)}<span>Fork</span></button>
+              <button class="btn-subtle" id="btnRevertMain" title="Switch back to main baseline">${svgIconMarkup('reset', 12)}<span>Revert Main</span></button>
               <button class="icon-btn-xs" id="btnCollapseTimeline" title="Collapse/expand DAG lanes">▾</button>
             </div>
           </div>
@@ -953,17 +1027,23 @@ export class StudioController {
         const isRelease = Boolean(meta?.released);
         // P1-2: Always allow spring release frames to reach WS so backend never stays stuck in drag state
         if (!isRelease && !canExecuteWriteAction(this.viewMode)) return;
-        const nativeEnt = mapStudioEntityToNative(entityId, this.currentScene.id);
-        const nativeTarget = studioPosToMujoco(targetPos, this.liveZOffsetM);
-        const nativeDelta: Vec3 = [deltaPos[0], -deltaPos[2], deltaPos[1]];
+        const mapped = mapDragPerturbToWire({
+          isSceneGraphActive: this.viewport.isSceneGraphActive(),
+          entityId,
+          sceneId: this.currentScene.id,
+          targetPos,
+          deltaPos,
+          liveZOffsetM: this.liveZOffsetM,
+          worldToMujocoLocal: (p) => this.viewport.worldToMujocoLocal(p),
+        });
         this.wsClient.sendIntervention({
           action: 'drag_perturb',
           branch: this.dagStore.getActiveBranch().id,
           at_step: this.wsClient.isLiveConnected() ? this.liveSimStep : this.dagStore.getCurrentStep(),
-          entity: nativeEnt,
+          entity: mapped.entity,
           payload: {
-            target_pos: nativeTarget,
-            delta_pos: nativeDelta,
+            target_pos: mapped.target_pos,
+            delta_pos: mapped.delta_pos,
             streaming: meta?.streaming ?? true,
             released: isRelease,
           },
@@ -980,14 +1060,21 @@ export class StudioController {
           description: `Virtual spring-damper perturbation committed to branch.`,
         });
         if (!alreadyReleased) {
-          const nativeEnt = mapStudioEntityToNative(entityId, this.currentScene.id);
-          const nativeDelta: Vec3 = [deltaPos[0], -deltaPos[2], deltaPos[1]];
+          const mapped = mapDragPerturbToWire({
+            isSceneGraphActive: this.viewport.isSceneGraphActive(),
+            entityId,
+            sceneId: this.currentScene.id,
+            targetPos: [0, 0, 0],
+            deltaPos,
+            liveZOffsetM: this.liveZOffsetM,
+            worldToMujocoLocal: (p) => this.viewport.worldToMujocoLocal(p),
+          });
           this.wsClient.sendIntervention({
             action: 'drag_perturb',
             branch: branch.id,
             at_step: this.wsClient.isLiveConnected() ? this.liveSimStep : this.dagStore.getCurrentStep(),
-            entity: nativeEnt,
-            payload: { delta_pos: nativeDelta, streaming: false, released: true },
+            entity: mapped.entity,
+            payload: { delta_pos: mapped.delta_pos, streaming: false, released: true },
           });
         }
         this.diffSentConfirmed = false;
@@ -1000,21 +1087,25 @@ export class StudioController {
           kind: 'apply_impulse',
           entity: entityId,
           impulseNs,
-          title: `⚡ Applied Impulse J = ${mag} N·s → ${entityId}`,
+          title: `Applied Impulse J = ${mag} N·s → ${entityId}`,
           description: `Step-aligned impulse vector (${impulseNs.map((v) => v.toFixed(2)).join(', ')}) N·s.`,
           category: 'force',
         });
-        const nativeEnt = mapStudioEntityToNative(entityId, this.currentScene.id);
-        const nativeImpulse: Vec3 = [impulseNs[0], -impulseNs[2], impulseNs[1]];
+        const mapped = mapImpulseToWire({
+          isSceneGraphActive: this.viewport.isSceneGraphActive(),
+          entityId,
+          sceneId: this.currentScene.id,
+          impulseNs,
+        });
         this.wsClient.sendIntervention({
           action: 'apply_impulse',
           branch: branch.id,
           at_step: this.wsClient.isLiveConnected() ? this.liveSimStep : this.dagStore.getCurrentStep(),
-          entity: nativeEnt,
-          payload: { impulse_ns: nativeImpulse },
+          entity: mapped.entity,
+          payload: { impulse_ns: mapped.impulse_ns },
         });
         this.diffSentConfirmed = false;
-        this.showToast(`⚡ Applied impulse J=${mag} N·s on ${entityId}`, '--sem-force');
+        this.showToast(`Applied impulse J=${mag} N·s on ${entityId}`, '--sem-force');
       },
       onDragIkGizmoTarget: (targetPos, deltaEuler) => {
         if (!canExecuteWriteAction(this.viewMode) || !this.dragIk.isActive()) return;
@@ -1037,6 +1128,7 @@ export class StudioController {
 
     const active = this.dagStore.getActiveBranch();
     this.viewport.loadScene(this.currentScene, active.params.slope_deg ?? 25);
+    this.dragIk.setCoordinateFrame('three_y_up');
     this.viewport.setTool(this.tool);
     this.viewport.setOverlays(this.overlays);
 
@@ -1080,6 +1172,7 @@ export class StudioController {
     }
 
     this.viewport.loadSceneGraph(graph, false);
+    this.dragIk.setCoordinateFrame('mujoco_z_up');
     const initialPoses = evaluateSceneGraphFK(graph, this.offlineJointQpos);
     this.viewport.applySceneGraphPosesF32(initialPoses);
     this.viewport.setSceneGraphVisibilityFlags(this.sceneGraphFlags);
@@ -1236,13 +1329,18 @@ export class StudioController {
         this.renderAuthorityBadge(snap);
         this.q<HTMLElement>('#viewportWrap').dataset.controlState = snap.controlState;
 
-        // P2-2: Sync Drag-IK lifecycle with server-initiated HUMAN_TAKEOVER transitions
+        // P2-2 / P1-3: Sync Drag-IK lifecycle with server-initiated HUMAN_TAKEOVER transitions
         const curFrame = this.getCurrentActiveFrame();
+        const initEeForSync: Vec3 = this.viewport.isSceneGraphActive()
+          ? (this.viewport.sceneGraphRenderer.getTargetWorldPosMj(
+              this.jointControlPanel.getSelectedIkTarget()
+            ) ?? [0.25, 0.0, 0.45])
+          : (curFrame.eePos ?? [0.22, 0.28, 0.02]);
         const ikSync = syncDragIkForControlState(
           this.dragIk,
           snap.controlState,
           this.viewMode,
-          curFrame.eePos ?? [0.22, 0.28, 0.02],
+          initEeForSync,
           curFrame.gripperOpen ?? 0.65
         );
         if (ikSync === 'activated') {
@@ -1281,18 +1379,20 @@ export class StudioController {
         this.livePoseFrame = frame;
         this.liveSimStep = frame.sim_step;
 
-        // WS 0.4.0 fast path: zero-hack native MuJoCo Z-up Float32Array poses -> SceneGraphRenderer
-        if (frame.body_poses_f32_b64 && this.viewport.isSceneGraphActive()) {
-          const decoded = decodeFloat32ArrayBase64(frame.body_poses_f32_b64);
+        // WS 0.4.0 fast path (P2-4): reuse decoded Float32Array buffers from decodeServerMessage()
+        if (this.viewport.isSceneGraphActive()) {
+          const decoded =
+            frame.decoded_body_poses ??
+            (frame.body_poses_f32_b64 ? decodeFloat32ArrayBase64(frame.body_poses_f32_b64) : null);
           if (decoded) {
             this.viewport.applySceneGraphPosesF32(decoded, frame.ee_sites);
           }
         }
-        if (frame.joint_qpos_f32_b64) {
-          const qpos = decodeFloat32ArrayBase64(frame.joint_qpos_f32_b64);
-          if (qpos) {
-            this.jointControlPanel.syncLiveJointPositions(qpos, null);
-          }
+        const qpos =
+          frame.decoded_joint_qpos ??
+          (frame.joint_qpos_f32_b64 ? decodeFloat32ArrayBase64(frame.joint_qpos_f32_b64) : null);
+        if (qpos) {
+          this.jointControlPanel.syncLiveJointPositions(qpos, null);
         }
 
         const adapted = adaptNativePoseFrame(
@@ -1536,6 +1636,7 @@ export class StudioController {
     this.dagStore.loadScene(this.currentScene);
     const active = this.dagStore.getActiveBranch();
     this.viewport.loadScene(this.currentScene, active.params.slope_deg ?? 25);
+    this.dragIk.setCoordinateFrame('three_y_up');
     this.viewport.setTool(this.tool);
     this.viewport.setOverlays(this.overlays);
     this.applyDocumentAttributes();
@@ -1591,7 +1692,10 @@ export class StudioController {
 
     if (next) {
       const currentFrame = this.getCurrentActiveFrame();
-      const initEe: Vec3 = currentFrame.eePos ?? [0.22, 0.28, 0.02];
+      const selectedTarget = this.jointControlPanel.getSelectedIkTarget();
+      const initEe: Vec3 = this.viewport.isSceneGraphActive()
+        ? (this.viewport.sceneGraphRenderer.getTargetWorldPosMj(selectedTarget) ?? [0.25, 0.0, 0.45])
+        : (currentFrame.eePos ?? [0.22, 0.28, 0.02]);
       const initGrip = currentFrame.gripperOpen ?? 0.65;
       this.dragIk.activate(initEe, initGrip);
       this.takeoverStartS = this.dagStore.getState().current_time_s;
@@ -1600,12 +1704,15 @@ export class StudioController {
       this.playing = false;
       this.syncPlayButtons();
       this.wsClient.setLocalControlState('HUMAN_TAKEOVER');
+      const takeoverEntity = this.viewport.isSceneGraphActive()
+        ? (selectedTarget || this.currentSceneGraph?.scene_id || 'robot')
+        : mapStudioEntityToNative('robot_arm', this.currentScene.id);
       this.wsClient.sendIntervention({
         action: 'takeover_start',
         branch: this.dagStore.getActiveBranch().id,
         at_step: this.wsClient.isLiveConnected() ? this.liveSimStep : this.dagStore.getCurrentStep(),
         actor: 'human:teleop_ik',
-        entity: mapStudioEntityToNative('robot_arm', this.currentScene.id),
+        entity: takeoverEntity,
       });
       btnPip.classList.add('active');
       btnPip.textContent = 'Hand Back';
@@ -1684,16 +1791,24 @@ export class StudioController {
     }
   }
 
+  private syncReadOnlyWriteControls(): void {
+    const isReadOnly = this.viewMode === 'export';
+    this.q<HTMLButtonElement>('#btnImportLocalModel').disabled = isReadOnly;
+    this.q<HTMLInputElement>('#localModelFileInput').disabled = isReadOnly;
+    if (isReadOnly) {
+      this.q('#modelSwitcherPopover').classList.remove('open');
+    }
+  }
+
   private setViewMode(mode: 'workspace' | 'export'): void {
     this.viewMode = mode;
     document.documentElement.dataset.view = mode;
     this.dragIk.setReadOnly(mode === 'export');
     this.jointControlPanel.setReadOnly(mode === 'export');
-    this.q<HTMLButtonElement>('#btnImportLocalModel').disabled = mode === 'export';
+    this.syncReadOnlyWriteControls();
     if (mode === 'export') {
       this.paramPanel.cancelPendingCommits();
       this.resetTakeoverUiState();
-      this.q('#modelSwitcherPopover').classList.remove('open');
     }
     this.viewport.resize();
     this.syncExportBranchButtons();
@@ -2240,8 +2355,12 @@ export class StudioController {
 
   private syncAllStaticUi(): void {
     this.q<HTMLSelectElement>('#sceneSelect').value = this.currentScene.id;
-    this.q('#exportTitleText').textContent = this.currentScene.exportTitle;
+    this.q('#exportTitleText').textContent = resolveExportTitleText(
+      this.currentSceneGraph,
+      this.currentScene
+    );
     this.q('#exportSubtitleText').textContent = this.currentScene.subtitle;
+    this.syncReadOnlyWriteControls();
 
     this.root.querySelectorAll<HTMLButtonElement>('[data-set-mode]').forEach((b) => {
       b.classList.toggle('active', b.dataset.setMode === this.currentMode);
@@ -2274,8 +2393,13 @@ export class StudioController {
 
   private syncThemeButtons(): void {
     const isDark = this.themeManager.getTheme() === 'dark';
-    this.q('#btnToggleTheme').textContent = isDark ? '☾ Dark' : '☀ Light';
-    this.q('#btnExportTheme').textContent = isDark ? '☾' : '☀';
+    setButtonIconAndLabel(
+      this.q('#btnToggleTheme'),
+      isDark ? 'moon' : 'sun',
+      isDark ? 'Dark' : 'Light',
+      13
+    );
+    setButtonIconAndLabel(this.q('#btnExportTheme'), isDark ? 'moon' : 'sun', undefined, 13);
   }
 
   private syncToolButtons(): void {
@@ -2298,15 +2422,20 @@ export class StudioController {
       b.classList.toggle('on', !!this.overlays[b.dataset.ovSync as keyof PhysicsOverlayFlags]);
     });
     const ghostBtn = this.q('#btnGhostToggle');
-    ghostBtn.textContent = this.overlays.ghost ? '◉ Ghost Diff: ON' : '○ Ghost Diff: OFF';
+    setButtonIconAndLabel(
+      ghostBtn,
+      this.overlays.ghost ? 'ghost-on' : 'ghost-off',
+      this.overlays.ghost ? 'Ghost Diff: ON' : 'Ghost Diff: OFF',
+      12
+    );
     ghostBtn.classList.toggle('active-human', this.overlays.ghost);
     this.q('#expToggleGhost').classList.toggle('active', this.overlays.ghost);
   }
 
   private syncPlayButtons(): void {
-    const icon = this.playing ? '⏸' : '▶';
-    this.q('#btnPlayPause').textContent = icon;
-    this.q('#expPlayBtn').textContent = icon;
+    const iconName = this.playing ? 'pause' : 'play';
+    setButtonIconAndLabel(this.q('#btnPlayPause'), iconName, undefined, 13);
+    setButtonIconAndLabel(this.q('#expPlayBtn'), iconName, undefined, 13);
   }
 
   private syncExportBranchButtons(): void {
@@ -2891,6 +3020,8 @@ export class StudioController {
         eeQuatOverride: ikState?.quat ?? null,
         gripperOpenOverride: ikState?.gripperOpen ?? null,
         shadowEePos,
+        selectedIkTarget: this.jointControlPanel.getSelectedIkTarget(),
+        suppressLegacyOverlays: !isLive,
         isReadOnly: this.viewMode === 'export',
         nowMs,
       });

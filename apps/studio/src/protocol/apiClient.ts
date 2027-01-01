@@ -1,5 +1,6 @@
 import {
   SceneGraphPayload,
+  isValidSceneGraphUrl,
   validateSceneGraphPayload,
 } from './types';
 
@@ -43,6 +44,11 @@ export const ALLOWED_MODEL_EXTENSIONS = new Set<string>([
 
 export const MAX_UPLOAD_FILE_BYTES = 16 * 1024 * 1024; // 16 MiB per file
 export const MAX_UPLOAD_TOTAL_BYTES = 64 * 1024 * 1024; // 64 MiB total
+export const MAX_SCENE_GRAPH_RESPONSE_BYTES = 32 * 1024 * 1024; // 32 MiB HTTP response ceiling
+export const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
+
+const ASCII_CONTROL_RE = /[\x00-\x1f\x7f]/;
+const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 
 export const BUILTIN_MODEL_PRESETS: readonly ScenePresetInfo[] = [
   {
@@ -141,9 +147,16 @@ export function validateModelUploadFiles(
   let hasPrimaryModel = false;
 
   for (const f of files) {
-    const name = typeof f.name === 'string' ? f.name.trim() : '';
+    const rawName = typeof f.name === 'string' ? f.name : '';
+    const name = rawName.trim();
     const size = typeof f.size === 'number' && Number.isFinite(f.size) ? f.size : -1;
-    if (!name || name.includes('..') || name.startsWith('/') || name.startsWith('\\')) {
+    if (
+      !name ||
+      rawName.includes('/') ||
+      rawName.includes('\\') ||
+      rawName.includes('..') ||
+      ASCII_CONTROL_RE.test(rawName)
+    ) {
       return { valid: false, error: `Unsafe filename rejected: ${name || '(empty)'}`, totalBytes };
     }
     if (size < 0 || size > MAX_UPLOAD_FILE_BYTES) {
@@ -294,22 +307,61 @@ export class ActuaApiClient {
   private resolveUrl(pathOrUrl: string): string | null {
     const trimmed = pathOrUrl.trim();
     if (!trimmed) return null;
-    if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
-      return trimmed;
+    if (
+      ASCII_CONTROL_RE.test(trimmed) ||
+      trimmed.includes('\\') ||
+      trimmed.includes('..') ||
+      trimmed.startsWith('//')
+    ) {
+      throw new Error('Unsafe URL rejected by ActuaApiClient');
+    }
+
+    if (trimmed.includes('://') || URL_SCHEME_RE.test(trimmed)) {
+      let parsed: URL;
+      try {
+        parsed = new URL(trimmed);
+      } catch {
+        throw new Error('Malformed URL rejected by ActuaApiClient');
+      }
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new Error(`Unsupported URL scheme rejected by ActuaApiClient: ${parsed.protocol}`);
+      }
+      if (!this.baseUrl) {
+        throw new Error('Cross-origin URL rejected by ActuaApiClient (no configured origin)');
+      }
+      const allowedOrigin = new URL(this.baseUrl).origin;
+      if (parsed.origin !== allowedOrigin) {
+        throw new Error(`Cross-origin URL rejected by ActuaApiClient: ${parsed.origin}`);
+      }
+      if (parsed.pathname.includes('..') || parsed.pathname.includes('//')) {
+        throw new Error('Unsafe URL pathname rejected by ActuaApiClient');
+      }
+      return parsed.toString();
+    }
+
+    if (trimmed.includes('//')) {
+      throw new Error('Unsafe relative URL rejected by ActuaApiClient');
+    }
+
+    const normalizedPath = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+    if (!isValidSceneGraphUrl(normalizedPath)) {
+      throw new Error('Invalid relative URL path rejected by ActuaApiClient');
     }
     if (!this.baseUrl) return null;
-    const normalizedPath = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
     return `${this.baseUrl}${normalizedPath}`;
   }
 
   /**
    * Fetches and strictly validates `GET /api/scene-graph`.
    * Hits in-memory cache immediately when `expectedHash` is already cached.
+   * Enforces same-origin URL safety, 32 MiB response cap (header + actual payload),
+   * and a default 15s request timeout with AbortController cleanup.
    */
   async fetchSceneGraph(
     urlPath = '/api/scene-graph',
     expectedHash?: string | null,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    timeoutMs = DEFAULT_FETCH_TIMEOUT_MS
   ): Promise<{ graph: SceneGraphPayload; fromCache: boolean } | null> {
     const cleanHash = typeof expectedHash === 'string' && expectedHash.trim().length > 0
       ? expectedHash.trim()
@@ -330,27 +382,77 @@ export class ActuaApiClient {
       headers['If-None-Match'] = `"${cleanHash}"`;
     }
 
-    const res = await this.fetchFn(fullUrl, {
-      method: 'GET',
-      headers,
-      signal,
-    });
-
-    if (res.status === 304 && cleanHash) {
-      const cached = this.sceneGraphCache.get(cleanHash);
-      if (cached) return { graph: cached, fromCache: true };
+    const effectiveTimeout =
+      typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+        ? timeoutMs
+        : DEFAULT_FETCH_TIMEOUT_MS;
+    const reqAbort = new AbortController();
+    const onExternalAbort = (): void => {
+      reqAbort.abort(signal?.reason ?? new Error('Aborted'));
+    };
+    if (signal) {
+      if (signal.aborted) {
+        reqAbort.abort(signal.reason ?? new Error('Aborted'));
+      } else {
+        signal.addEventListener('abort', onExternalAbort, { once: true });
+      }
     }
+    const timer = setTimeout(() => {
+      reqAbort.abort(new Error(`Scene graph request timed out after ${effectiveTimeout}ms`));
+    }, effectiveTimeout);
 
-    if (!res.ok) return null;
-    const raw: unknown = await res.json();
-    const validated = validateSceneGraphPayload(raw);
-    if (!validated) return null;
+    try {
+      const res = await this.fetchFn(fullUrl, {
+        method: 'GET',
+        headers,
+        signal: reqAbort.signal,
+      });
 
-    this.putCache(validated);
-    if (cleanHash && cleanHash !== validated.scene_graph_hash) {
-      this.sceneGraphCache.set(cleanHash, validated);
+      if (res.status === 304 && cleanHash) {
+        const cached = this.sceneGraphCache.get(cleanHash);
+        if (cached) return { graph: cached, fromCache: true };
+      }
+
+      if (!res.ok) return null;
+
+      const contentLengthHeader = res.headers?.get?.('content-length') ?? null;
+      if (contentLengthHeader !== null && contentLengthHeader.trim().length > 0) {
+        const declaredBytes = Number(contentLengthHeader);
+        if (Number.isFinite(declaredBytes) && declaredBytes > MAX_SCENE_GRAPH_RESPONSE_BYTES) {
+          throw new Error(
+            `Scene graph response Content-Length (${declaredBytes} bytes) exceeds 32 MiB limit`
+          );
+        }
+      }
+
+      let raw: unknown;
+      if (typeof res.text === 'function') {
+        const text = await res.text();
+        const actualBytes = new TextEncoder().encode(text).byteLength;
+        if (actualBytes > MAX_SCENE_GRAPH_RESPONSE_BYTES) {
+          throw new Error(
+            `Scene graph response body (${actualBytes} bytes) exceeds 32 MiB limit`
+          );
+        }
+        raw = JSON.parse(text) as unknown;
+      } else {
+        raw = (await res.json()) as unknown;
+      }
+
+      const validated = validateSceneGraphPayload(raw);
+      if (!validated) return null;
+
+      this.putCache(validated);
+      if (cleanHash && cleanHash !== validated.scene_graph_hash) {
+        this.sceneGraphCache.set(cleanHash, validated);
+      }
+      return { graph: validated, fromCache: false };
+    } finally {
+      clearTimeout(timer);
+      if (signal) {
+        signal.removeEventListener('abort', onExternalAbort);
+      }
     }
-    return { graph: validated, fromCache: false };
   }
 
   /**
@@ -460,17 +562,27 @@ export class ActuaApiClient {
   }
 }
 
-function parseLoadModelResponse(raw: unknown): LoadModelResponse {
+export function parseLoadModelResponse(raw: unknown): LoadModelResponse {
   if (!isRecord(raw)) {
     return { ok: true };
   }
   const ok = typeof raw.ok === 'boolean' ? raw.ok : true;
+  let safeSceneGraphUrl: string | undefined;
+  if (raw.scene_graph_url !== undefined) {
+    if (!isValidSceneGraphUrl(raw.scene_graph_url)) {
+      return {
+        ok: false,
+        error: 'Invalid or unsafe scene_graph_url in server response',
+      };
+    }
+    safeSceneGraphUrl = raw.scene_graph_url;
+  }
   return {
     ok,
     scene_id: typeof raw.scene_id === 'string' ? raw.scene_id : undefined,
     scene_name: typeof raw.scene_name === 'string' ? raw.scene_name : undefined,
     scene_graph_hash: typeof raw.scene_graph_hash === 'string' ? raw.scene_graph_hash : undefined,
-    scene_graph_url: typeof raw.scene_graph_url === 'string' ? raw.scene_graph_url : undefined,
+    scene_graph_url: safeSceneGraphUrl,
     error: typeof raw.error === 'string' ? raw.error : undefined,
   };
 }

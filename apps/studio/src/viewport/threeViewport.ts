@@ -23,6 +23,95 @@ export function smoothstep(edge0: number, edge1: number, x: number): number {
   return t * t * (3 - 2 * t);
 }
 
+/**
+ * Builds the circular radially-fading metric ground grid geometry using
+ * 4-component RGBA vertex colors (RGB = pure theme grid color, A = radial smoothstep weight)
+ * so both Dark and Light themes smoothly fade to transparent without black opaque edges.
+ */
+export function buildFadingMetricGridGeometry(isLight: boolean): THREE.BufferGeometry {
+  const majorColor = new THREE.Color(isLight ? '#0F172A' : '#FFFFFF');
+  const minorColor = new THREE.Color(isLight ? '#334155' : '#94A3B8');
+
+  const extent = 3.2;
+  const step = 0.1;
+  const halfSteps = Math.round(extent / step);
+  const segments = 32;
+
+  const positions: number[] = [];
+  const colors: number[] = [];
+
+  const majorAlpha = isLight ? 0.14 : 0.12;
+  const minorAlpha = isLight ? 0.05 : 0.036;
+
+  const pushLine = (x0: number, z0: number, x1: number, z1: number, isMajor: boolean) => {
+    const baseColor = isMajor ? majorColor : minorColor;
+    const intensity = isMajor ? majorAlpha : minorAlpha;
+
+    for (let s = 0; s < segments; s++) {
+      const t0 = s / segments;
+      const t1 = (s + 1) / segments;
+      const ax = x0 + (x1 - x0) * t0;
+      const az = z0 + (z1 - z0) * t0;
+      const bx = x0 + (x1 - x0) * t1;
+      const bz = z0 + (z1 - z0) * t1;
+
+      const rA = Math.hypot(ax, az);
+      const rB = Math.hypot(bx, bz);
+      if (rA >= extent && rB >= extent) continue;
+
+      const fadeA = smoothstep(extent, extent * 0.25, rA);
+      const fadeB = smoothstep(extent, extent * 0.25, rB);
+      const fA = fadeA * intensity;
+      const fB = fadeB * intensity;
+
+      positions.push(ax, 0.0005, az, bx, 0.0005, bz);
+      colors.push(
+        baseColor.r,
+        baseColor.g,
+        baseColor.b,
+        fA,
+        baseColor.r,
+        baseColor.g,
+        baseColor.b,
+        fB
+      );
+    }
+  };
+
+  for (let i = -halfSteps; i <= halfSteps; i++) {
+    const coord = Number((i * step).toFixed(2));
+    const isMajor = i % 10 === 0;
+    pushLine(-extent, coord, extent, coord, isMajor);
+    pushLine(coord, -extent, coord, extent, isMajor);
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 4));
+  return geo;
+}
+
+/**
+ * Returns local position & Euler rotation for the Drag-IK vertical lift handle cone:
+ * - MuJoCo Z-up (`sceneRoot` child): positioned at `(0, 0, 0.095)` pointing along `+Z`.
+ * - Legacy Three.js Y-up (`scene` child): positioned at `(0, 0.095, 0)` pointing along `+Y`.
+ */
+export function computeDragIkLiftHandleTransform(isMujocoZUp: boolean): {
+  position: Vec3;
+  rotation: Vec3;
+} {
+  if (isMujocoZUp) {
+    return {
+      position: [0, 0, 0.095],
+      rotation: [Math.PI / 2, 0, 0],
+    };
+  }
+  return {
+    position: [0, 0.095, 0],
+    rotation: [0, 0, 0],
+  };
+}
+
 export interface PhysicsOverlayFlags {
   com: boolean;
   forces: boolean;
@@ -188,8 +277,8 @@ const UP_AXIS = new THREE.Vector3(0, 1, 0);
 export function disposeObject3D(
   root: THREE.Object3D,
   options?: {
-    skipGeometries?: Set<THREE.BufferGeometry>;
-    skipMaterials?: Set<THREE.Material>;
+    skipGeometries?: ReadonlySet<THREE.BufferGeometry>;
+    skipMaterials?: ReadonlySet<THREE.Material>;
   }
 ): void {
   const skipGeo = options?.skipGeometries;
@@ -413,6 +502,7 @@ export class ThreeViewport {
   private readonly arrowShaftGeo: THREE.CylinderGeometry;
   private readonly arrowHeadGeo: THREE.ConeGeometry;
   private readonly contactDiscGeo: THREE.CircleGeometry;
+  private readonly sharedOverlayGeos: ReadonlySet<THREE.BufferGeometry>;
   private arrowPool: PooledArrow[] = [];
   private activeArrowCount = 0;
 
@@ -484,6 +574,7 @@ export class ThreeViewport {
     this.arrowHeadGeo.translate(0, 0.5, 0);
     this.contactDiscGeo = new THREE.CircleGeometry(0.014, 18);
     this.contactDiscGeo.rotateX(-Math.PI / 2);
+    this.sharedOverlayGeos = new Set<THREE.BufferGeometry>([this.contactDiscGeo]);
 
     const w = Math.max(300, host.clientWidth);
     const h = Math.max(240, host.clientHeight);
@@ -690,69 +781,12 @@ export class ThreeViewport {
     this.gridGroup.clear();
 
     const isLight = typeof document !== 'undefined' && document.documentElement.dataset.theme === 'light';
-    const majorColor = new THREE.Color(isLight ? '#0F172A' : '#FFFFFF');
-    const minorColor = new THREE.Color(isLight ? '#334155' : '#94A3B8');
-
-    const extent = 3.2;
-    const step = 0.1;
-    const halfSteps = Math.round(extent / step);
-    const segments = 32;
-
-    const positions: number[] = [];
-    const colors: number[] = [];
-
-    const majorAlpha = isLight ? 0.13 : 0.11;
-    const minorAlpha = isLight ? 0.045 : 0.032;
-
-    const pushLine = (x0: number, z0: number, x1: number, z1: number, isMajor: boolean) => {
-      const baseColor = isMajor ? majorColor : minorColor;
-      const intensity = isMajor ? majorAlpha : minorAlpha;
-
-      for (let s = 0; s < segments; s++) {
-        const t0 = s / segments;
-        const t1 = (s + 1) / segments;
-        const ax = x0 + (x1 - x0) * t0;
-        const az = z0 + (z1 - z0) * t0;
-        const bx = x0 + (x1 - x0) * t1;
-        const bz = z0 + (z1 - z0) * t1;
-
-        const rA = Math.hypot(ax, az);
-        const rB = Math.hypot(bx, bz);
-        if (rA >= extent && rB >= extent) continue;
-
-        // Circular radial smoothstep fade (SimDesigner §1.4: eliminates square black edges!)
-        const fadeA = smoothstep(extent, extent * 0.25, rA);
-        const fadeB = smoothstep(extent, extent * 0.25, rB);
-        const fA = fadeA * intensity;
-        const fB = fadeB * intensity;
-
-        positions.push(ax, 0.0005, az, bx, 0.0005, bz);
-        colors.push(
-          baseColor.r * fA,
-          baseColor.g * fA,
-          baseColor.b * fA,
-          baseColor.r * fB,
-          baseColor.g * fB,
-          baseColor.b * fB
-        );
-      }
-    };
-
-    for (let i = -halfSteps; i <= halfSteps; i++) {
-      const coord = Number((i * step).toFixed(2));
-      const isMajor = i % 10 === 0;
-      pushLine(-extent, coord, extent, coord, isMajor);
-      pushLine(coord, -extent, coord, extent, isMajor);
-    }
-
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-    geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+    const geo = buildFadingMetricGridGeometry(isLight);
     const mat = new THREE.LineBasicMaterial({
       vertexColors: true,
       transparent: true,
       opacity: 1.0,
-      blending: isLight ? THREE.NormalBlending : THREE.AdditiveBlending,
+      blending: THREE.NormalBlending,
       depthWrite: false,
     });
     const gridLines = new THREE.LineSegments(geo, mat);
@@ -880,6 +914,19 @@ export class ThreeViewport {
     this.dragIkGroup.visible = false;
   }
 
+  private updateDragIkLiftHandleOrientation(isMujocoZUp: boolean): void {
+    if (!this.dragIkLiftHandle) return;
+    const tf = computeDragIkLiftHandleTransform(isMujocoZUp);
+    this.dragIkLiftHandle.position.set(tf.position[0], tf.position[1], tf.position[2]);
+    this.dragIkLiftHandle.rotation.set(tf.rotation[0], tf.rotation[1], tf.rotation[2]);
+    const mat = this.dragIkLiftHandle.material as THREE.MeshBasicMaterial;
+    mat.color.set(
+      isMujocoZUp
+        ? readCssToken('--axis-z', '#539BF5')
+        : readCssToken('--axis-y', '#3FB950')
+    );
+  }
+
   private setActiveDragIkAxisHighlight(
     activePart: 'translate_xz' | 'translate_y' | 'rot_x' | 'rot_y' | 'rot_z' | null
   ): void {
@@ -955,8 +1002,9 @@ export class ThreeViewport {
     this.sceneGraphRenderer.loadSceneGraph(graph, isLight);
     this.sceneGraphActive = true;
 
-    // Hide legacy placeholder scene meshes & stick-arm whenever universal SceneGraphRenderer is active
+    // Hide legacy placeholder scene meshes, ghost wireframes & stick-arm whenever universal SceneGraphRenderer is active
     this.entityGroup.visible = false;
+    this.ghostGroup.visible = false;
     this.robotArmGroup.visible = false;
     this.sceneRoot.visible = true;
 
@@ -964,6 +1012,7 @@ export class ThreeViewport {
     if (this.dragIkGroup.parent !== this.sceneRoot) {
       this.sceneRoot.add(this.dragIkGroup);
     }
+    this.updateDragIkLiftHandleOrientation(true);
 
     const box = this.sceneGraphRenderer.computeModelBoundingBox(true);
     this.fitShadowCameraToBounds(box);
@@ -1110,6 +1159,7 @@ export class ThreeViewport {
     if (this.dragIkGroup.parent !== this.scene) {
       this.scene.add(this.dragIkGroup);
     }
+    this.updateDragIkLiftHandleOrientation(false);
 
     this.currentScene = sceneDef;
     this.currentSlopeDeg = slopeDeg;
@@ -1246,7 +1296,11 @@ export class ThreeViewport {
       (this.dragIkRingY.material as THREE.MeshBasicMaterial).color.set(readCssToken('--axis-y', '#3FB950'));
     }
     if (this.dragIkLiftHandle) {
-      (this.dragIkLiftHandle.material as THREE.MeshBasicMaterial).color.set(readCssToken('--axis-y', '#3FB950'));
+      (this.dragIkLiftHandle.material as THREE.MeshBasicMaterial).color.set(
+        this.sceneGraphActive
+          ? readCssToken('--axis-z', '#539BF5')
+          : readCssToken('--axis-y', '#3FB950')
+      );
     }
     if (this.dragIkRingZ) {
       (this.dragIkRingZ.material as THREE.MeshBasicMaterial).color.set(readCssToken('--axis-z', '#539BF5'));
@@ -1377,6 +1431,8 @@ export class ThreeViewport {
     eeQuatOverride?: Quat | null;
     gripperOpenOverride?: number | null;
     shadowEePos?: Vec3 | null;
+    selectedIkTarget?: string | null;
+    suppressLegacyOverlays?: boolean;
     isReadOnly?: boolean;
     nowMs: number;
   }): void {
@@ -1400,7 +1456,7 @@ export class ThreeViewport {
       // Universal SceneGraphRenderer mode: Drag-IK Gizmo lives inside sceneRoot (MuJoCo Z-up)
       const sgEeMj =
         options.eePosOverride ??
-        this.sceneGraphRenderer.getTargetWorldPosMj() ??
+        this.sceneGraphRenderer.getTargetWorldPosMj(options.selectedIkTarget) ??
         null;
       const showGizmo = options.takeoverActive && !options.isReadOnly && sgEeMj !== null;
       this.dragIkGroup.visible = showGizmo;
@@ -1459,8 +1515,9 @@ export class ThreeViewport {
 
     const activeDragEntity = this.dragState?.mode === 'drag' ? this.dragState.entityId : null;
     const showGhost =
-      (this.overlays.ghost && options.showGhostDiff && options.baselineFrame !== null) ||
-      activeDragEntity !== null;
+      !this.sceneGraphActive &&
+      ((this.overlays.ghost && options.showGhostDiff && options.baselineFrame !== null) ||
+        activeDragEntity !== null);
     this.ghostGroup.visible = showGhost;
     if (showGhost) {
       const ghostSourceBodies = options.baselineFrame?.bodies ?? activeBodies;
@@ -1487,7 +1544,8 @@ export class ThreeViewport {
       this.overlays.ghost && options.showGhostDiff ? options.baselineFrame : null,
       options.activeTrail,
       options.baselineTrail,
-      options.nowMs
+      options.nowMs,
+      Boolean(options.suppressLegacyOverlays)
     );
 
     if (this.cameraAnim && this.controls) {
@@ -1594,11 +1652,17 @@ export class ThreeViewport {
     baselineFrame: SimFrame | null,
     activeTrail: Vec3[],
     baselineTrail: Vec3[],
-    nowMs: number
+    nowMs: number,
+    suppressLegacyOverlays = false
   ): void {
-    disposeObject3D(this.overlayGroup);
+    disposeObject3D(this.overlayGroup, { skipGeometries: this.sharedOverlayGeos });
     this.overlayGroup.clear();
     this.activeArrowCount = 0;
+
+    if (this.sceneGraphActive && suppressLegacyOverlays) {
+      this.resetPooledArrows();
+      return;
+    }
 
     const comHex = readCssToken('--sem-com', '#FDE047');
     const forceHex = readCssToken('--sem-force', '#F59E0B');
@@ -1608,8 +1672,8 @@ export class ThreeViewport {
     const agentHex = readCssToken('--sem-agent', '#8B5CF6');
     const mutedHex = readCssToken('--text-muted', '#647082');
 
-    // CoM markers + vertical support projection plumb lines
-    if (this.overlays.com) {
+    // CoM markers + vertical support projection plumb lines (skip legacy placeholders in SceneGraph mode)
+    if (this.overlays.com && !this.sceneGraphActive) {
       const comTex = this.getCoMTexture(comHex);
       for (const pose of activeBodies) {
         const rec = this.entities.get(pose.entity);
@@ -1912,10 +1976,15 @@ export class ThreeViewport {
         if (!forceMode && !dragMode) return;
 
         const mode = forceMode ? 'force' : 'drag';
+        const sgBody = this.sceneGraphActive
+          ? this.sceneGraphRenderer.getBodyGroupByName(picked.entityId)
+          : null;
         const entityRec = this.entities.get(picked.entityId);
-        const entityStartPos = entityRec
-          ? entityRec.group.position.clone()
-          : picked.point.clone();
+        const entityStartPos = sgBody
+          ? sgBody.getWorldPosition(new THREE.Vector3())
+          : entityRec
+            ? entityRec.group.position.clone()
+            : picked.point.clone();
         this.dragPlane.setFromNormalAndCoplanarPoint(UP_AXIS, picked.point);
         this.dragState = {
           mode,
@@ -1970,7 +2039,7 @@ export class ThreeViewport {
               const hitMj = this.worldToMujocoLocal([hit.x, hit.y, hit.z]);
               nextPos =
                 part === 'translate_y'
-                  ? [startEePos.x, startEePos.y, Math.max(0.04, Math.min(1.15, hitMj[2]))]
+                  ? [startEePos.x, startEePos.y, Math.max(0.04, Math.min(1.25, hitMj[2]))]
                   : [hitMj[0], hitMj[1], startEePos.z];
             } else {
               nextPos =

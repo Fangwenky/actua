@@ -3,6 +3,7 @@ import {
   SceneGraphPayload,
   SceneJointNode,
 } from '../protocol/types';
+import { setButtonIconAndLabel } from './icons';
 
 export type JointAngleUnit = 'deg' | 'rad';
 
@@ -126,7 +127,7 @@ export class JointControlPanel {
     homeBtn.type = 'button';
     homeBtn.className = 'btn-subtle controls-action-btn';
     homeBtn.dataset.testid = 'btn-joint-home';
-    homeBtn.textContent = '↺ Home Pose';
+    setButtonIconAndLabel(homeBtn, 'reset', 'Home Pose', 12);
     homeBtn.addEventListener('click', () => {
       if (this.readOnly) return;
       this.applyHomeLocal();
@@ -148,7 +149,7 @@ export class JointControlPanel {
     ikBtn.type = 'button';
     ikBtn.className = 'btn-accent controls-action-btn';
     ikBtn.dataset.testid = 'btn-controls-drag-ik';
-    ikBtn.textContent = '✦ Drag-IK (T)';
+    setButtonIconAndLabel(ikBtn, 'spark', 'Drag-IK (T)', 12);
     ikBtn.addEventListener('click', () => {
       if (this.readOnly) return;
       this.callbacks.onToggleDragIk();
@@ -249,7 +250,12 @@ export class JointControlPanel {
     this.dragIkActive = active;
     if (this.dragIkBtnEl) {
       this.dragIkBtnEl.classList.toggle('active', active);
-      this.dragIkBtnEl.textContent = active ? '✦ Drag-IK ON' : '✦ Drag-IK (T)';
+      setButtonIconAndLabel(
+        this.dragIkBtnEl,
+        'spark',
+        active ? 'Drag-IK ON' : 'Drag-IK (T)',
+        12
+      );
     }
   }
 

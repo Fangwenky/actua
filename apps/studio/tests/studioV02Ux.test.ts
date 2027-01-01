@@ -6,6 +6,8 @@ import {
 } from '../src/protocol/sceneGraphFixtures';
 import { OfflineReplayEngine } from '../src/sim/replayEngine';
 import { SCENE_C_TABLETOP_GRASP } from '../src/sim/scenes';
+import { resolveExportTitleText } from '../src/ui/controller';
+import { createSvgIcon, svgIconMarkup } from '../src/ui/icons';
 import {
   JointControlPanel,
   classifyJointControlLimit,
@@ -467,5 +469,109 @@ describe('v0.2 Anti-Occlusion PiP Capsule/Dock, 68x68 XYZ Compass, Compact Prove
         expect(computeResponsiveWorkspaceLayout(w, h, mode).viewportAreaRatio).toBeGreaterThanOrEqual(0.6);
       }
     }
+  });
+
+  it('P1-2 & P2-3 & P2-5: enforces collapsed PiP non-overlap CSS/metrics, export-mode PiP hiding, preserved SceneGraph title, crisp SVG icons, and viewer startup read-only sync', async () => {
+    const fsModName = 'node:fs';
+    const fsMod = (await import(/* @vite-ignore */ fsModName)) as {
+      readFileSync: (path: URL, encoding: string) => string;
+    };
+    const studioCss = fsMod.readFileSync(
+      new URL('../src/styles/studio.css', import.meta.url),
+      'utf-8'
+    );
+    const controllerSrc = fsMod.readFileSync(
+      new URL('../src/ui/controller.ts', import.meta.url),
+      'utf-8'
+    );
+    const sceneTreeSrc = fsMod.readFileSync(
+      new URL('../src/ui/sceneTreePanel.ts', import.meta.url),
+      'utf-8'
+    );
+    const jointCtrlSrc = fsMod.readFileSync(
+      new URL('../src/ui/jointControlPanel.ts', import.meta.url),
+      'utf-8'
+    );
+
+    // P1-2: Collapsed PiP CSS rules hide #btnPipDock, use auto/min/max width, and ellipsize .pip-status
+    expect(studioCss).toMatch(/\.pip-window\.collapsed\s*\{[^}]*width:\s*auto;[^}]*min-width:\s*220px;[^}]*max-width:\s*290px;/);
+    expect(studioCss).toMatch(/\.pip-window\.collapsed\s+#btnPipDock\s*\{[^}]*display:\s*none;/);
+    expect(studioCss).toMatch(/\.pip-status\s*\{[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/);
+
+    // P1-2: Collapsed PiP renders compact Hz-only metric (no verbose p99 text overlap) and expands cleanly
+    const doc = new MockDoc();
+    const policyMetricsEl = doc.createElement('span');
+    const pipCtrl = new RobotCameraPipController(
+      {
+        pipWindow: doc.createElement('div') as unknown as HTMLElement,
+        viewportWrap: doc.createElement('div') as unknown as HTMLElement,
+        dragHandle: doc.createElement('div') as unknown as HTMLElement,
+        canvas: { width: 236, height: 110, getContext: () => null } as unknown as HTMLCanvasElement,
+        tagEl: doc.createElement('div') as unknown as HTMLElement,
+        collapseBtn: doc.createElement('button') as unknown as HTMLButtonElement,
+        colormapBtn: doc.createElement('button') as unknown as HTMLButtonElement,
+        policyNameEl: doc.createElement('span') as unknown as HTMLElement,
+        policyMetricsEl: policyMetricsEl as unknown as HTMLElement,
+        chunkBadgeEl: doc.createElement('span') as unknown as HTMLElement,
+        clockBadgeEl: doc.createElement('span') as unknown as HTMLElement,
+        stateBadgeEl: doc.createElement('span') as unknown as HTMLElement,
+        provenanceBadgeEl: doc.createElement('span') as unknown as HTMLElement,
+        viewTabs: [],
+      },
+      { defaultCollapsed: true }
+    );
+    const engine = new OfflineReplayEngine();
+    const sampleFrame = engine.getTrajectory(
+      SCENE_C_TABLETOP_GRASP,
+      SCENE_C_TABLETOP_GRASP.initialBranches[0]!
+    )[0]!;
+    pipCtrl.render({
+      frame: sampleFrame,
+      controlState: 'POLICY_AUTONOMOUS',
+      authority: 'preview',
+      platformTag: null,
+      isLiveConnected: false,
+      policyStatus: {
+        type: 'policy_status',
+        policy_name: 'pi0-fast',
+        connected: true,
+        control_hz: 20,
+        p99_latency_ms: 14.2,
+        clock_mode: 'lockstep',
+        action_chunk_len: 16,
+        action_chunk_idx: 3,
+        reset_action_chunk_count: 0,
+      },
+    });
+    expect(policyMetricsEl.textContent).toBe('20 Hz');
+    pipCtrl.setCollapsed(false);
+    expect(policyMetricsEl.textContent).toBe('20 Hz · 14.2 ms');
+    pipCtrl.dispose();
+
+    // P2-3b: resolveExportTitleText preserves active v0.2 SceneGraph preset title
+    const franka = buildFrankaPandaSceneGraph();
+    expect(resolveExportTitleText(franka, SCENE_C_TABLETOP_GRASP)).toBe(franka.scene_name);
+    expect(resolveExportTitleText(null, SCENE_C_TABLETOP_GRASP)).toBe(
+      SCENE_C_TABLETOP_GRASP.exportTitle
+    );
+
+    // P2-3c: Export/Standalone Viewer mode hides #pipWindow cleanly
+    expect(studioCss).toMatch(/\[data-view="export"\]\s+#pipWindow\s*\{[^}]*display:\s*none\s*!important;/);
+
+    // P2-3d: Zero raw tofu-prone Unicode symbols (⌖, 📌, 🔗, ◧, ◨, ⊞, 👁) remain in UI controls
+    for (const badGlyph of ['⌖', '📌', '🔗', '◧', '◨', '⊞', '👁']) {
+      expect(controllerSrc).not.toContain(badGlyph);
+      expect(sceneTreeSrc).not.toContain(badGlyph);
+      expect(jointCtrlSrc).not.toContain(badGlyph);
+    }
+    const fitSvgMarkup = svgIconMarkup('fit', 14);
+    expect(fitSvgMarkup).toContain('<svg');
+    expect(fitSvgMarkup).toContain('stroke="currentColor"');
+    const pinIconEl = createSvgIcon(doc as unknown as Document, 'pin', 12);
+    expect(pinIconEl).toBeTruthy();
+
+    // P2-5: Direct `?mode=viewer` startup immediately calls syncReadOnlyWriteControls() disabling #btnImportLocalModel
+    expect(controllerSrc).toContain('this.syncReadOnlyWriteControls();');
+    expect(controllerSrc).toContain("this.q<HTMLButtonElement>('#btnImportLocalModel').disabled = isReadOnly;");
   });
 });

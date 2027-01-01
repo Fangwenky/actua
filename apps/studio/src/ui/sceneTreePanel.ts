@@ -5,6 +5,7 @@ import {
   SceneJointNode,
   SceneSiteNode,
 } from '../protocol/types';
+import { createSvgIcon } from './icons';
 
 export type SceneTreeNodeKind = 'world' | 'robot' | 'dynamic' | 'static' | 'joint' | 'site' | 'camera';
 
@@ -136,8 +137,9 @@ export class SceneTreePanel {
     btnExpandAll.type = 'button';
     btnExpandAll.className = 'icon-btn-xs';
     btnExpandAll.title = 'Expand / Collapse all';
+    btnExpandAll.setAttribute('aria-label', 'Expand or collapse all scene tree nodes');
     btnExpandAll.dataset.testid = 'scene-tree-toggle-expand';
-    btnExpandAll.textContent = '⊞';
+    btnExpandAll.appendChild(createSvgIcon(doc, 'expand-all', 13));
     btnExpandAll.addEventListener('click', () => {
       if (this.collapsedBodyIds.size > 0) {
         this.collapsedBodyIds.clear();
@@ -353,8 +355,9 @@ export class SceneTreePanel {
         focusBtn.type = 'button';
         focusBtn.className = 'tree-action-btn';
         focusBtn.title = 'Focus camera on node (Double-click)';
+        focusBtn.setAttribute('aria-label', `Focus ${body.name}`);
         focusBtn.dataset.testid = `tree-focus-${body.body_id}`;
-        focusBtn.textContent = '⌖';
+        focusBtn.appendChild(createSvgIcon(doc, 'fit', 12));
         focusBtn.addEventListener('click', (e) => {
           e.stopPropagation();
           this.selectedBodyId = body.body_id;
@@ -367,8 +370,15 @@ export class SceneTreePanel {
         eyeBtn.type = 'button';
         eyeBtn.className = isHidden ? 'tree-eye off' : isIsolated ? 'tree-eye isolated' : 'tree-eye';
         eyeBtn.title = 'Toggle visibility (Alt+Click to Isolate)';
+        eyeBtn.setAttribute('aria-label', `Toggle visibility for ${body.name}`);
         eyeBtn.dataset.testid = `tree-eye-${body.body_id}`;
-        eyeBtn.textContent = isIsolated ? 'ISO' : isHidden ? 'OFF' : '👁';
+        if (isIsolated) {
+          eyeBtn.textContent = 'ISO';
+        } else if (isHidden) {
+          eyeBtn.textContent = 'OFF';
+        } else {
+          eyeBtn.appendChild(createSvgIcon(doc, 'eye', 12));
+        }
         eyeBtn.addEventListener('click', (e) => {
           e.stopPropagation();
           if (e.altKey) {
@@ -477,7 +487,9 @@ export class SceneTreePanel {
     left.className = 'tree-item-left';
     const icon = doc.createElement('span');
     icon.className = `tree-node-icon ${kind}`;
-    icon.textContent = kind === 'joint' ? '↻' : kind === 'camera' ? '⌖' : '✦';
+    icon.appendChild(
+      createSvgIcon(doc, kind === 'joint' ? 'joint' : kind === 'camera' ? 'camera' : 'spark', 11)
+    );
     const lbl = doc.createElement('span');
     lbl.className = 'tree-item-name mono';
     lbl.textContent = name;

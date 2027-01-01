@@ -661,6 +661,7 @@ export class RobotCameraPipController {
   private abortController = new AbortController();
   private camView: PipCameraView = 'wrist';
   private colormap: DepthColormap = 'turbo';
+  private lastBadges: PipPolicyBadges | null = null;
   private collapsed = false;
   private docked = false;
   private disposed = false;
@@ -738,6 +739,11 @@ export class RobotCameraPipController {
     this.els.pipWindow.classList.toggle('collapsed', collapsed);
     this.els.collapseBtn.textContent = collapsed ? '▸' : '▾';
     this.els.collapseBtn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+    if (this.lastBadges) {
+      this.els.policyMetricsEl.textContent = collapsed
+        ? this.lastBadges.hzText
+        : `${this.lastBadges.hzText} · ${this.lastBadges.latencyText}`;
+    }
     if (!this.docked) {
       this.clampCurrentPositionToViewport();
     }
@@ -773,8 +779,11 @@ export class RobotCameraPipController {
     if (this.disposed) return;
 
     const badges = formatPipPolicyBadges(input.policyStatus, input.controlState);
+    this.lastBadges = badges;
     this.els.policyNameEl.textContent = badges.policyName;
-    this.els.policyMetricsEl.textContent = `${badges.hzText} · ${badges.latencyText}`;
+    this.els.policyMetricsEl.textContent = this.collapsed
+      ? badges.hzText
+      : `${badges.hzText} · ${badges.latencyText}`;
     this.els.chunkBadgeEl.textContent = badges.chunkText;
     this.els.clockBadgeEl.textContent = badges.clockMode;
     this.els.stateBadgeEl.textContent = badges.stateLabel;

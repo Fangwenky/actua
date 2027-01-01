@@ -3,7 +3,9 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   ActuaApiClient,
   BUILTIN_MODEL_PRESETS,
+  MAX_SCENE_GRAPH_RESPONSE_BYTES,
   deriveHttpBaseFromWsUrl,
+  parseLoadModelResponse,
   validateModelUploadFiles,
 } from '../src/protocol/apiClient';
 import {
@@ -13,6 +15,10 @@ import {
   evaluateSceneGraphFK,
 } from '../src/protocol/sceneGraphFixtures';
 import {
+  MAX_SCENE_BODIES,
+  MAX_SCENE_GEOMS,
+  MAX_SCENE_MESH_TRIANGLES,
+  PoseFrameMsg,
   SceneGeomNode,
   SceneGraphPayload,
   buildResetHomeCmd,
@@ -26,11 +32,25 @@ import {
 } from '../src/protocol/types';
 import { ActuaWsClient, WebSocketLike } from '../src/protocol/wsClient';
 import {
+  mapDragPerturbToWire,
+  mapImpulseToWire,
+} from '../src/ui/controller';
+import {
+  DEFAULT_DRAG_IK_BOUNDS_Z_UP,
+  DragIkController,
+} from '../src/viewport/dragIk';
+import {
   SceneGraphRenderer,
   buildGeomBufferGeometry,
   buildMeshBufferGeometry,
   classifyPbrMaterial,
+  setNormalizedQuatWxyz,
 } from '../src/viewport/sceneGraphRenderer';
+import {
+  buildFadingMetricGridGeometry,
+  computeDragIkLiftHandleTransform,
+  disposeObject3D,
+} from '../src/viewport/threeViewport';
 
 class MockSocket implements WebSocketLike {
   readyState = 0;
@@ -563,5 +583,392 @@ describe('v0.2 WS 0.4.0 & HTTP API Client (SceneGraph Hash Cache, Hot Reload, Pr
     expect(validateModelUploadFiles([{ name: 'evil.exe', size: 100 }]).valid).toBe(false);
     expect(validateModelUploadFiles([{ name: '../secret.xml', size: 100 }]).valid).toBe(false);
     expect(validateModelUploadFiles([{ name: 'huge.glb', size: 20 * 1024 * 1024 }]).valid).toBe(false);
+  });
+});
+
+describe('PR #18 SimQA Review Regressions (P1-1, P1-3, P1-4, P1-5, P2-1, P2-2, P2-4, P2-5)', () => {
+  it('P1-1: buildFadingMetricGridGeometry uses 4-component RGBA vertex colors with alpha fade and preserved Light theme RGB', () => {
+    const lightGeo = buildFadingMetricGridGeometry(true);
+    const colorAttr = lightGeo.getAttribute('color') as THREE.BufferAttribute;
+    const posAttr = lightGeo.getAttribute('position') as THREE.BufferAttribute;
+
+    expect(colorAttr).toBeDefined();
+    expect(colorAttr.itemSize).toBe(4);
+    expect(colorAttr.count).toBe(posAttr.count);
+    expect(colorAttr.count).toBeGreaterThan(100);
+
+    const majorLight = new THREE.Color('#0F172A');
+    const minorLight = new THREE.Color('#334155');
+
+    let sawNearCenter = false;
+    let sawOuterRing = false;
+
+    for (let i = 0; i < posAttr.count; i++) {
+      const x = posAttr.getX(i);
+      const z = posAttr.getZ(i);
+      const r = Math.hypot(x, z);
+      const cr = colorAttr.getX(i);
+      const cg = colorAttr.getY(i);
+      const cb = colorAttr.getZ(i);
+      const ca = colorAttr.getW(i);
+
+      // RGB must stay pure theme color (major or minor), never pre-multiplied down to black
+      const matchesMajor =
+        Math.abs(cr - majorLight.r) < 1e-4 &&
+        Math.abs(cg - majorLight.g) < 1e-4 &&
+        Math.abs(cb - majorLight.b) < 1e-4;
+      const matchesMinor =
+        Math.abs(cr - minorLight.r) < 1e-4 &&
+        Math.abs(cg - minorLight.g) < 1e-4 &&
+        Math.abs(cb - minorLight.b) < 1e-4;
+      expect(matchesMajor || matchesMinor).toBe(true);
+
+      if (r < 0.2) {
+        sawNearCenter = true;
+        expect(ca).toBeGreaterThan(0.03);
+      }
+      if (r >= 3.15) {
+        sawOuterRing = true;
+        expect(ca).toBeLessThan(0.01);
+      }
+    }
+
+    expect(sawNearCenter).toBe(true);
+    expect(sawOuterRing).toBe(true);
+    lightGeo.dispose();
+
+    const darkGeo = buildFadingMetricGridGeometry(false);
+    expect((darkGeo.getAttribute('color') as THREE.BufferAttribute).itemSize).toBe(4);
+    darkGeo.dispose();
+  });
+
+  it('P1-3: SceneGraph Z-up drag_perturb/apply_impulse bypass +0.725m offset, DragIkController supports mujoco_z_up, and lift handle aligns to +Z', () => {
+    // 1. SceneGraph drag_perturb bypasses mapStudioEntityToNative() and liveZOffsetM (+0.725m)
+    const sgDrag = mapDragPerturbToWire({
+      isSceneGraphActive: true,
+      entityId: 'target_block',
+      sceneId: 'scene_c_tabletop_grasp',
+      targetPos: [0.3, 0.45, -0.2],
+      deltaPos: [0.05, 0.12, -0.08],
+      liveZOffsetM: 0.725,
+    });
+    expect(sgDrag.entity).toBe('target_block');
+    expect(sgDrag.target_pos[0]).toBeCloseTo(0.3, 4);
+    expect(sgDrag.target_pos[1]).toBeCloseTo(0.2, 4);
+    expect(sgDrag.target_pos[2]).toBeCloseTo(0.45, 4); // NO +0.725m!
+    expect(sgDrag.delta_pos).toEqual([0.05, 0.08, 0.12]); // pure [dx, -dz, dy]
+
+    // Legacy mode still applies mapStudioEntityToNative & liveZOffsetM
+    const legacyDrag = mapDragPerturbToWire({
+      isSceneGraphActive: false,
+      entityId: 'ceramic_mug',
+      sceneId: 'scene_c_tabletop_grasp',
+      targetPos: [0.3, 0.45, -0.2],
+      deltaPos: [0.05, 0.12, -0.08],
+      liveZOffsetM: 0.725,
+    });
+    expect(legacyDrag.entity).toBe('cup');
+    expect(legacyDrag.target_pos[2]).toBeCloseTo(0.45 + 0.725, 4);
+
+    // SceneGraph impulse preserves raw body name & pure rotation [jx, -jz, jy]
+    const sgImp = mapImpulseToWire({
+      isSceneGraphActive: true,
+      entityId: 'panda_link7',
+      sceneId: 'scene_c_tabletop_grasp',
+      impulseNs: [1.5, 2.0, -0.5],
+    });
+    expect(sgImp.entity).toBe('panda_link7');
+    expect(sgImp.impulse_ns).toEqual([1.5, 0.5, 2.0]);
+
+    // 2. DragIkController in mujoco_z_up mode: Z-up bounds & W/S->X, A/D->Y, Q/E->Z
+    const ik = new DragIkController({
+      coordinateFrame: 'mujoco_z_up',
+      keyboardTranslateStepM: 0.02,
+    });
+    expect(ik.getCoordinateFrame()).toBe('mujoco_z_up');
+    expect(ik.getBounds()).toEqual(DEFAULT_DRAG_IK_BOUNDS_Z_UP);
+
+    ik.activate([0.3, 0.0, 0.5], 0.5);
+    const cmdW = ik.applyKeyboardInput({ key: 'w' });
+    expect(cmdW?.target_pos[0]).toBeCloseTo(0.32, 5);
+    const cmdA = ik.applyKeyboardInput({ key: 'a' });
+    expect(cmdA?.target_pos[1]).toBeCloseTo(0.02, 5);
+    const cmdE = ik.applyKeyboardInput({ key: 'e' });
+    expect(cmdE?.target_pos[2]).toBeCloseTo(0.52, 5);
+    const cmdQ = ik.applyKeyboardInput({ key: 'q' });
+    expect(cmdQ?.target_pos[2]).toBeCloseTo(0.50, 5);
+
+    // Clamps to Z-up vertical ceiling (1.25m) & floor (0.04m)
+    const highCmd = ik.setGizmoTarget([0.1, 0.1, 2.5]);
+    expect(highCmd?.target_pos[2]).toBeCloseTo(1.25, 5);
+    const lowCmd = ik.setGizmoTarget([0.1, 0.1, -0.5]);
+    expect(lowCmd?.target_pos[2]).toBeCloseTo(0.04, 5);
+
+    // 3. dragIkLiftHandle orientation: local +Z (0, 0, 0.095) in MuJoCo Z-up vs +Y in legacy Y-up
+    const zUpTf = computeDragIkLiftHandleTransform(true);
+    expect(zUpTf.position).toEqual([0, 0, 0.095]);
+    expect(zUpTf.rotation[0]).toBeCloseTo(Math.PI / 2, 5);
+    const yUpTf = computeDragIkLiftHandleTransform(false);
+    expect(yUpTf.position).toEqual([0, 0.095, 0]);
+    expect(yUpTf.rotation).toEqual([0, 0, 0]);
+  });
+
+  it('P1-4: disposeObject3D skips shared geometries in skipGeometries while disposing non-shared resources', () => {
+    const group = new THREE.Group();
+    const sharedGeo = new THREE.CircleGeometry(0.014, 18);
+    const ownedGeo = new THREE.BoxGeometry(0.1, 0.1, 0.1);
+    const matA = new THREE.MeshBasicMaterial({ color: 0xff0000 });
+    const matB = new THREE.MeshBasicMaterial({ color: 0x00ff00 });
+
+    const sharedDisposeSpy = vi.spyOn(sharedGeo, 'dispose');
+    const ownedDisposeSpy = vi.spyOn(ownedGeo, 'dispose');
+    const matADisposeSpy = vi.spyOn(matA, 'dispose');
+    const matBDisposeSpy = vi.spyOn(matB, 'dispose');
+
+    group.add(new THREE.Mesh(sharedGeo, matA));
+    group.add(new THREE.Mesh(ownedGeo, matB));
+
+    const skipGeometries: ReadonlySet<THREE.BufferGeometry> = new Set([sharedGeo]);
+    disposeObject3D(group, { skipGeometries });
+
+    expect(sharedDisposeSpy).not.toHaveBeenCalled();
+    expect(ownedDisposeSpy).toHaveBeenCalledTimes(1);
+    expect(matADisposeSpy).toHaveBeenCalledTimes(1);
+    expect(matBDisposeSpy).toHaveBeenCalledTimes(1);
+
+    sharedGeo.dispose();
+  });
+
+  it('P1-5: ActuaApiClient enforces same-origin URLs, rejects traversal/unsafe URLs, enforces 32 MiB cap, and aborts on timeout', async () => {
+    const api = new ActuaApiClient({
+      baseUrl: 'http://127.0.0.1:7310',
+      fetchFn: async () => new Response('{}', { status: 200 }),
+    });
+
+    // Cross-origin absolute URL rejected
+    await expect(
+      api.fetchSceneGraph('https://evil.example.com/api/scene-graph')
+    ).rejects.toThrow(/Cross-origin/i);
+    await expect(
+      api.fetchSceneGraph('http://127.0.0.1:9999/api/scene-graph')
+    ).rejects.toThrow(/Cross-origin/i);
+
+    // Traversal, protocol-relative, backslash, and dangerous scheme rejected
+    await expect(api.fetchSceneGraph('/api/../etc/passwd')).rejects.toThrow();
+    await expect(api.fetchSceneGraph('//evil.example.com/api/scene-graph')).rejects.toThrow();
+    await expect(api.fetchSceneGraph('/api\\scene-graph')).rejects.toThrow();
+    await expect(api.fetchSceneGraph('file:///etc/passwd')).rejects.toThrow();
+
+    // parseLoadModelResponse rejects unsafe/cross-origin scene_graph_url
+    expect(
+      parseLoadModelResponse({
+        ok: true,
+        scene_graph_url: 'https://evil.example.com/steal',
+      }).ok
+    ).toBe(false);
+    expect(
+      parseLoadModelResponse({
+        ok: true,
+        scene_graph_url: '/api/../secret',
+      }).ok
+    ).toBe(false);
+    expect(
+      parseLoadModelResponse({
+        ok: true,
+        scene_graph_url: '/api/scene-graph?v=2',
+      })
+    ).toMatchObject({ ok: true, scene_graph_url: '/api/scene-graph?v=2' });
+
+    // Content-Length > 32 MiB rejected
+    const hugeHeaderApi = new ActuaApiClient({
+      baseUrl: 'http://127.0.0.1:7310',
+      fetchFn: async () =>
+        new Response('{}', {
+          status: 200,
+          headers: { 'content-length': String(MAX_SCENE_GRAPH_RESPONSE_BYTES + 1) },
+        }),
+    });
+    await expect(hugeHeaderApi.fetchSceneGraph('/api/scene-graph')).rejects.toThrow(/32 MiB/i);
+
+    // Actual body size > 32 MiB without Content-Length rejected
+    const hugeBodyApi = new ActuaApiClient({
+      baseUrl: 'http://127.0.0.1:7310',
+      fetchFn: async () =>
+        ({
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          text: async () => 'x'.repeat(MAX_SCENE_GRAPH_RESPONSE_BYTES + 64),
+        }) as unknown as Response,
+    });
+    await expect(hugeBodyApi.fetchSceneGraph('/api/scene-graph')).rejects.toThrow(/32 MiB/i);
+
+    // Request timeout aborts cleanly
+    const hangingApi = new ActuaApiClient({
+      baseUrl: 'http://127.0.0.1:7310',
+      fetchFn: (_url, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(init.signal?.reason ?? new Error('aborted'));
+          });
+        }),
+    });
+    await expect(hangingApi.fetchSceneGraph('/api/scene-graph', null, undefined, 25)).rejects.toThrow(
+      /timed out/i
+    );
+  });
+
+  it('P2-1: validateSceneGraphPayload enforces MAX_SCENE_BODIES, MAX_SCENE_GEOMS, and MAX_SCENE_MESH_TRIANGLES ceilings', () => {
+    const base = buildFrankaPandaSceneGraph();
+
+    // Body ID >= MAX_SCENE_BODIES rejected
+    const badBodyId: SceneGraphPayload = {
+      ...base,
+      bodies: [
+        ...base.bodies,
+        {
+          body_id: MAX_SCENE_BODIES,
+          parent_id: 0,
+          name: 'overflow_body',
+          mass_kg: 1,
+          is_dynamic: true,
+          is_robot_link: false,
+          initial_pos: [0, 0, 0],
+          initial_quat_wxyz: [1, 0, 0, 0],
+        },
+      ],
+    };
+    expect(validateSceneGraphPayload(badBodyId)).toBeNull();
+
+    // Excessive bodies array length (> MAX_SCENE_BODIES) rejected
+    const tooManyBodies: SceneGraphPayload = {
+      ...base,
+      bodies: Array.from({ length: MAX_SCENE_BODIES + 1 }, (_, i) => ({
+        body_id: i % MAX_SCENE_BODIES,
+        parent_id: 0,
+        name: `b_${i}`,
+        mass_kg: 0,
+        is_dynamic: false,
+        is_robot_link: false,
+        initial_pos: [0, 0, 0] as [number, number, number],
+        initial_quat_wxyz: [1, 0, 0, 0] as [number, number, number, number],
+      })),
+    };
+    expect(validateSceneGraphPayload(tooManyBodies)).toBeNull();
+
+    // Excessive geoms array length (> MAX_SCENE_GEOMS) rejected
+    const sampleGeom = base.geoms[0]!;
+    const tooManyGeoms: SceneGraphPayload = {
+      ...base,
+      geoms: new Array<SceneGeomNode>(MAX_SCENE_GEOMS + 1).fill(sampleGeom),
+    };
+    expect(validateSceneGraphPayload(tooManyGeoms)).toBeNull();
+
+    // Excessive mesh triangle count (> MAX_SCENE_MESH_TRIANGLES) rejected
+    const hugeTriMesh: SceneGraphPayload = {
+      ...base,
+      meshes: [
+        {
+          mesh_id: 0,
+          name: 'huge_mesh',
+          sha256: 'deadbeef12345678',
+          vertex_count: 1000,
+          triangle_count: MAX_SCENE_MESH_TRIANGLES + 1,
+          positions_f32_b64: '',
+          normals_f32_b64: '',
+          indices_u32_b64: '',
+        },
+      ],
+    };
+    expect(validateSceneGraphPayload(hugeTriMesh)).toBeNull();
+  });
+
+  it('P2-2: SceneGraphRenderer normalizes quaternions and guards zero-norm [0,0,0,0] quaternions to identity without NaN', () => {
+    const q = new THREE.Quaternion();
+    setNormalizedQuatWxyz(q, 0, 0, 0, 0);
+    expect([q.x, q.y, q.z, q.w]).toEqual([0, 0, 0, 1]);
+
+    setNormalizedQuatWxyz(q, 1e-12, 0, 0, 0);
+    expect([q.x, q.y, q.z, q.w]).toEqual([0, 0, 0, 1]);
+
+    setNormalizedQuatWxyz(q, 2, 0, 0, 2);
+    expect(q.length()).toBeCloseTo(1, 5);
+    expect(q.w).toBeCloseTo(Math.SQRT1_2, 5);
+    expect(q.z).toBeCloseTo(Math.SQRT1_2, 5);
+
+    const renderer = new SceneGraphRenderer();
+    const graph = buildIso9409FlangeSceneGraph();
+    // Inject degenerate zero quaternion into a body & geom
+    const mutated: SceneGraphPayload = {
+      ...graph,
+      bodies: graph.bodies.map((b, idx) =>
+        idx === 1 ? { ...b, initial_quat_wxyz: [0, 0, 0, 0] } : b
+      ),
+      geoms: graph.geoms.map((g, idx) =>
+        idx === 0 ? { ...g, local_quat_wxyz: [0, 0, 0, 0] } : g
+      ),
+    };
+    renderer.loadSceneGraph(mutated);
+    const body1 = renderer.getBodyGroup(1)!;
+    expect([body1.quaternion.x, body1.quaternion.y, body1.quaternion.z, body1.quaternion.w]).toEqual([
+      0, 0, 0, 1,
+    ]);
+
+    // applyBodyPosesF32 with zero quaternion & non-unit quaternion
+    const poses = new Float32Array(mutated.bodies.length * 7);
+    poses.set([0.1, 0.2, 0.3, 0, 0, 0, 0], 7); // body 1 degenerate zero quat
+    renderer.applyBodyPosesF32(poses);
+    expect(Number.isFinite(body1.quaternion.w)).toBe(true);
+    expect([body1.quaternion.x, body1.quaternion.y, body1.quaternion.z, body1.quaternion.w]).toEqual([
+      0, 0, 0, 1,
+    ]);
+    renderer.dispose();
+  });
+
+  it('P2-4: decodeServerMessage caches decoded_body_poses & decoded_joint_qpos directly on pose_frame to avoid duplicate 60Hz decoding', () => {
+    const posesArr = [0, 0, 0, 1, 0, 0, 0, 0.25, -0.1, 0.5, 1, 0, 0, 0];
+    const qposArr = [0.1, -0.4, 0.25];
+    const raw = JSON.stringify({
+      type: 'pose_frame',
+      sim_step: 42,
+      sim_time_ns: 84_000_000,
+      branch_id: 'main',
+      authority: 'native',
+      platform_tag: 'linux-x86_64-mj4.2.0',
+      control_state: 'POLICY_AUTONOMOUS',
+      bodies: [],
+      contacts: [],
+      telemetry: {
+        contact_force_n: 0,
+        speed_mps: 0,
+        mechanical_energy_j: 0,
+        kinetic_energy_j: 0,
+        potential_energy_j: 0,
+        stability_margin_pct: 100,
+        tilt_deg: 0,
+        grasp_progress_pct: 0,
+        slip_detected: false,
+      },
+      body_poses_f32_b64: encodeFloat32ArrayBase64(posesArr),
+      joint_qpos_f32_b64: encodeFloat32ArrayBase64(qposArr),
+    });
+
+    const decoded = decodeServerMessage(raw) as PoseFrameMsg | null;
+    expect(decoded).not.toBeNull();
+    expect(decoded?.decoded_body_poses).toBeInstanceOf(Float32Array);
+    expect(decoded?.decoded_body_poses?.length).toBe(14);
+    expect(decoded?.decoded_body_poses?.[7]).toBeCloseTo(0.25, 5);
+    expect(decoded?.decoded_joint_qpos).toBeInstanceOf(Float32Array);
+    expect(decoded?.decoded_joint_qpos?.length).toBe(3);
+    expect(decoded?.decoded_joint_qpos?.[1]).toBeCloseTo(-0.4, 5);
+  });
+
+  it('P2-5: validateModelUploadFiles rejects embedded slashes, backslashes, and ASCII control characters in filenames', () => {
+    expect(validateModelUploadFiles([{ name: 'nested/panda.xml', size: 100 }]).valid).toBe(false);
+    expect(validateModelUploadFiles([{ name: 'nested\\panda.xml', size: 100 }]).valid).toBe(false);
+    expect(validateModelUploadFiles([{ name: 'panda\x00.xml', size: 100 }]).valid).toBe(false);
+    expect(validateModelUploadFiles([{ name: 'panda\n.xml', size: 100 }]).valid).toBe(false);
+    expect(validateModelUploadFiles([{ name: 'panda\x7f.xml', size: 100 }]).valid).toBe(false);
+    expect(validateModelUploadFiles([{ name: 'clean_panda_v2.xml', size: 512 }]).valid).toBe(true);
   });
 });
