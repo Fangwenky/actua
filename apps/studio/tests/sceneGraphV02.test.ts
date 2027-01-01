@@ -4,6 +4,7 @@ import {
   ActuaApiClient,
   BUILTIN_MODEL_PRESETS,
   MAX_SCENE_GRAPH_RESPONSE_BYTES,
+  MAX_UPLOAD_TOTAL_BYTES,
   deriveHttpBaseFromWsUrl,
   parseLoadModelResponse,
   validateModelUploadFiles,
@@ -48,7 +49,9 @@ import {
 } from '../src/viewport/sceneGraphRenderer';
 import {
   buildFadingMetricGridGeometry,
+  computeAdaptiveAxisLength,
   computeDragIkLiftHandleTransform,
+  computeSceneGraphRenderSig,
   disposeObject3D,
 } from '../src/viewport/threeViewport';
 import { generateStandaloneHtmlSnapshot } from '../src/viewer/exporter';
@@ -1108,5 +1111,99 @@ describe('PR #18 SimQA Review Regressions (P1-1, P1-3, P1-4, P1-5, P2-1, P2-2, P
     expect(html).toContain('"sceneGraph"');
     // Live world pose Z=0.5 should appear directly (not accumulated by offline parent-relative FK)
     expect(html).toContain('0.5');
+    // P1-1: Standalone HTML viewer uses crisp inline <svg> play/pause icon (zero missing-glyph Unicode ⏸/▶)
+    expect(html).toContain('<button id="bPlay"');
+    expect(html).toContain('<svg');
+    expect(html).not.toContain('\u23F8');
+    expect(html).not.toContain('\u25B6');
+  });
+
+  it('PR #21 SimQA Regressions (P1-2 dirty-frame sig, P2-2 adaptive axis length, P2-4 32 MiB upload ceiling)', () => {
+    // P1-2: SceneGraph render deduplication signature must invalidate on selectedIkTarget & eeQuatOverride changes
+    const baseSig = computeSceneGraphRenderSig({
+      takeoverActive: true,
+      isReadOnly: false,
+      eePosOverride: [0.3, 0.0, 0.5],
+      eeQuatOverride: [0, 0, 0, 1],
+      selectedIkTarget: 'arm.ee',
+      step: 10,
+      contactCount: 2,
+      forces: true,
+      com: false,
+    });
+    const changedTargetSig = computeSceneGraphRenderSig({
+      takeoverActive: true,
+      isReadOnly: false,
+      eePosOverride: [0.3, 0.0, 0.5],
+      eeQuatOverride: [0, 0, 0, 1],
+      selectedIkTarget: 'arm.hand',
+      step: 10,
+      contactCount: 2,
+      forces: true,
+      com: false,
+    });
+    const changedQuatSig = computeSceneGraphRenderSig({
+      takeoverActive: true,
+      isReadOnly: false,
+      eePosOverride: [0.3, 0.0, 0.5],
+      eeQuatOverride: [0, 0.7071, 0, 0.7071],
+      selectedIkTarget: 'arm.ee',
+      step: 10,
+      contactCount: 2,
+      forces: true,
+      com: false,
+    });
+    expect(changedTargetSig).not.toBe(baseSig);
+    expect(changedQuatSig).not.toBe(baseSig);
+
+    // P2-2: Adaptive world reference axis length stays compact on small models and clamped to [0.12m, 0.32m]
+    expect(computeAdaptiveAxisLength(0.22)).toBe(0.12);
+    expect(computeAdaptiveAxisLength(0.5)).toBeCloseTo(0.225, 3);
+    expect(computeAdaptiveAxisLength(2.0)).toBe(0.32);
+
+    // P2-4: Total model upload ceiling strictly aligns with actua-server 32 MiB limit
+    expect(MAX_UPLOAD_TOTAL_BYTES).toBe(32 * 1024 * 1024);
+    const over32 = validateModelUploadFiles([
+      { name: 'robot.urdf', size: 12 * 1024 * 1024 },
+      { name: 'mesh_a.stl', size: 12 * 1024 * 1024 },
+      { name: 'mesh_b.stl', size: 12 * 1024 * 1024 },
+    ]);
+    expect(over32.valid).toBe(false);
+    expect(over32.error).toContain('32 MiB');
+  });
+
+  it('PR #21 SimQA Regressions (P1-2 pause-mode markDirty paths & P1-3 diff-json wrap / PiP native dedup CSS)', async () => {
+    const fsModName = 'node:fs';
+    const fsMod = (await import(/* @vite-ignore */ fsModName)) as {
+      readFileSync: (path: URL, encoding: string) => string;
+    };
+    const viewportSrc = fsMod.readFileSync(
+      new URL('../src/viewport/threeViewport.ts', import.meta.url),
+      'utf-8'
+    );
+    const controllerSrc = fsMod.readFileSync(
+      new URL('../src/ui/controller.ts', import.meta.url),
+      'utf-8'
+    );
+    const studioCss = fsMod.readFileSync(
+      new URL('../src/styles/studio.css', import.meta.url),
+      'utf-8'
+    );
+
+    // P1-2: All 5 pause-mode dirty-frame paths + setHoveredBody wired
+    expect(viewportSrc).toContain('this.sceneGraphRenderer.setHoveredBody(picked?.bodyId ?? null);');
+    expect(viewportSrc).toMatch(/private disposePulseRing\(\): void \{[\s\S]*?this\.markDirty\(false\);/);
+    expect(viewportSrc).toMatch(/private clearInteractionGizmo\(\): void \{[\s\S]*?this\.markDirty\(false\);/);
+    expect(viewportSrc).toMatch(/if \(this\.cameraAnim && this\.controls\) \{[\s\S]*?this\.markDirty\(false\);/);
+    expect(controllerSrc).toMatch(/onSelectEntity:\s*\(entityId\)\s*=>\s*\{[\s\S]*?this\.viewport\.markDirty\(false\);/);
+
+    // P2-1: Local upload falls back to '/api/scene-graph' symmetrically with preset switching
+    expect(controllerSrc).toContain(
+      "await this.fetchAndApplySceneGraph(res.scene_graph_url ?? '/api/scene-graph', res.scene_graph_hash);"
+    );
+
+    // P1-3: Diff JSON wraps cleanly without right-edge clipping, and expanded Studio PiP deduplicates long native chip
+    expect(studioCss).toMatch(/\.diff-json[\s\S]*?overflow-wrap:\s*anywhere;[\s\S]*?word-break:\s*break-word;/);
+    expect(studioCss).toMatch(/\.pip-chip\.provenance\.native\s*\{[^}]*display:\s*none;/);
   });
 });

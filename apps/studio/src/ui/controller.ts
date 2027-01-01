@@ -1025,6 +1025,7 @@ export class StudioController {
     this.viewport = new ThreeViewport(host, impulseHud, {
       onSelectEntity: (entityId) => {
         this.selectedEntityId = entityId;
+        this.viewport.markDirty(false);
         this.renderSceneTree();
         this.updateProbeHint();
       },
@@ -1351,9 +1352,7 @@ export class StudioController {
         this.showToast(`Model load failed: ${res.error ?? 'unknown error'}`, '--sem-alert');
         return;
       }
-      if (res.scene_graph_url) {
-        await this.fetchAndApplySceneGraph(res.scene_graph_url, res.scene_graph_hash);
-      }
+      await this.fetchAndApplySceneGraph(res.scene_graph_url ?? '/api/scene-graph', res.scene_graph_hash);
       this.showToast(`Compiled & loaded ${files[0]!.name}`, '--sem-policy-ok');
       return;
     }

@@ -115,7 +115,7 @@ All measurements below are real, reproducible results from Actua v0.2 verificati
 
 | Benchmark / Gate | Measured Result | Acceptance Gate |
 | :--- | :--- | :--- |
-| **Automated Test Suites** | **`134`** Rust workspace tests (`29` suites) · **`95`** Studio Vitest tests (`10` suites) · **`25`** `actua-py` pytest tests + **Live Headless Chromium Playwright E2E** | 100% green across Linux / macOS / Windows |
+| **Automated Test Suites** | **`139`** Rust workspace tests (`29` suites) · **`97`** Studio Vitest tests (`10` suites) · **`25`** `actua-py` pytest tests + **Live Headless Chromium Playwright E2E** | 100% green across Linux / macOS / Windows |
 | **MCP `tools/list` Schema Budget** (strict `5` primitives: `define`, `simulate`, `observe`, `intervene`, `export`) | **`710 / 1,000`** `o200k_base` tokens | `< 1,000` tokens |
 | **`observe(detail="summary", measure=true)` Precision Assembly Digest** | **`223`** `o200k_base` tokens | `150–350` tokens |
 | **`intervene(action="poll_human")` Human Diff** | **`195 / 300`** `o200k_base` tokens (live empty poll `22` tokens) | `< 300` tokens |

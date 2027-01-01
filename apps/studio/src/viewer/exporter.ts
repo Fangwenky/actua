@@ -224,7 +224,7 @@ export function generateStandaloneHtmlSnapshot(payload: StandaloneExportPayload)
     <span class="mono" style="font-size:11px;" id="clk">00:00.000</span>
   </div>
   <div class="row">
-    <button id="bPlay">⏸</button>
+    <button id="bPlay" aria-label="Pause" style="display:inline-flex;align-items:center;justify-content:center;width:28px;padding:4px 0;"><svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><rect x="3" y="2.5" width="3.5" height="11" rx="0.8"/><rect x="9.5" y="2.5" width="3.5" height="11" rx="0.8"/></svg></button>
     <div class="track" id="trk"><div class="fill" id="fil"></div></div>
   </div>
 </div>
@@ -297,7 +297,8 @@ canvas.addEventListener('pointerdown',e=>{drag={x:e.clientX,y:e.clientY};});
 addEventListener('pointermove',e=>{if(!drag)return;yaw-=(e.clientX-drag.x)*0.008;pitch=Math.max(0.1,Math.min(1.4,pitch+(e.clientY-drag.y)*0.007));drag={x:e.clientX,y:e.clientY};});
 addEventListener('pointerup',()=>{drag=null;});
 canvas.addEventListener('wheel',e=>{dist=Math.max(1.0,Math.min(5.0,dist+e.deltaY*0.002));});
-if(elPlay)elPlay.onclick=()=>{playing=!playing;elPlay.textContent=playing?'⏸':'▶';render();};
+function setPlayIcon(isPlaying){if(!elPlay)return;elPlay.textContent='';elPlay.setAttribute('aria-label',isPlaying?'Pause':'Play');const ns='http://www.w3.org/2000/svg';const svg=document.createElementNS(ns,'svg');svg.setAttribute('width','12');svg.setAttribute('height','12');svg.setAttribute('viewBox','0 0 16 16');svg.setAttribute('fill','currentColor');svg.setAttribute('aria-hidden','true');if(isPlaying){for(const x of ['3','9.5']){const r=document.createElementNS(ns,'rect');r.setAttribute('x',x);r.setAttribute('y','2.5');r.setAttribute('width','3.5');r.setAttribute('height','11');r.setAttribute('rx','0.8');svg.appendChild(r);}}else{const p=document.createElementNS(ns,'path');p.setAttribute('d','M4 2.8v10.4L13.2 8 4 2.8z');svg.appendChild(p);}elPlay.appendChild(svg);}
+if(elPlay)elPlay.onclick=()=>{playing=!playing;setPlayIcon(playing);render();};
 if(elMain)elMain.onclick=()=>{useMain=true;elMain.classList.add('active');if(elBranch)elBranch.classList.remove('active');render();};
 if(elBranch)elBranch.onclick=()=>{useMain=false;elBranch.classList.add('active');if(elMain)elMain.classList.remove('active');render();};
 if(elGhost)elGhost.onclick=()=>{ghost=!ghost;elGhost.classList.toggle('active',ghost);render();};

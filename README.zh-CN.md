@@ -115,7 +115,7 @@ flowchart LR
 
 | 基准项 / 验收门禁 | 实测结果 | 验收标准 |
 | :--- | :--- | :--- |
-| **自动化测试规模** | **`134`** 项 Rust 工作区测试（`29` 套件）· **`95`** 项 Studio Vitest 单测（`10` 套件）· **`25`** 项 `actua-py` pytest 测试 + **全真 Headless Chromium Playwright E2E** | Linux / macOS / Windows 100% 绿灯 |
+| **自动化测试规模** | **`139`** 项 Rust 工作区测试（`29` 套件）· **`97`** 项 Studio Vitest 单测（`10` 套件）· **`25`** 项 `actua-py` pytest 测试 + **全真 Headless Chromium Playwright E2E** | Linux / macOS / Windows 100% 绿灯 |
 | **MCP `tools/list` Schema 预算**（严格 `5` 原语：`define`、`simulate`、`observe`、`intervene`、`export`） | **`710 / 1,000`** `o200k_base` tokens | `< 1,000` tokens |
 | **`observe(detail="summary", measure=true)` 精准装配摘要** | **`223`** `o200k_base` tokens | `150–350` tokens |
 | **`intervene(action="poll_human")` 人工操作 Diff** | **`195 / 300`** `o200k_base` tokens（无新增干预实测 `22` tokens） | `< 300` tokens |

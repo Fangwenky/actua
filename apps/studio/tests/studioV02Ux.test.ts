@@ -317,10 +317,10 @@ describe('v0.2 Real Recursive SceneTreePanel (Search Filter, Focus, Visibility, 
 });
 
 describe('v0.2 Anti-Occlusion PiP Capsule/Dock, 68x68 XYZ Compass, Compact Provenance & Exporter', () => {
-  it('supports default-collapsed 220x30px PiP capsule, 236x166px expanded, and right-rail docking', () => {
+  it('supports default-collapsed 220x30px PiP capsule, 268x166px expanded, and right-rail docking', () => {
     expect(PIP_CAPSULE_WIDTH_PX).toBe(220);
     expect(PIP_CAPSULE_HEIGHT_PX).toBe(30);
-    expect(PIP_EXPANDED_WIDTH_PX).toBe(236);
+    expect(PIP_EXPANDED_WIDTH_PX).toBe(268);
     expect(PIP_EXPANDED_HEIGHT_PX).toBe(166);
 
     const doc = new MockDoc();

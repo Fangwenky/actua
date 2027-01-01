@@ -1046,7 +1046,7 @@ input[type="range"].actua-slider::-webkit-slider-thumb {
   left: 12px;
   bottom: 12px;
   right: auto;
-  width: 236px;
+  width: 268px;
   border-radius: 8px;
   overflow: hidden;
   z-index: 20;
@@ -1118,6 +1118,10 @@ input[type="range"].actua-slider::-webkit-slider-thumb {
 
 .pip-window.collapsed .pip-policy-name {
   max-width: 104px;
+}
+
+.pip-window:not(.collapsed) .pip-policy-name {
+  display: none;
 }
 
 .pip-status-dot {
@@ -1303,6 +1307,12 @@ input[type="range"].actua-slider::-webkit-slider-thumb {
 .pip-chip.provenance.native {
   color: var(--sem-policy-ok);
   background: var(--sem-policy-ok-bg);
+  /* Deduplicate redundant long platform tag in expanded Studio PiP since Topbar already displays Native · MJ 4.2 (SimDesigner §3.2) */
+  display: none;
+}
+
+[data-view="export"] .pip-chip.provenance.native {
+  display: inline-flex;
 }
 
 .pip-chip.state {
@@ -1939,10 +1949,17 @@ input[type="range"].actua-slider::-webkit-slider-thumb {
   margin-top: 1px;
 }
 
-.diff-summary {
+.diff-summary,
+.diff-cause,
+.diff-json,
+.diff-card pre {
   font-size: 10.5px;
   color: var(--text-secondary);
   line-height: 1.35;
+  max-width: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .diff-actions {

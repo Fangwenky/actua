@@ -662,16 +662,23 @@ async function main() {
     );
     assert(await page.locator('#takeoverBanner').isVisible(), 'Pressed T -> entered HUMAN_TAKEOVER with 2px cyan border & banner');
 
-    // Drive real 6-DoF Drag-IK via keyboard (D, E, Space)
+    // Drive real 6-DoF Drag-IK via keyboard (each drag_ik_target safely clamps to 5mm/msg -> 19 presses moves >= 3cm!)
     const beforeIkShot = await page.locator('#viewportCanvasHost canvas').screenshot();
-    await page.keyboard.press('KeyD');
-    await page.waitForTimeout(160);
-    await page.keyboard.press('KeyD');
-    await page.waitForTimeout(160);
-    await page.keyboard.press('KeyE');
-    await page.waitForTimeout(160);
-    await page.keyboard.press('Space');
-    await page.waitForTimeout(900);
+    const ikKeys = [
+      'KeyQ', 'KeyQ', 'KeyQ', 'KeyQ', 'KeyQ', 'KeyQ', 'KeyQ', 'KeyQ', 'KeyQ', 'KeyQ',
+      'KeyW', 'KeyW', 'KeyW', 'KeyW', 'KeyD', 'KeyD', 'KeyD', 'KeyD', 'Space',
+    ];
+    for (const key of ikKeys) {
+      await page.keyboard.press(key);
+      await page.waitForTimeout(105);
+      await page.evaluate(() => document.querySelector('#btnStepFwd')?.click());
+      await page.waitForTimeout(85);
+    }
+    for (let s = 0; s < 12; s++) {
+      await page.evaluate(() => document.querySelector('#btnStepFwd')?.click());
+      await page.waitForTimeout(75);
+    }
+    await page.waitForTimeout(300);
 
     const ikHint = (await page.locator('#takeoverIkHint').textContent())?.trim();
     const afterIkShot = await page.locator('#viewportCanvasHost canvas').screenshot();
@@ -681,12 +688,23 @@ async function main() {
       `6-DoF Drag-IK drove live Franka Panda IK ("${ikHint}", diff=${ikDiffPct.toFixed(2)}%)`
     );
 
-    // Switch right rail to Events & Diff tab, click Send Diff to Agent -> live HumanDiffReady
+    // Complete handoff so actua-server records a real non-zero human_takeover causal diff, then poll Send Diff to Agent
+    await page.locator('#btnHandBack').click();
+    await page.waitForTimeout(550);
+    await page.evaluate(() => {
+      const btn = document.querySelector('#btnPlayPause');
+      if (btn && btn.querySelector('svg') && btn.innerHTML.includes('rect')) {
+        btn.click();
+      }
+    });
+    await page.waitForTimeout(250);
+
+    // Switch right rail to Events & Diff tab, click Send Diff to Agent -> live HumanDiffReady with non-zero ee_displacement_m
     await page.locator('[data-right-tab="events"]').click();
     await page.waitForTimeout(300);
     assert(
       await page.locator('[data-testid="intervention-diff-card"]').isVisible(),
-      'Events & Diff tab displays Intervention Diff card during HUMAN_TAKEOVER'
+      'Events & Diff tab displays Intervention Diff card'
     );
     await page.locator('[data-testid="btn-send-diff"]').click();
     await page.waitForFunction(
@@ -696,27 +714,44 @@ async function main() {
     );
     const diffHeader = (await page.locator('[data-testid="diff-header-label"]').textContent())?.trim();
     const diffOutcome = (await page.locator('[data-testid="diff-outcome-label"]').textContent())?.trim();
+    const diffSummaryText = (await page.locator('[data-testid="diff-summary-text"]').textContent())?.trim() ?? '';
+    const diffCardText = (await page.locator('[data-testid="intervention-diff-card"]').textContent()) ?? '';
+    const dispMatch = diffSummaryText.match(/"ee_displacement_m"\s*:\s*\[\s*([-\d.]+)\s*,\s*([-\d.]+)\s*,\s*([-\d.]+)\s*\]/);
+    const eeDispNorm = dispMatch
+      ? Math.hypot(Number(dispMatch[1]), Number(dispMatch[2]), Number(dispMatch[3]))
+      : 0;
     assert(
-      Boolean(diffHeader?.includes('Live WS')),
-      `Received real actua-server HumanDiffReady ("${diffHeader}", "${diffOutcome}")`
+      Boolean(diffHeader?.includes('Live WS')) && eeDispNorm >= 0.03,
+      `Received real non-zero actua-server HumanDiffReady ("${diffHeader}", "${diffOutcome}", |ee_disp|=${eeDispNorm.toFixed(3)}m >= 0.03m, summary=${diffCardText.slice(0, 80)})`
     );
 
     if (opts.captureShowcase) {
+      // Re-engage HUMAN_TAKEOVER so showcase displays 2px cyan frame + IK gizmo + Wrist PiP + non-zero Live WS Diff, and wait for toast fadeout
+      await page.locator('[data-pip-cam="wrist"]').click();
+      await page.locator('#viewportCanvasHost').click({ position: { x: 100, y: 120 } });
+      await page.keyboard.press('t');
+      await page.waitForFunction(
+        () => document.querySelector('#viewportWrap')?.getAttribute('data-control-state') === 'HUMAN_TAKEOVER',
+        null,
+        { polling: 200, timeout: 15000 }
+      );
+      await page.waitForTimeout(3300);
+      await page.waitForFunction(
+        () => !document.querySelector('#toast')?.classList.contains('show'),
+        null,
+        { polling: 200, timeout: 5000 }
+      ).catch(() => {});
+      await page.waitForTimeout(250);
       await page.screenshot({ path: path.join(opts.showcaseDir, 'studio_takeover_ik.png') });
       console.log('  [SHOT] Saved studio_takeover_ik.png');
+      await page.locator('#btnHandBack').click();
+      await page.waitForTimeout(500);
+      await page.evaluate(() => {
+        const btn = document.querySelector('#btnPlayPause');
+        if (btn && btn.querySelector('svg') && btn.innerHTML.includes('rect')) btn.click();
+      });
     }
 
-    // Smooth Hand Back via button
-    await page.locator('#btnHandBack').click();
-    await page.waitForTimeout(600);
-    // Pause playback after handback so SwiftShader stays responsive during preset hot-swaps
-    await page.evaluate(() => {
-      const btn = document.querySelector('#btnPlayPause');
-      if (btn && btn.querySelector('svg') && btn.innerHTML.includes('rect')) {
-        btn.click();
-      }
-    });
-    await page.waitForTimeout(300);
     const postHandoffState = await page.locator('#viewportWrap').getAttribute('data-control-state');
     assert(
       postHandoffState === 'POLICY_AUTONOMOUS' ||

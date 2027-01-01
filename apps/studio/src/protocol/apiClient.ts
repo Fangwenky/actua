@@ -44,7 +44,7 @@ export const ALLOWED_MODEL_EXTENSIONS = new Set<string>([
 ]);
 
 export const MAX_UPLOAD_FILE_BYTES = 16 * 1024 * 1024; // 16 MiB per file
-export const MAX_UPLOAD_TOTAL_BYTES = 64 * 1024 * 1024; // 64 MiB total
+export const MAX_UPLOAD_TOTAL_BYTES = 32 * 1024 * 1024; // 32 MiB total (matches actua-server decode ceiling)
 export const MAX_SCENE_GRAPH_RESPONSE_BYTES = 32 * 1024 * 1024; // 32 MiB HTTP response ceiling
 export const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
 
@@ -180,7 +180,7 @@ export function validateModelUploadFiles(
     if (totalBytes > MAX_UPLOAD_TOTAL_BYTES) {
       return {
         valid: false,
-        error: 'Total upload size exceeds 64 MiB limit.',
+        error: 'Total upload size exceeds 32 MiB limit.',
         totalBytes,
       };
     }
