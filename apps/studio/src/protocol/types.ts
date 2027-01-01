@@ -7,22 +7,32 @@
  * - docs/design/actua-ui-ux-spec.md (Semantic actors, TimelineDAG, Diff cards, Mode C PiP, Drag-IK & Export)
  */
 
-export const STUDIO_PROTOCOL_VERSION = '0.3.0';
+export const STUDIO_PROTOCOL_VERSION = '0.4.0';
 export const DEFAULT_HANDOFF_BLEND_MS = 200;
 export const MIN_HANDOFF_BLEND_MS = 100;
 export const MAX_HANDOFF_BLEND_MS = 500;
 
 export const MAX_CAMERA_PIP_DIMENSION = 4096;
 export const MAX_CAMERA_PIP_B64_LENGTH = 4 * 1024 * 1024; // ~3 MiB decoded ceiling
+export const MAX_SCENE_GRAPH_MESH_BYTES = 32 * 1024 * 1024; // 32 MiB ceiling
+export const MAX_SCENE_GRAPH_MESH_VERTICES = 250_000;
+export const MAX_SCENE_MESH_TRIANGLES = 500_000;
+export const MAX_SCENE_BODIES = 2048;
+export const MAX_SCENE_GEOMS = 8192;
+export const MAX_POSE_F32_B64_LENGTH = 2 * 1024 * 1024;
 export const MAX_JOINT_TELEMETRY_COUNT = 128;
+export const MAX_JOINT_TARGET_COUNT = 128;
 export const MAX_HUMAN_DIFF_METRIC_KEYS = 32;
 export const MAX_HUMAN_DIFF_SUMMARY_LEN = 2048;
 export const MAX_EXPORT_PATH_LEN = 1024;
 export const MAX_DRAG_IK_LINEAR_VEL_M_S = 5.0;
 
 export type Vec3 = [number, number, number];
-/** Unit quaternion [x, y, z, w] */
+/** Unit quaternion [x, y, z, w] (Three.js / legacy wire order) */
 export type Quat = [number, number, number, number];
+/** MuJoCo native quaternion [w, x, y, z] */
+export type QuatWxyz = [number, number, number, number];
+export type Rgba = [number, number, number, number];
 
 export type StudioMode = 'A' | 'B' | 'C';
 export type SceneId = 'scene_a_inclined_plane' | 'scene_b_bracket_drop' | 'scene_c_tabletop_grasp';
@@ -219,6 +229,17 @@ export interface SessionHelloMsg {
   duration_s: number;
   control_state: ControlState;
   active_branch_id: string;
+  /** WS 0.4.0 optional scene graph handshake fields */
+  scene_graph_url?: string;
+  scene_graph_hash?: string;
+  coordinate_frame?: 'mujoco_z_up';
+  dof_count?: number;
+}
+
+export interface SitePoseCompact {
+  name: string;
+  pos: Vec3;
+  quat_wxyz: QuatWxyz;
 }
 
 export interface PoseFrameMsg {
@@ -233,6 +254,14 @@ export interface PoseFrameMsg {
   contacts: ContactForceSample[];
   telemetry: TelemetrySnapshot;
   goals?: Record<string, GoalStatus>;
+  /** WS 0.4.0 compact scene-graph synchronization fields */
+  scene_graph_hash?: string;
+  body_poses_f32_b64?: string;
+  joint_qpos_f32_b64?: string;
+  ee_sites?: SitePoseCompact[];
+  /** Cached decoded buffers populated once in decodeServerMessage() to avoid duplicate 60Hz base64 decode */
+  decoded_body_poses?: Float32Array;
+  decoded_joint_qpos?: Float32Array;
 }
 
 export interface TimelineSyncMsg {
@@ -388,6 +417,143 @@ export interface ExportResultMsg {
   error?: string;
 }
 
+/* =========================================================
+ * PHASE 4 (v0.2) UNIVERSAL SCENE GRAPH & WS 0.4.0 MESSAGES
+ * Strictly aligned with SimArchitect §1.4 / §1.5 / §1.6
+ * ========================================================= */
+
+export type SceneGeomType =
+  | 'plane'
+  | 'sphere'
+  | 'capsule'
+  | 'cylinder'
+  | 'box'
+  | 'ellipsoid'
+  | 'mesh';
+
+export type SceneGraphInvalidationReason = 'define' | 'structural_edit' | 'scene_switch';
+
+export interface SceneBounds {
+  min: Vec3;
+  max: Vec3;
+  center: Vec3;
+  radius: number;
+}
+
+export interface SceneMeshAsset {
+  mesh_id: number;
+  name: string;
+  sha256: string;
+  vertex_count: number;
+  triangle_count: number;
+  positions_f32_b64: string;
+  normals_f32_b64: string;
+  indices_u32_b64: string;
+}
+
+export interface SceneBodyNode {
+  body_id: number;
+  parent_id: number;
+  name: string;
+  mass_kg: number;
+  is_dynamic: boolean;
+  is_robot_link: boolean;
+  initial_pos: Vec3;
+  initial_quat_wxyz: QuatWxyz;
+}
+
+export interface SceneGeomNode {
+  geom_id: number;
+  name: string;
+  body_id: number;
+  body_name: string;
+  geom_type: SceneGeomType;
+  size: Vec3;
+  mesh_id?: number | null;
+  group: number;
+  is_visual: boolean;
+  is_collision: boolean;
+  rgba: Rgba;
+  metallic: number;
+  roughness: number;
+  local_pos: Vec3;
+  local_quat_wxyz: QuatWxyz;
+}
+
+export interface SceneJointNode {
+  joint_id: number;
+  name: string;
+  body_id: number;
+  body_name: string;
+  joint_type: 'hinge' | 'slide' | 'ball' | 'free';
+  axis: Vec3;
+  limited: boolean;
+  range: [number, number];
+  home_qpos: number;
+  actuator_id?: number | null;
+  ctrl_range?: [number, number] | null;
+}
+
+export interface SceneActuatorNode {
+  actuator_id: number;
+  name: string;
+  joint_id: number;
+  joint_name: string;
+  ctrl_limited: boolean;
+  ctrl_range: [number, number];
+  force_limited: boolean;
+  force_range: [number, number];
+  home_ctrl: number;
+}
+
+export interface SceneCameraNode {
+  camera_id: number;
+  name: string;
+  body_id: number;
+  body_name: string;
+  fovy_deg: number;
+  res: [number, number];
+  near: number;
+  far: number;
+  local_pos: Vec3;
+  local_quat_wxyz: QuatWxyz;
+}
+
+export interface SceneSiteNode {
+  site_id: number;
+  name: string;
+  body_id: number;
+  body_name: string;
+  local_pos: Vec3;
+  local_quat_wxyz: QuatWxyz;
+  is_ee: boolean;
+}
+
+export interface SceneGraphPayload {
+  schema_ver: string;
+  scene_id: string;
+  scene_name: string;
+  scene_graph_hash: string;
+  coordinate_frame: 'mujoco_z_up';
+  quat_order: 'wxyz';
+  bounds: SceneBounds;
+  meshes: SceneMeshAsset[];
+  bodies: SceneBodyNode[];
+  geoms: SceneGeomNode[];
+  joints: SceneJointNode[];
+  actuators: SceneActuatorNode[];
+  cameras: SceneCameraNode[];
+  sites: SceneSiteNode[];
+}
+
+export interface SceneGraphInvalidatedMsg {
+  type: 'scene_graph_invalidated';
+  scene_graph_hash: string;
+  scene_graph_url: string;
+  reason: SceneGraphInvalidationReason;
+  sim_step: number;
+}
+
 export type ServerToClientMessage =
   | SessionHelloMsg
   | PoseFrameMsg
@@ -401,7 +567,8 @@ export type ServerToClientMessage =
   | JointTelemetryFrameMsg
   | PolicyStatusMsg
   | HumanDiffReadyMsg
-  | ExportResultMsg;
+  | ExportResultMsg
+  | SceneGraphInvalidatedMsg;
 
 /* =========================================================
  * STUDIO -> SERVER MESSAGES
@@ -417,6 +584,7 @@ export interface ClientHelloMsg {
     supports_human_perturb: boolean;
     supports_drag_ik?: boolean;
     supports_dataset_export?: boolean;
+    supports_scene_graph?: boolean;
   };
 }
 
@@ -475,6 +643,19 @@ export interface ExportDatasetCmd {
   include_cameras: boolean;
 }
 
+export interface SetJointTargetsCmd {
+  type: 'set_joint_targets';
+  targets: Record<string, number>;
+  branch_id?: string;
+}
+
+export interface ResetHomeCmd {
+  type: 'reset_home';
+  keyframe?: string;
+  zero?: boolean;
+  branch_id?: string;
+}
+
 export interface PingMsg {
   type: 'ping';
   client_ts_ms: number;
@@ -486,6 +667,8 @@ export type ClientToServerMessage =
   | InterveneCmdMsg
   | DragIkTargetCmd
   | ExportDatasetCmd
+  | SetJointTargetsCmd
+  | ResetHomeCmd
   | PingMsg;
 
 /* =========================================================
@@ -520,10 +703,27 @@ const VALID_CAMERA_ENCODINGS = new Set<CameraPipEncoding>([
 const VALID_POLICY_CLOCK_MODES = new Set<PolicyClockMode>(['lockstep', 'paced']);
 const VALID_DRAG_IK_SOURCES = new Set<DragIkSource>(['mouse_gizmo', 'keyboard', 'gamepad']);
 const VALID_DATASET_EXPORT_FORMATS = new Set<DatasetExportFormat>(['lerobot', 'rlds', 'actuabundle']);
+const VALID_SCENE_GEOM_TYPES = new Set<SceneGeomType>([
+  'plane',
+  'sphere',
+  'capsule',
+  'cylinder',
+  'box',
+  'ellipsoid',
+  'mesh',
+]);
+const VALID_SCENE_JOINT_TYPES = new Set<SceneJointNode['joint_type']>(['hinge', 'slide', 'ball', 'free']);
+const VALID_INVALIDATION_REASONS = new Set<SceneGraphInvalidationReason>([
+  'define',
+  'structural_edit',
+  'scene_switch',
+]);
 const SAFE_CAMERA_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/;
 const SAFE_BRANCH_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_./@-]{0,127}$/;
 const SAFE_DIFF_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/;
 const SAFE_SHA256_RE = /^(?:sha256:)?[a-fA-F0-9]{8,128}$/;
+const SAFE_SCENE_URL_RE = /^\/[a-zA-Z0-9_./?=&%-]{1,256}$/;
+const SAFE_JOINT_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,127}$/;
 const STRICT_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 const QUAT_NORM_EPS = 1e-8;
 
@@ -654,6 +854,190 @@ export function buildExportDatasetCmd(input: {
   };
 }
 
+/**
+ * Strictly validates and constructs a WS 0.4.0 `set_joint_targets` command.
+ */
+export function buildSetJointTargetsCmd(input: {
+  targets: Record<string, number>;
+  branch_id?: string;
+}): SetJointTargetsCmd | null {
+  if (!isRecord(input.targets)) return null;
+  const entries = Object.entries(input.targets);
+  if (entries.length === 0 || entries.length > MAX_JOINT_TARGET_COUNT) return null;
+
+  const cleanTargets: Record<string, number> = {};
+  for (const [name, val] of entries) {
+    if (!SAFE_JOINT_NAME_RE.test(name) || !isFiniteNum(val)) return null;
+    cleanTargets[name] = val;
+  }
+
+  if (input.branch_id !== undefined && !isSafeBranchId(input.branch_id)) {
+    return null;
+  }
+
+  const cmd: SetJointTargetsCmd = {
+    type: 'set_joint_targets',
+    targets: cleanTargets,
+  };
+  if (input.branch_id !== undefined) {
+    cmd.branch_id = input.branch_id;
+  }
+  return cmd;
+}
+
+/**
+ * Strictly validates and constructs a WS 0.4.0 `reset_home` command.
+ */
+export function buildResetHomeCmd(input: {
+  keyframe?: string;
+  zero?: boolean;
+  branch_id?: string;
+} = {}): ResetHomeCmd | null {
+  if (
+    input.keyframe !== undefined &&
+    (typeof input.keyframe !== 'string' ||
+      input.keyframe.trim().length === 0 ||
+      input.keyframe.length > 64 ||
+      !SAFE_JOINT_NAME_RE.test(input.keyframe.trim()))
+  ) {
+    return null;
+  }
+  if (input.zero !== undefined && typeof input.zero !== 'boolean') return null;
+  if (input.branch_id !== undefined && !isSafeBranchId(input.branch_id)) return null;
+
+  const cmd: ResetHomeCmd = { type: 'reset_home' };
+  if (input.keyframe !== undefined) cmd.keyframe = input.keyframe.trim();
+  if (input.zero !== undefined) cmd.zero = input.zero;
+  if (input.branch_id !== undefined) cmd.branch_id = input.branch_id;
+  return cmd;
+}
+
+/**
+ * Decodes a strict base64 string into a Uint8Array (Browser & Node compatible).
+ * Enforces character whitelist, length multiple of 4, and optional max decoded byte cap.
+ */
+export function decodeBase64ToBytes(
+  b64: unknown,
+  maxBytes = MAX_SCENE_GRAPH_MESH_BYTES
+): Uint8Array | null {
+  if (typeof b64 !== 'string') return null;
+  const len = b64.length;
+  if (len === 0) return new Uint8Array(0);
+  if (len % 4 !== 0 || !STRICT_BASE64_RE.test(b64)) return null;
+  const approxBytes = (len * 3) / 4;
+  if (approxBytes > maxBytes + 4) return null;
+
+  try {
+    if (typeof atob === 'function') {
+      const bin = atob(b64);
+      if (bin.length > maxBytes) return null;
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) {
+        out[i] = bin.charCodeAt(i);
+      }
+      return out;
+    }
+    const bufCtor = (globalThis as unknown as { Buffer?: { from: (s: string, enc: string) => Uint8Array } }).Buffer;
+    if (bufCtor) {
+      const decoded = bufCtor.from(b64, 'base64');
+      if (decoded.byteLength > maxBytes) return null;
+      return new Uint8Array(decoded.buffer, decoded.byteOffset, decoded.byteLength);
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Encodes a Uint8Array to base64 (Browser & Node compatible).
+ */
+export function encodeBytesToBase64(bytes: Uint8Array): string {
+  if (bytes.byteLength === 0) return '';
+  if (typeof btoa === 'function') {
+    let bin = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+    }
+    return btoa(bin);
+  }
+  const bufCtor = (globalThis as unknown as { Buffer?: { from: (b: Uint8Array) => { toString: (enc: string) => string } } }).Buffer;
+  if (bufCtor) {
+    return bufCtor.from(bytes).toString('base64');
+  }
+  return '';
+}
+
+/**
+ * Decodes a base64 little-endian IEEE-754 Float32Array with strict 4-byte alignment,
+ * optional exact element count check, and `Number.isFinite` validation on every value.
+ */
+export function decodeFloat32ArrayBase64(
+  b64: unknown,
+  expectedLength?: number,
+  maxBytes = MAX_SCENE_GRAPH_MESH_BYTES
+): Float32Array | null {
+  const bytes = decodeBase64ToBytes(b64, maxBytes);
+  if (!bytes || bytes.byteLength % 4 !== 0) return null;
+  const count = bytes.byteLength / 4;
+  if (expectedLength !== undefined && count !== expectedLength) return null;
+
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const out = new Float32Array(count);
+  for (let i = 0; i < count; i++) {
+    const v = view.getFloat32(i * 4, true);
+    if (!Number.isFinite(v)) return null;
+    out[i] = v;
+  }
+  return out;
+}
+
+/**
+ * Encodes a Float32Array into little-endian base64.
+ */
+export function encodeFloat32ArrayBase64(values: ArrayLike<number>): string {
+  const buf = new ArrayBuffer(values.length * 4);
+  const view = new DataView(buf);
+  for (let i = 0; i < values.length; i++) {
+    view.setFloat32(i * 4, values[i] ?? 0, true);
+  }
+  return encodeBytesToBase64(new Uint8Array(buf));
+}
+
+/**
+ * Decodes a base64 little-endian Uint32Array with strict 4-byte alignment and optional length check.
+ */
+export function decodeUint32ArrayBase64(
+  b64: unknown,
+  expectedLength?: number,
+  maxBytes = MAX_SCENE_GRAPH_MESH_BYTES
+): Uint32Array | null {
+  const bytes = decodeBase64ToBytes(b64, maxBytes);
+  if (!bytes || bytes.byteLength % 4 !== 0) return null;
+  const count = bytes.byteLength / 4;
+  if (expectedLength !== undefined && count !== expectedLength) return null;
+
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const out = new Uint32Array(count);
+  for (let i = 0; i < count; i++) {
+    out[i] = view.getUint32(i * 4, true);
+  }
+  return out;
+}
+
+/**
+ * Encodes a Uint32Array into little-endian base64.
+ */
+export function encodeUint32ArrayBase64(values: ArrayLike<number>): string {
+  const buf = new ArrayBuffer(values.length * 4);
+  const view = new DataView(buf);
+  for (let i = 0; i < values.length; i++) {
+    view.setUint32(i * 4, (values[i] ?? 0) >>> 0, true);
+  }
+  return encodeBytesToBase64(new Uint8Array(buf));
+}
+
 function isValidBase64Payload(v: unknown): v is string {
   if (typeof v !== 'string') return false;
   const len = v.length;
@@ -702,6 +1086,198 @@ function isQuat(v: unknown): v is Quat {
     isFiniteNum(v[2]) &&
     isFiniteNum(v[3])
   );
+}
+
+function isVec2(v: unknown): v is [number, number] {
+  return Array.isArray(v) && v.length === 2 && isFiniteNum(v[0]) && isFiniteNum(v[1]);
+}
+
+function isValidSitePoseCompact(v: unknown): v is SitePoseCompact {
+  if (!isRecord(v)) return false;
+  return isNonEmptyString(v.name) && v.name.length <= 128 && isVec3(v.pos) && isQuat(v.quat_wxyz);
+}
+
+export function isValidSceneGraphUrl(v: unknown): v is string {
+  return (
+    typeof v === 'string' &&
+    SAFE_SCENE_URL_RE.test(v) &&
+    !v.includes('..') &&
+    !v.includes('//') &&
+    !v.includes('\\')
+  );
+}
+
+function isValidSceneMeshAsset(v: unknown): v is SceneMeshAsset {
+  if (!isRecord(v)) return false;
+  return (
+    isNonNegativeInt(v.mesh_id) &&
+    typeof v.name === 'string' &&
+    v.name.length <= 256 &&
+    typeof v.sha256 === 'string' &&
+    v.sha256.length > 0 &&
+    v.sha256.length <= 140 &&
+    isNonNegativeInt(v.vertex_count) &&
+    v.vertex_count <= MAX_SCENE_GRAPH_MESH_VERTICES &&
+    isNonNegativeInt(v.triangle_count) &&
+    v.triangle_count <= MAX_SCENE_MESH_TRIANGLES &&
+    typeof v.positions_f32_b64 === 'string' &&
+    typeof v.normals_f32_b64 === 'string' &&
+    typeof v.indices_u32_b64 === 'string'
+  );
+}
+
+function isValidSceneBodyNode(v: unknown): v is SceneBodyNode {
+  if (!isRecord(v)) return false;
+  return (
+    isNonNegativeInt(v.body_id) &&
+    v.body_id < MAX_SCENE_BODIES &&
+    typeof v.parent_id === 'number' &&
+    Number.isInteger(v.parent_id) &&
+    v.parent_id >= -1 &&
+    typeof v.name === 'string' &&
+    v.name.length <= 256 &&
+    isNonNegativeFinite(v.mass_kg) &&
+    typeof v.is_dynamic === 'boolean' &&
+    typeof v.is_robot_link === 'boolean' &&
+    isVec3(v.initial_pos) &&
+    isQuat(v.initial_quat_wxyz)
+  );
+}
+
+function isValidSceneGeomNode(v: unknown): v is SceneGeomNode {
+  if (!isRecord(v)) return false;
+  return (
+    isNonNegativeInt(v.geom_id) &&
+    typeof v.name === 'string' &&
+    v.name.length <= 256 &&
+    isNonNegativeInt(v.body_id) &&
+    v.body_id < MAX_SCENE_BODIES &&
+    typeof v.body_name === 'string' &&
+    typeof v.geom_type === 'string' &&
+    VALID_SCENE_GEOM_TYPES.has(v.geom_type as SceneGeomType) &&
+    isVec3(v.size) &&
+    (v.mesh_id === undefined || v.mesh_id === null || isNonNegativeInt(v.mesh_id)) &&
+    typeof v.group === 'number' &&
+    Number.isInteger(v.group) &&
+    typeof v.is_visual === 'boolean' &&
+    typeof v.is_collision === 'boolean' &&
+    isQuat(v.rgba) &&
+    isFiniteNum(v.metallic) &&
+    isFiniteNum(v.roughness) &&
+    isVec3(v.local_pos) &&
+    isQuat(v.local_quat_wxyz)
+  );
+}
+
+function isValidSceneJointNode(v: unknown): v is SceneJointNode {
+  if (!isRecord(v)) return false;
+  return (
+    isNonNegativeInt(v.joint_id) &&
+    isNonEmptyString(v.name) &&
+    v.name.length <= 128 &&
+    isNonNegativeInt(v.body_id) &&
+    typeof v.body_name === 'string' &&
+    typeof v.joint_type === 'string' &&
+    VALID_SCENE_JOINT_TYPES.has(v.joint_type as SceneJointNode['joint_type']) &&
+    isVec3(v.axis) &&
+    typeof v.limited === 'boolean' &&
+    isVec2(v.range) &&
+    isFiniteNum(v.home_qpos) &&
+    (v.actuator_id === undefined || v.actuator_id === null || isNonNegativeInt(v.actuator_id)) &&
+    (v.ctrl_range === undefined || v.ctrl_range === null || isVec2(v.ctrl_range))
+  );
+}
+
+function isValidSceneActuatorNode(v: unknown): v is SceneActuatorNode {
+  if (!isRecord(v)) return false;
+  return (
+    isNonNegativeInt(v.actuator_id) &&
+    typeof v.name === 'string' &&
+    isNonNegativeInt(v.joint_id) &&
+    typeof v.joint_name === 'string' &&
+    typeof v.ctrl_limited === 'boolean' &&
+    isVec2(v.ctrl_range) &&
+    typeof v.force_limited === 'boolean' &&
+    isVec2(v.force_range) &&
+    isFiniteNum(v.home_ctrl)
+  );
+}
+
+function isValidSceneCameraNode(v: unknown): v is SceneCameraNode {
+  if (!isRecord(v)) return false;
+  return (
+    isNonNegativeInt(v.camera_id) &&
+    isNonEmptyString(v.name) &&
+    isNonNegativeInt(v.body_id) &&
+    typeof v.body_name === 'string' &&
+    isFiniteNum(v.fovy_deg) &&
+    v.fovy_deg > 0 &&
+    isVec2(v.res) &&
+    isFiniteNum(v.near) &&
+    isFiniteNum(v.far) &&
+    isVec3(v.local_pos) &&
+    isQuat(v.local_quat_wxyz)
+  );
+}
+
+function isValidSceneSiteNode(v: unknown): v is SceneSiteNode {
+  if (!isRecord(v)) return false;
+  return (
+    isNonNegativeInt(v.site_id) &&
+    isNonEmptyString(v.name) &&
+    isNonNegativeInt(v.body_id) &&
+    typeof v.body_name === 'string' &&
+    isVec3(v.local_pos) &&
+    isQuat(v.local_quat_wxyz) &&
+    typeof v.is_ee === 'boolean'
+  );
+}
+
+/**
+ * Strictly validates an HTTP `GET /api/scene-graph` JSON response against SimArchitect §1.4.
+ */
+export function validateSceneGraphPayload(raw: unknown): SceneGraphPayload | null {
+  if (!isRecord(raw)) return null;
+  if (
+    !isNonEmptyString(raw.schema_ver) ||
+    !isNonEmptyString(raw.scene_id) ||
+    typeof raw.scene_name !== 'string' ||
+    !isNonEmptyString(raw.scene_graph_hash) ||
+    raw.coordinate_frame !== 'mujoco_z_up' ||
+    raw.quat_order !== 'wxyz' ||
+    !isRecord(raw.bounds) ||
+    !isVec3(raw.bounds.min) ||
+    !isVec3(raw.bounds.max) ||
+    !isVec3(raw.bounds.center) ||
+    !isNonNegativeFinite(raw.bounds.radius) ||
+    !Array.isArray(raw.meshes) ||
+    !Array.isArray(raw.bodies) ||
+    !Array.isArray(raw.geoms) ||
+    !Array.isArray(raw.joints) ||
+    !Array.isArray(raw.actuators) ||
+    !Array.isArray(raw.cameras) ||
+    !Array.isArray(raw.sites)
+  ) {
+    return null;
+  }
+
+  if (raw.bodies.length > MAX_SCENE_BODIES || raw.geoms.length > MAX_SCENE_GEOMS) {
+    return null;
+  }
+
+  if (
+    !raw.meshes.every(isValidSceneMeshAsset) ||
+    !raw.bodies.every(isValidSceneBodyNode) ||
+    !raw.geoms.every(isValidSceneGeomNode) ||
+    !raw.joints.every(isValidSceneJointNode) ||
+    !raw.actuators.every(isValidSceneActuatorNode) ||
+    !raw.cameras.every(isValidSceneCameraNode) ||
+    !raw.sites.every(isValidSceneSiteNode)
+  ) {
+    return null;
+  }
+
+  return raw as unknown as SceneGraphPayload;
 }
 
 function isValidAuthority(v: unknown): v is AuthoritySource {
@@ -840,7 +1416,12 @@ export function decodeServerMessage(raw: string): ServerToClientMessage | null {
           !isFiniteNum(parsed.duration_s) ||
           parsed.duration_s <= 0 ||
           !isValidControlState(parsed.control_state) ||
-          !isNonEmptyString(parsed.active_branch_id)
+          !isNonEmptyString(parsed.active_branch_id) ||
+          (parsed.scene_graph_url !== undefined && !isValidSceneGraphUrl(parsed.scene_graph_url)) ||
+          (parsed.scene_graph_hash !== undefined &&
+            (!isNonEmptyString(parsed.scene_graph_hash) || parsed.scene_graph_hash.length > 140)) ||
+          (parsed.coordinate_frame !== undefined && parsed.coordinate_frame !== 'mujoco_z_up') ||
+          (parsed.dof_count !== undefined && !isNonNegativeInt(parsed.dof_count))
         ) {
           return null;
         }
@@ -862,7 +1443,67 @@ export function decodeServerMessage(raw: string): ServerToClientMessage | null {
         ) {
           return null;
         }
-        return parsed as unknown as PoseFrameMsg;
+        if (
+          parsed.scene_graph_hash !== undefined &&
+          (!isNonEmptyString(parsed.scene_graph_hash) || parsed.scene_graph_hash.length > 140)
+        ) {
+          return null;
+        }
+        let decodedBodyPoses: Float32Array | undefined;
+        let decodedJointQpos: Float32Array | undefined;
+        if (parsed.body_poses_f32_b64 !== undefined) {
+          const decodedPoses = decodeFloat32ArrayBase64(
+            parsed.body_poses_f32_b64,
+            undefined,
+            MAX_POSE_F32_B64_LENGTH
+          );
+          if (!decodedPoses || decodedPoses.length % 7 !== 0) {
+            return null;
+          }
+          decodedBodyPoses = decodedPoses;
+        }
+        if (parsed.joint_qpos_f32_b64 !== undefined) {
+          const decodedQpos = decodeFloat32ArrayBase64(
+            parsed.joint_qpos_f32_b64,
+            undefined,
+            MAX_POSE_F32_B64_LENGTH
+          );
+          if (!decodedQpos) {
+            return null;
+          }
+          decodedJointQpos = decodedQpos;
+        }
+        if (
+          parsed.ee_sites !== undefined &&
+          (!Array.isArray(parsed.ee_sites) || !parsed.ee_sites.every(isValidSitePoseCompact))
+        ) {
+          return null;
+        }
+        const poseMsg = parsed as unknown as PoseFrameMsg;
+        if (decodedBodyPoses !== undefined) {
+          poseMsg.decoded_body_poses = decodedBodyPoses;
+        } else {
+          delete poseMsg.decoded_body_poses;
+        }
+        if (decodedJointQpos !== undefined) {
+          poseMsg.decoded_joint_qpos = decodedJointQpos;
+        } else {
+          delete poseMsg.decoded_joint_qpos;
+        }
+        return poseMsg;
+      }
+      case 'scene_graph_invalidated': {
+        if (
+          !isNonEmptyString(parsed.scene_graph_hash) ||
+          parsed.scene_graph_hash.length > 140 ||
+          !isValidSceneGraphUrl(parsed.scene_graph_url) ||
+          typeof parsed.reason !== 'string' ||
+          !VALID_INVALIDATION_REASONS.has(parsed.reason as SceneGraphInvalidationReason) ||
+          !isNonNegativeInt(parsed.sim_step)
+        ) {
+          return null;
+        }
+        return parsed as unknown as SceneGraphInvalidatedMsg;
       }
       case 'timeline_sync': {
         if (

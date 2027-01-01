@@ -1,4 +1,14 @@
 import {
+  ActuaApiClient,
+  BUILTIN_MODEL_PRESETS,
+  ScenePresetInfo,
+  validateModelUploadFiles,
+} from '../protocol/apiClient';
+import {
+  evaluateSceneGraphFK,
+  getOfflineSceneGraphForPreset,
+} from '../protocol/sceneGraphFixtures';
+import {
   ControlState,
   DEFAULT_HANDOFF_BLEND_MS,
   DatasetExportFormat,
@@ -9,10 +19,12 @@ import {
   MIN_HANDOFF_BLEND_MS,
   PoseFrameMsg,
   RigidBodyPose,
+  SceneGraphPayload,
   SceneId,
   StudioMode,
   Vec3,
   clampHandoffBlendMs,
+  decodeFloat32ArrayBase64,
   mapControlStateToVisualCue,
 } from '../protocol/types';
 import {
@@ -26,7 +38,7 @@ import {
 import { ActuaWsClient, WsClientSnapshot, WsConnectionStatus } from '../protocol/wsClient';
 import { OfflineReplayEngine } from '../sim/replayEngine';
 import { SCENE_LIST, getSceneById, getSceneForMode } from '../sim/scenes';
-import { EntityGroupName, SceneDefinition, SimFrame } from '../sim/types';
+import { SceneDefinition, SimFrame } from '../sim/types';
 import { JointTelemetryPanel } from '../telemetry/jointTelemetry';
 import { renderSparkline } from '../telemetry/sparklines';
 import { TimelineDAGStore } from '../timeline/dagStore';
@@ -40,6 +52,8 @@ import {
 import { ParsedViewerConfig, buildViewerShareUrl } from '../viewer/viewerMode';
 import { RobotCameraPipController } from '../viewport/cameraPip';
 import { DragIkController } from '../viewport/dragIk';
+import { OrientationCompass } from '../viewport/orientationCompass';
+import { SceneGraphVisibilityFlags } from '../viewport/sceneGraphRenderer';
 import {
   CameraPreset,
   PhysicsOverlayFlags,
@@ -47,13 +61,17 @@ import {
   ViewportTool,
 } from '../viewport/threeViewport';
 import { buildInterventionDiffExportCard } from './diffExportPanel';
+import { setButtonIconAndLabel, svgIconMarkup } from './icons';
+import { JointControlPanel } from './jointControlPanel';
 import { computeResponsiveWorkspaceLayout } from './layout';
 import { DEFAULT_PARAM_COMMIT_DEBOUNCE_MS, ParamSliderPanel } from './paramSliders';
+import { SceneTreePanel } from './sceneTreePanel';
 import {
   canExecuteDragIkShortcut,
   canExecuteShortcut,
   canExecuteWriteAction,
   escapeHtml,
+  formatCompactProvenanceLabel,
   formatProvenanceLabel,
   formatSafeTime,
   hasSystemShortcutModifier,
@@ -61,6 +79,8 @@ import {
   sanitizeOrigin,
 } from './sanitize';
 import { ThemeManager } from './theme';
+
+export type RightRailTab = 'controls' | 'telemetry' | 'events';
 
 const MODE_DEFAULT_OVERLAYS: Record<StudioMode, PhysicsOverlayFlags> = {
   A: { com: false, forces: true, vel: true, traj: true, ghost: true },
@@ -80,6 +100,76 @@ function formatClock(t_s: number): string {
   const secs = Math.floor(safe % 60);
   const ms = Math.floor((safe - Math.floor(safe)) * 1000);
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${String(ms).padStart(3, '0')}`;
+}
+
+/**
+ * P1-3 pure coordinate mapper for outgoing `drag_perturb` WS interventions:
+ * - When `isSceneGraphActive === true`: completely bypasses legacy `mapStudioEntityToNative()`
+ *   and `liveZOffsetM` (+0.725m offset); maps `targetPos` via `worldToMujocoLocal()` (or pure
+ *   rotation `[x, -z, y]`) and `deltaPos` via pure rotation `[dx, -dz, dy]`.
+ * - When `isSceneGraphActive === false`: preserves legacy M1–M3 Scene A/B/C adapter path.
+ */
+export function mapDragPerturbToWire(params: {
+  isSceneGraphActive: boolean;
+  entityId: string;
+  sceneId: SceneId;
+  targetPos: Vec3;
+  deltaPos: Vec3;
+  liveZOffsetM: number;
+  worldToMujocoLocal?: (worldPos: Vec3) => Vec3;
+}): { entity: string; target_pos: Vec3; delta_pos: Vec3 } {
+  const nativeDelta: Vec3 = [params.deltaPos[0], -params.deltaPos[2], params.deltaPos[1]];
+  if (params.isSceneGraphActive) {
+    const targetMj: Vec3 = params.worldToMujocoLocal
+      ? params.worldToMujocoLocal(params.targetPos)
+      : [params.targetPos[0], -params.targetPos[2], params.targetPos[1]];
+    return {
+      entity: params.entityId,
+      target_pos: [
+        Number(targetMj[0].toFixed(4)),
+        Number(targetMj[1].toFixed(4)),
+        Number(targetMj[2].toFixed(4)),
+      ],
+      delta_pos: nativeDelta,
+    };
+  }
+  return {
+    entity: mapStudioEntityToNative(params.entityId, params.sceneId),
+    target_pos: studioPosToMujoco(params.targetPos, params.liveZOffsetM),
+    delta_pos: nativeDelta,
+  };
+}
+
+/**
+ * P1-3 pure coordinate mapper for outgoing `apply_impulse` WS interventions:
+ * - SceneGraph mode keeps native MuJoCo body name and pure rotation `[jx, -jz, jy]`.
+ * - Legacy mode maps Studio entity IDs via `mapStudioEntityToNative()`.
+ */
+export function mapImpulseToWire(params: {
+  isSceneGraphActive: boolean;
+  entityId: string;
+  sceneId: SceneId;
+  impulseNs: Vec3;
+}): { entity: string; impulse_ns: Vec3 } {
+  return {
+    entity: params.isSceneGraphActive
+      ? params.entityId
+      : mapStudioEntityToNative(params.entityId, params.sceneId),
+    impulse_ns: [params.impulseNs[0], -params.impulseNs[2], params.impulseNs[1]],
+  };
+}
+
+/**
+ * P2-3b helper: keeps the active v0.2 SceneGraph preset title in `#exportTitleText`
+ * instead of clobbering it with the legacy fallback scene title during `syncAllStaticUi()`.
+ */
+export function resolveExportTitleText(
+  currentSceneGraph: Pick<SceneGraphPayload, 'scene_name'> | null,
+  currentScene: Pick<SceneDefinition, 'exportTitle'>
+): string {
+  return currentSceneGraph && currentSceneGraph.scene_name.trim().length > 0
+    ? currentSceneGraph.scene_name
+    : currentScene.exportTitle;
 }
 
 /**
@@ -136,13 +226,33 @@ export class StudioController {
   private themeManager: ThemeManager;
   private replayEngine = new OfflineReplayEngine();
   private wsClient: ActuaWsClient;
+  private apiClient: ActuaApiClient;
   private dagStore: TimelineDAGStore;
   private viewport!: ThreeViewport;
+  private orientationCompass!: OrientationCompass;
+  private sceneTreePanel!: SceneTreePanel;
+  private jointControlPanel!: JointControlPanel;
   private paramPanel!: ParamSliderPanel;
   private pipController!: RobotCameraPipController;
   private jointTelemetryPanel!: JointTelemetryPanel;
 
   private currentScene: SceneDefinition;
+  private currentSceneGraph: SceneGraphPayload | null = null;
+  private activePresetId = 'franka_panda';
+  private availablePresets: ScenePresetInfo[] = [...BUILTIN_MODEL_PRESETS];
+  private sceneGraphFlags: SceneGraphVisibilityFlags = {
+    visual: true,
+    collision: false,
+    wireframe: false,
+    joints: false,
+  };
+  private activeRightTab: RightRailTab = 'controls';
+  private unreadEventsCount = 0;
+  private offlineJointQpos: Record<string, number> = {};
+  private sceneFetchAbort: AbortController | null = null;
+  private contextHintTimer: ReturnType<typeof setTimeout> | null = null;
+  private dragDropDepth = 0;
+
   private currentMode: StudioMode;
   private viewMode: 'workspace' | 'export';
   private preferredPerturbBranchId: string | null;
@@ -193,8 +303,14 @@ export class StudioController {
       ? getSceneById(config.sceneId)
       : config.mode
         ? getSceneForMode(config.mode)
-        : getSceneById('scene_a_inclined_plane');
+        : getSceneById('scene_c_tabletop_grasp');
     this.currentMode = config.mode ?? this.currentScene.mode;
+    this.activePresetId =
+      this.currentMode === 'A'
+        ? 'physics_lab'
+        : this.currentMode === 'B'
+          ? 'iso9409_flange'
+          : 'franka_panda';
     this.viewMode = config.isStandalone ? 'export' : 'workspace';
     this.overlays = { ...MODE_DEFAULT_OVERLAYS[this.currentMode] };
     if (config.ghost !== null) this.overlays.ghost = config.ghost;
@@ -208,9 +324,10 @@ export class StudioController {
       this.dagStore.selectBranch(config.branchId);
     }
 
-    this.wsClient = new ActuaWsClient({
-      url: config.wsUrl ?? 'ws://127.0.0.1:7310/ws/studio',
-    });
+    const wsUrl = config.wsUrl ?? 'ws://127.0.0.1:7310/ws/studio';
+    this.wsClient = new ActuaWsClient({ url: wsUrl });
+    this.apiClient = new ActuaApiClient();
+    this.apiClient.setBaseUrlFromWsUrl(wsUrl);
     this.dragIk.setReadOnly(this.viewMode === 'export');
 
     this.boundKeyDown = (e: KeyboardEvent) => this.handleKeyDown(e);
@@ -219,13 +336,21 @@ export class StudioController {
     this.applyDocumentAttributes();
     this.applyResponsiveRailDefaults();
     this.initParamPanel();
+    this.initSceneTreeAndControls();
     this.initEmbodiedPanels();
     this.initViewport();
     this.bindEvents();
     this.setupSubscriptions();
 
+    // P2-5: Immediately synchronize read-only write-entry disabled state on direct `?mode=viewer` startup
+    this.syncReadOnlyWriteControls();
+
+    // Load high-fidelity v0.2 SceneGraph fixture immediately so offline Demo & startup use full PBR pipeline
+    this.applyLoadedSceneGraph(getOfflineSceneGraphForPreset(this.activePresetId), true);
+
     if (config.wsUrl) {
       this.wsClient.connect(config.wsUrl);
+      void this.refreshPresetsFromServer();
     }
 
     this.syncAllStaticUi();
@@ -258,7 +383,11 @@ export class StudioController {
               <span>ACTUA</span>
             </div>
             <div class="divider-v"></div>
-            <select class="scene-select" id="sceneSelect" aria-label="Scene Selector">${sceneOptions}</select>
+            <button class="model-switcher-btn" id="btnModelSwitcher" title="Switch robot / CAD preset or import local model">
+              <span id="activeModelLabel">▾ Franka Emika Panda (7-DoF)</span>
+            </button>
+            <select class="scene-select" id="sceneSelect" aria-label="Scene Selector" style="display:none;">${sceneOptions}</select>
+            <input type="file" id="localModelFileInput" multiple accept=".xml,.mjcf,.urdf,.stl,.obj,.glb,.gltf,.actua,.zip" style="display:none;" />
             <button class="branch-pill human" id="activeBranchPill" title="Active Event-Sourced Branch">
               <span class="branch-dot"></span>
               <span id="activeBranchText">branch</span>
@@ -274,8 +403,8 @@ export class StudioController {
           </div>
 
           <div class="topbar-right">
-            <button class="btn-subtle" id="btnToggleLeftRail" aria-label="Toggle Left Inspector Panel" aria-expanded="true" title="Toggle Inspector Rail ([)">◧</button>
-            <button class="btn-subtle" id="btnToggleRightRail" aria-label="Toggle Right Telemetry Panel" aria-expanded="true" title="Toggle Telemetry Rail (])">◨</button>
+            <button class="btn-subtle" id="btnToggleLeftRail" aria-label="Toggle Left Inspector Panel" aria-expanded="true" title="Toggle Inspector Rail ([)">${svgIconMarkup('rail-left', 14)}</button>
+            <button class="btn-subtle" id="btnToggleRightRail" aria-label="Toggle Right Telemetry Panel" aria-expanded="true" title="Toggle Telemetry Rail (])">${svgIconMarkup('rail-right', 14)}</button>
             <div class="rt-badge mono" title="Simulation speed & live viewport FPS">
               <span class="pulse-dot" id="rtDot"></span>
               <span id="rtLabel">1.0x · 60 Hz</span>
@@ -284,8 +413,8 @@ export class StudioController {
               <span class="pulse-dot cyan" id="authDot"></span>
               <span id="authLabel">Preview · Offline</span>
             </button>
-            <button class="btn-subtle" id="btnToggleTheme" title="Toggle Dark / Light theme">☾ Dark</button>
-            <button class="btn-subtle" id="btnResetCam" title="Reset 3D camera (R)">⟲</button>
+            <button class="btn-subtle" id="btnToggleTheme" title="Toggle Dark / Light theme">${svgIconMarkup('moon', 13)}<span>Dark</span></button>
+            <button class="btn-subtle" id="btnResetCam" aria-label="Reset 3D camera" title="Reset 3D camera (R)">${svgIconMarkup('reset', 14)}</button>
             <button class="btn-subtle" id="btnViewerPreview" title="Zero-Chrome Standalone Viewer preview">Viewer</button>
             <button class="btn-accent" id="btnExportHtml" title="Download self-contained interactive HTML replay">↗ Export HTML</button>
           </div>
@@ -295,27 +424,25 @@ export class StudioController {
           <aside class="left-rail" id="leftRail">
             <div class="panel-section grow">
               <div class="section-header">
-                <span class="micro-label">Scene Semantic Tree</span>
+                <span class="micro-label">Scene Tree</span>
                 <div style="display:flex;align-items:center;gap:6px;">
-                  <span class="mono" style="font-size:10px;color:var(--text-muted);" id="entityCount">0 entities</span>
+                  <span class="mono" style="font-size:10px;color:var(--text-muted);" id="entityCount">0 bodies</span>
                   <button class="icon-btn-xs" id="btnCollapseLeft" aria-label="Collapse Left Inspector" title="Collapse left rail ([)">‹</button>
                 </div>
               </div>
-              <div class="scroll-area" id="sceneTreeContainer"></div>
-            </div>
-
-            <div class="panel-section">
-              <div class="section-header">
-                <span class="micro-label">Live Physics Params</span>
-                <button class="btn-subtle" style="height:20px;padding:0 6px;font-size:10px;" id="btnResetAllParams">↺ Reset</button>
-              </div>
-              <div class="param-list" id="paramList"></div>
+              <div class="scroll-area" style="padding:0;" id="sceneTreeContainer"></div>
             </div>
           </aside>
 
           <main class="viewport-wrap" id="viewportWrap" data-control-state="POLICY_AUTONOMOUS">
             <div class="viewport-canvas-host" id="viewportCanvasHost"></div>
             <div class="impulse-hud hud-glass" id="impulseHud"></div>
+
+            <!-- Global Drag & Drop Model Import Overlay -->
+            <div class="drop-overlay" id="dropOverlay">
+              <div class="drop-overlay-title">Drop to Load in Actua Physics Engine</div>
+              <div class="drop-overlay-sub">Supported: MJCF (.xml) · URDF (.urdf/.zip) · 3D Mesh (.glb / .stl) · Scene (.actua)</div>
+            </div>
 
             <!-- Always-accessible edge restore tabs when side rails are collapsed -->
             <button class="rail-restore-tab left hud-glass" id="btnRestoreLeftRail" aria-label="Expand Left Inspector Panel" title="Expand Left Inspector ([)">›</button>
@@ -330,7 +457,7 @@ export class StudioController {
                 <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M8 2V14M2 8H14M8 2L6 4M8 2L10 4M8 14L6 12M8 14L10 12M2 8L4 6M2 8L4 10M14 8L12 6M14 8L12 10" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
                 <span class="tool-key">G</span>
               </button>
-              <button class="tool-btn" data-tool="force" title="Pull Force / Impulse Vector (F or Alt+Drag)">
+              <button class="tool-btn" data-tool="force" title="Pull Force / Impulse Vector (Shift+F or Alt+Drag)">
                 <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M3 13L12.5 3.5M12.5 3.5H7.5M12.5 3.5V8.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><circle cx="3.2" cy="12.8" r="1.6" fill="currentColor"/></svg>
                 <span class="tool-key">F</span>
               </button>
@@ -344,13 +471,27 @@ export class StudioController {
               </button>
             </div>
 
-            <div class="overlay-bar hud-glass">
-              <button class="ov-pill" data-ov="com"><span class="ov-swatch" style="background:var(--sem-com)"></span>CoM</button>
-              <button class="ov-pill" data-ov="forces"><span class="ov-swatch" style="background:var(--sem-force)"></span>Forces</button>
-              <button class="ov-pill" data-ov="vel"><span class="ov-swatch" style="background:var(--sem-kinematics)"></span>Vel</button>
-              <button class="ov-pill" data-ov="traj"><span class="ov-swatch" style="background:var(--sem-agent)"></span>Traj</button>
-              <button class="ov-pill" data-ov="ghost"><span class="ov-swatch" style="background:var(--sem-human)"></span>Ghost</button>
+            <!-- v0.2 Compact Viewport Inspect Bar (SimDesigner §2.3) -->
+            <div class="viewport-inspect-bar" id="viewportInspectBar">
+              <div class="inspect-group hud-glass" role="group" aria-label="Viewport Layer Overlays">
+                <button class="inspect-btn on" data-sg-layer="visual" title="Toggle PBR Visual Mesh (1)">Visual</button>
+                <button class="inspect-btn" data-sg-layer="collision" title="Toggle Collision Overlay (2)">Collision</button>
+                <button class="inspect-btn" data-sg-layer="wireframe" title="Toggle Topology Wireframe (3)">Wire</button>
+                <button class="inspect-btn" data-sg-layer="joints" title="Toggle Joint Axes & Limits (4)">Joints</button>
+                <button class="inspect-btn" data-ov="forces" title="Toggle Contact Force Vectors (5)">Contacts</button>
+                <button class="inspect-btn" data-ov="com" title="Toggle Center of Mass Marker (6)">CoM</button>
+              </div>
+              <div class="inspect-group hud-glass" role="group" aria-label="Camera Presets">
+                <button class="inspect-btn fit-btn" id="btnFitView" title="Fit Model to View (F)">${svgIconMarkup('fit', 13)}<span>Fit (F)</span></button>
+                <button class="inspect-btn" data-cam-preset="iso" title="Isometric 3/4 View (Shift+1)">Iso</button>
+                <button class="inspect-btn" data-cam-preset="top" title="Top Orthographic View (Shift+2)">Top</button>
+                <button class="inspect-btn" data-cam-preset="front" title="Front View (Shift+3)">Front</button>
+                <button class="inspect-btn" data-cam-preset="side" title="Side View (Shift+4)">Side</button>
+              </div>
             </div>
+
+            <!-- 68x68px Interactive XYZ Navigation Compass -->
+            <canvas class="orientation-compass" id="orientationCompass" width="68" height="68" title="Click XYZ axis ball to align camera"></canvas>
 
             <div class="takeover-banner" id="takeoverBanner">
               <span class="takeover-dot"></span>
@@ -363,45 +504,41 @@ export class StudioController {
               <button class="handback-btn" id="btnHandBack">Hand Back (Shift+T · 200ms)</button>
             </div>
 
+            <!-- Transient 2.5s auto-fading tool hint toast -->
             <div class="context-pill hud-glass" id="contextPill">
               <span style="color:var(--sem-human);font-weight:600;" id="contextLabel">HINT</span>
-              <span id="contextText">Drag dynamic bodies to perturb &amp; fork · Hold Alt+Drag or press F for impulse vector · Orbit on background</span>
+              <span id="contextText">Drag dynamic bodies to perturb &amp; fork · Orbit on background</span>
             </div>
 
-            <div class="viewport-hint" id="viewportHint">PERSP · GRID 0.1m / 1.0m</div>
-
-            <div class="pip-window hud-glass" id="pipWindow">
+            <div class="pip-window hud-glass collapsed" id="pipWindow">
               <div class="pip-header" id="pipDragHandle">
                 <div class="pip-status">
                   <span class="pip-status-dot"></span>
                   <span class="pip-policy-name" id="pipPolicyName">π0-fast</span>
-                  <span class="pip-metrics" id="pipPolicyHz">20 Hz · 18.0 ms</span>
+                  <span class="pip-metrics" id="pipPolicyHz">20 Hz</span>
                 </div>
                 <div class="pip-actions">
                   <button class="takeover-mini-btn" id="btnPipTakeover" title="Human Takeover (T)">Takeover</button>
-                  <button class="icon-btn-xs" id="btnPipCollapse" aria-expanded="true" title="Collapse/expand PiP">▾</button>
+                  <button class="icon-btn-xs" id="btnPipDock" aria-label="Dock PiP to right rail" title="Dock PiP to right rail">${svgIconMarkup('pin', 12)}</button>
+                  <button class="icon-btn-xs" id="btnPipCollapse" aria-expanded="false" title="Expand/collapse Robot Camera PiP">▸</button>
                 </div>
               </div>
               <div class="pip-body">
                 <div class="pip-tabs">
-                  <button class="pip-tab active" data-pip-cam="wrist">Wrist RGB</button>
-                  <button class="pip-tab" data-pip-cam="third">3rd View</button>
+                  <button class="pip-tab active" data-pip-cam="wrist">Wrist</button>
+                  <button class="pip-tab" data-pip-cam="third">3rd</button>
                   <button class="pip-tab" data-pip-cam="depth">Depth</button>
                   <button class="pip-colormap-btn" id="btnPipColormap" title="Switch Turbo / Viridis depth colormap">Turbo</button>
                 </div>
                 <div class="pip-canvas-wrap">
-                  <canvas id="pipCanvas" width="282" height="132"></canvas>
-                  <div class="pip-overlay-tag" id="pipCamTag">CAM_WRIST · 224×224 · ACTION CHUNK</div>
+                  <canvas id="pipCanvas" width="236" height="110"></canvas>
+                  <div class="pip-overlay-tag" id="pipCamTag">WRIST · 224×224</div>
                 </div>
-                <div class="pip-footer-badges">
-                  <div class="pip-badge-group">
-                    <span class="pip-chip" id="pipChunkBadge">Chunk 00/16</span>
-                    <span class="pip-chip" id="pipClockBadge">LOCKSTEP</span>
-                  </div>
-                  <div class="pip-badge-group">
-                    <span class="pip-chip state" id="pipStateBadge">AUTONOMOUS</span>
-                    <span class="pip-chip provenance" id="pipProvenanceBadge">Preview</span>
-                  </div>
+                <div class="pip-footer-badges" style="padding:3px 6px;">
+                  <span class="pip-chip" id="pipChunkBadge" style="display:none;">Chunk 00/16</span>
+                  <span class="pip-chip" id="pipClockBadge" style="display:none;">LOCKSTEP</span>
+                  <span class="pip-chip state" id="pipStateBadge">AUTONOMOUS</span>
+                  <span class="pip-chip provenance" id="pipProvenanceBadge">Preview</span>
                 </div>
               </div>
             </div>
@@ -432,8 +569,8 @@ export class StudioController {
               <button class="ov-pill" data-ov-sync="com"><span class="ov-swatch" style="background:var(--sem-com)"></span>CoM</button>
               <button class="ov-pill" data-ov-sync="forces"><span class="ov-swatch" style="background:var(--sem-force)"></span>Forces</button>
               <button class="ov-pill" data-ov-sync="ghost"><span class="ov-swatch" style="background:var(--sem-human)"></span>Ghost</button>
-              <button class="btn-subtle" id="btnExportTheme" title="Toggle theme">☾</button>
-              <button class="btn-subtle" id="btnShareViewerUrl" title="Copy Standalone Viewer URL">🔗</button>
+              <button class="btn-subtle" id="btnExportTheme" aria-label="Toggle theme" title="Toggle theme">${svgIconMarkup('moon', 13)}</button>
+              <button class="btn-subtle" id="btnShareViewerUrl" aria-label="Copy Standalone Viewer URL" title="Copy Standalone Viewer URL">${svgIconMarkup('link', 13)}</button>
               <button class="btn-accent" id="btnExitExport">✕ Workspace</button>
             </div>
 
@@ -469,7 +606,7 @@ export class StudioController {
                 <span class="mono" style="font-size:11px;color:var(--text-mono);" id="expClock">00:00.000 / 00:05.000</span>
               </div>
               <div class="export-scrubber-bar">
-                <button class="play-btn primary" id="expPlayBtn">⏸</button>
+                <button class="play-btn primary" id="expPlayBtn" aria-label="Play or Pause">${svgIconMarkup('pause', 13)}</button>
                 <div class="export-progress-track" id="expProgressTrack">
                   <div class="export-progress-fill" id="expProgressFill"></div>
                 </div>
@@ -478,67 +615,97 @@ export class StudioController {
           </main>
 
           <aside class="right-rail" id="rightRail">
-            <div class="panel-section">
-              <div class="section-header">
-                <span class="micro-label">Live Telemetry</span>
-                <div style="display:flex;align-items:center;gap:6px;">
+            <!-- v0.2 3-Tab Right Drawer Header (SimDesigner §2.4) -->
+            <div class="right-tab-bar" id="rightTabBar">
+              <div class="right-tabs" role="tablist" aria-label="Right Inspector Tabs">
+                <button class="right-tab-btn active" role="tab" aria-selected="true" data-right-tab="controls">Controls</button>
+                <button class="right-tab-btn" role="tab" aria-selected="false" data-right-tab="telemetry">Telemetry</button>
+                <button class="right-tab-btn" role="tab" aria-selected="false" data-right-tab="events">
+                  <span>Events</span>
+                  <span class="tab-unread-badge mono" id="eventsTabBadge">0</span>
+                </button>
+              </div>
+              <button class="icon-btn-xs" id="btnCollapseRight" aria-label="Collapse Right Panel" title="Collapse right rail (])">›</button>
+            </div>
+
+            <!-- TAB 1: Dynamic N-DoF Joint Controls + Collapsible Physics Params -->
+            <div class="right-tab-pane active" id="paneControls" data-tab-pane="controls">
+              <div class="controls-pane-inner" id="jointControlsContainer"></div>
+              <details class="physics-params-accordion" id="physicsParamsAccordion">
+                <summary>
+                  <span>▸ Live Physics Params (g, μ, e)</span>
+                  <button class="btn-subtle" style="height:20px;padding:0 6px;font-size:10px;" id="btnResetAllParams">${svgIconMarkup('reset', 11)}<span>Reset</span></button>
+                </summary>
+                <div class="param-list" id="paramList"></div>
+              </details>
+            </div>
+
+            <!-- TAB 2: Live Telemetry Sparklines + Joint/Grasp Diagnostics + Docked PiP Host -->
+            <div class="right-tab-pane" id="paneTelemetry" data-tab-pane="telemetry">
+              <div class="panel-section">
+                <div class="section-header">
+                  <span class="micro-label">Live Telemetry</span>
                   <span class="mono" style="font-size:9.5px;color:var(--text-muted);">SOLID: ACTIVE · DASH: BASE</span>
-                  <button class="icon-btn-xs" id="btnCollapseRight" aria-label="Collapse Right Telemetry" title="Collapse right rail (])">›</button>
+                </div>
+                <div class="telemetry-grid">
+                  <div class="spark-card">
+                    <div class="spark-head">
+                      <span class="spark-title"><span class="ov-swatch" id="m1Dot"></span><span id="m1Name">Contact Force</span></span>
+                      <div class="spark-val-wrap">
+                        <span class="spark-val" id="m1Val">0.0</span>
+                        <span class="spark-unit" id="m1Unit">N</span>
+                        <span class="spark-delta up" id="m1Delta">+0%</span>
+                      </div>
+                    </div>
+                    <canvas class="spark-canvas" id="spark1" width="264" height="30"></canvas>
+                  </div>
+
+                  <div class="spark-card">
+                    <div class="spark-head">
+                      <span class="spark-title"><span class="ov-swatch" id="m2Dot"></span><span id="m2Name">Velocity</span></span>
+                      <div class="spark-val-wrap">
+                        <span class="spark-val" id="m2Val">0.00</span>
+                        <span class="spark-unit" id="m2Unit">m/s</span>
+                      </div>
+                    </div>
+                    <canvas class="spark-canvas" id="spark2" width="264" height="30"></canvas>
+                  </div>
+
+                  <div class="spark-card">
+                    <div class="spark-head">
+                      <span class="spark-title"><span class="ov-swatch" id="m3Dot"></span><span id="m3Name">Energy</span></span>
+                      <div class="spark-val-wrap">
+                        <span class="spark-val" id="m3Val">0.00</span>
+                        <span class="spark-unit" id="m3Unit">J</span>
+                        <span class="spark-delta ok" id="m3Delta">OK</span>
+                      </div>
+                    </div>
+                    <canvas class="spark-canvas" id="spark3" width="264" height="30"></canvas>
+                  </div>
                 </div>
               </div>
-              <div class="telemetry-grid">
-                <div class="spark-card">
-                  <div class="spark-head">
-                    <span class="spark-title"><span class="ov-swatch" id="m1Dot"></span><span id="m1Name">Contact Force</span></span>
-                    <div class="spark-val-wrap">
-                      <span class="spark-val" id="m1Val">0.0</span>
-                      <span class="spark-unit" id="m1Unit">N</span>
-                      <span class="spark-delta up" id="m1Delta">+0%</span>
-                    </div>
-                  </div>
-                  <canvas class="spark-canvas" id="spark1" width="264" height="30"></canvas>
-                </div>
 
-                <div class="spark-card">
-                  <div class="spark-head">
-                    <span class="spark-title"><span class="ov-swatch" id="m2Dot"></span><span id="m2Name">Velocity</span></span>
-                    <div class="spark-val-wrap">
-                      <span class="spark-val" id="m2Val">0.00</span>
-                      <span class="spark-unit" id="m2Unit">m/s</span>
-                    </div>
-                  </div>
-                  <canvas class="spark-canvas" id="spark2" width="264" height="30"></canvas>
+              <div class="panel-section" id="jointTelemetrySection">
+                <div class="section-header">
+                  <span class="micro-label">Joint &amp; Grasp Diagnostics</span>
+                  <span class="mono" style="font-size:9.5px;color:var(--text-muted);" id="jointSourceTag">9-DoF · Franka</span>
                 </div>
-
-                <div class="spark-card">
-                  <div class="spark-head">
-                    <span class="spark-title"><span class="ov-swatch" id="m3Dot"></span><span id="m3Name">Energy</span></span>
-                    <div class="spark-val-wrap">
-                      <span class="spark-val" id="m3Val">0.00</span>
-                      <span class="spark-unit" id="m3Unit">J</span>
-                      <span class="spark-delta ok" id="m3Delta">OK</span>
-                    </div>
-                  </div>
-                  <canvas class="spark-canvas" id="spark3" width="264" height="30"></canvas>
-                </div>
+                <div class="joint-telemetry-body" id="jointTelemetryBody"></div>
               </div>
+
+              <div class="pip-docked-host" id="pipDockedHost"></div>
             </div>
 
-            <div class="panel-section mode-c-only" id="jointTelemetrySection">
-              <div class="section-header">
-                <span class="micro-label">Joint &amp; Grasp Telemetry</span>
-                <span class="mono" style="font-size:9.5px;color:var(--text-muted);" id="jointSourceTag">6-DoF · SO-ARM100</span>
-              </div>
-              <div class="joint-telemetry-body" id="jointTelemetryBody"></div>
-            </div>
-
-            <div class="panel-section grow">
-              <div class="section-header">
-                <span class="micro-label">Events &amp; Intervention Diff</span>
-                <span class="mono" style="font-size:10px;color:var(--sem-human);" id="eventBadge">DIFF READY</span>
-              </div>
-              <div class="scroll-area">
-                <div class="event-list" id="eventList"></div>
+            <!-- TAB 3: Events & Intervention Diff + Dataset Export -->
+            <div class="right-tab-pane" id="paneEvents" data-tab-pane="events">
+              <div class="panel-section grow">
+                <div class="section-header">
+                  <span class="micro-label">Events &amp; Intervention Diff</span>
+                  <span class="mono" style="font-size:10px;color:var(--sem-human);" id="eventBadge">DIFF READY</span>
+                </div>
+                <div class="scroll-area">
+                  <div class="event-list" id="eventList"></div>
+                </div>
               </div>
             </div>
           </aside>
@@ -547,9 +714,9 @@ export class StudioController {
         <footer class="timeline-dock" id="timelineDock">
           <div class="timeline-controls">
             <div class="tl-left">
-              <button class="play-btn" id="btnStepBack" title="Step back (←)">◀|</button>
-              <button class="play-btn primary" id="btnPlayPause" title="Play / Pause (Space)">⏸</button>
-              <button class="play-btn" id="btnStepFwd" title="Step forward (→)">|▶</button>
+              <button class="play-btn" id="btnStepBack" aria-label="Step back" title="Step back (←)">${svgIconMarkup('step-back', 12)}</button>
+              <button class="play-btn primary" id="btnPlayPause" aria-label="Play or Pause" title="Play / Pause (Space)">${svgIconMarkup('pause', 13)}</button>
+              <button class="play-btn" id="btnStepFwd" aria-label="Step forward" title="Step forward (→)">${svgIconMarkup('step-fwd', 12)}</button>
               <div class="clock-readout" id="clockReadout">
                 00:00.900 <span class="clock-sub">/ 00:05.000 · Step 108</span>
               </div>
@@ -563,12 +730,12 @@ export class StudioController {
                 <option value="1" selected>1.00x</option>
                 <option value="2">2.00x</option>
               </select>
-              <button class="btn-subtle active-human" id="btnGhostToggle">◉ Ghost Diff: ON</button>
+              <button class="btn-subtle active-human" id="btnGhostToggle">${svgIconMarkup('ghost-on', 12)}<span>Ghost Diff: ON</span></button>
             </div>
 
             <div class="tl-right">
-              <button class="btn-subtle" id="btnForkNow" title="Fork a new branch at playhead">⎇ Fork</button>
-              <button class="btn-subtle" id="btnRevertMain" title="Switch back to main baseline">↺ Revert Main</button>
+              <button class="btn-subtle" id="btnForkNow" title="Fork a new branch at playhead">${svgIconMarkup('branch', 12)}<span>Fork</span></button>
+              <button class="btn-subtle" id="btnRevertMain" title="Switch back to main baseline">${svgIconMarkup('reset', 12)}<span>Revert Main</span></button>
               <button class="icon-btn-xs" id="btnCollapseTimeline" title="Collapse/expand DAG lanes">▾</button>
             </div>
           </div>
@@ -580,6 +747,18 @@ export class StudioController {
             </div>
           </div>
         </footer>
+      </div>
+
+      <!-- Model Switcher Popover (v0.2 Zero-Friction Model Entry) -->
+      <div class="model-switcher-popover hud-glass" id="modelSwitcherPopover">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <span class="micro-label">Models &amp; Presets</span>
+          <button class="icon-btn-xs" id="btnCloseModelPopover">✕</button>
+        </div>
+        <div class="model-preset-list" id="modelPresetList"></div>
+        <button class="model-import-btn" id="btnImportLocalModel">
+          + Import Local Model (.xml / .urdf / .stl / .glb / .actua)
+        </button>
       </div>
 
       <!-- Live WebSocket Data Source Popover -->
@@ -638,23 +817,121 @@ export class StudioController {
     this.setRailCollapsed('right', layout.defaultRightCollapsed, false);
   }
 
+  private initSceneTreeAndControls(): void {
+    this.sceneTreePanel = new SceneTreePanel(
+      this.q('#sceneTreeContainer'),
+      {
+        onSelectBody: (bodyId, bodyName) => {
+          this.selectedEntityId = bodyName;
+          this.viewport.sceneGraphRenderer.setSelectedBody(bodyId);
+          this.viewport.setSelectedEntity(bodyName);
+          this.updateProbeHint(false);
+        },
+        onFocusBody: (bodyId) => {
+          this.viewport.focusBody(bodyId, true);
+        },
+        onToggleVisibility: (bodyId, nextVisible) => {
+          this.viewport.sceneGraphRenderer.setBodyVisibility(bodyId, nextVisible);
+        },
+        onIsolateBody: (bodyId) => {
+          const nextIso = this.viewport.sceneGraphRenderer.isolateBody(bodyId);
+          this.sceneTreePanel.setVisibilityState(
+            this.viewport.sceneGraphRenderer.getHiddenBodyIds(),
+            nextIso
+          );
+          this.showToast(nextIso !== null ? 'Isolated selected body subtree (Alt+Click to restore)' : 'Restored all bodies');
+        },
+      },
+      this.q('#entityCount')
+    );
+
+    this.jointControlPanel = new JointControlPanel(
+      this.q('#jointControlsContainer'),
+      {
+        onJointTargetChange: (targets) => {
+          if (!canExecuteWriteAction(this.viewMode)) return;
+          for (const [k, v] of Object.entries(targets)) {
+            this.offlineJointQpos[k] = v;
+          }
+          if (this.wsClient.isLiveConnected()) {
+            this.wsClient.sendSetJointTargets({
+              targets,
+              branch_id: this.dagStore.getActiveBranch().id,
+            });
+          } else if (this.currentSceneGraph) {
+            const poses = evaluateSceneGraphFK(this.currentSceneGraph, this.offlineJointQpos);
+            this.viewport.applySceneGraphPosesF32(poses);
+          }
+        },
+        onResetHome: () => {
+          if (!canExecuteWriteAction(this.viewMode)) return;
+          this.offlineJointQpos = this.jointControlPanel.applyHomeLocal();
+          if (this.wsClient.isLiveConnected()) {
+            this.wsClient.sendResetHome({
+              keyframe: 'home',
+              branch_id: this.dagStore.getActiveBranch().id,
+            });
+          } else if (this.currentSceneGraph) {
+            const poses = evaluateSceneGraphFK(this.currentSceneGraph, this.offlineJointQpos);
+            this.viewport.applySceneGraphPosesF32(poses);
+          }
+          this.showToast('Reset robot to Home Pose');
+        },
+        onResetZero: () => {
+          if (!canExecuteWriteAction(this.viewMode)) return;
+          this.offlineJointQpos = this.jointControlPanel.applyZeroLocal();
+          if (this.wsClient.isLiveConnected()) {
+            this.wsClient.sendResetHome({
+              zero: true,
+              branch_id: this.dagStore.getActiveBranch().id,
+            });
+          } else if (this.currentSceneGraph) {
+            const poses = evaluateSceneGraphFK(this.currentSceneGraph, this.offlineJointQpos);
+            this.viewport.applySceneGraphPosesF32(poses);
+          }
+          this.showToast('Zeroed all joint targets');
+        },
+        onSelectIkTarget: (targetName) => {
+          this.showToast(`Drag-IK target: ${targetName || 'default EE'}`);
+        },
+        onToggleDragIk: () => {
+          this.toggleTakeover();
+        },
+      }
+    );
+    this.jointControlPanel.setReadOnly(this.viewMode === 'export');
+  }
+
   private initEmbodiedPanels(): void {
-    this.pipController = new RobotCameraPipController({
-      pipWindow: this.q('#pipWindow'),
-      dragHandle: this.q('#pipDragHandle'),
-      viewportWrap: this.q('#viewportWrap'),
-      canvas: this.q<HTMLCanvasElement>('#pipCanvas'),
-      tagEl: this.q('#pipCamTag'),
-      collapseBtn: this.q<HTMLButtonElement>('#btnPipCollapse'),
-      colormapBtn: this.q<HTMLButtonElement>('#btnPipColormap'),
-      policyNameEl: this.q('#pipPolicyName'),
-      policyMetricsEl: this.q('#pipPolicyHz'),
-      chunkBadgeEl: this.q('#pipChunkBadge'),
-      clockBadgeEl: this.q('#pipClockBadge'),
-      stateBadgeEl: this.q('#pipStateBadge'),
-      provenanceBadgeEl: this.q('#pipProvenanceBadge'),
-      viewTabs: this.root.querySelectorAll<HTMLButtonElement>('[data-pip-cam]'),
-    });
+    this.pipController = new RobotCameraPipController(
+      {
+        pipWindow: this.q('#pipWindow'),
+        dragHandle: this.q('#pipDragHandle'),
+        viewportWrap: this.q('#viewportWrap'),
+        canvas: this.q<HTMLCanvasElement>('#pipCanvas'),
+        tagEl: this.q('#pipCamTag'),
+        collapseBtn: this.q<HTMLButtonElement>('#btnPipCollapse'),
+        colormapBtn: this.q<HTMLButtonElement>('#btnPipColormap'),
+        policyNameEl: this.q('#pipPolicyName'),
+        policyMetricsEl: this.q('#pipPolicyHz'),
+        chunkBadgeEl: this.q('#pipChunkBadge'),
+        clockBadgeEl: this.q('#pipClockBadge'),
+        stateBadgeEl: this.q('#pipStateBadge'),
+        provenanceBadgeEl: this.q('#pipProvenanceBadge'),
+        viewTabs: this.root.querySelectorAll<HTMLButtonElement>('[data-pip-cam]'),
+        dockBtn: this.q<HTMLButtonElement>('#btnPipDock'),
+        dockHost: this.q('#pipDockedHost'),
+      },
+      {
+        defaultCollapsed: true,
+        onDockChange: (docked) => {
+          if (docked) {
+            this.setRightTab('telemetry');
+            this.setRailCollapsed('right', false, true);
+          }
+        },
+      }
+    );
     this.jointTelemetryPanel = new JointTelemetryPanel(this.q('#jointTelemetryBody'));
   }
 
@@ -750,17 +1027,23 @@ export class StudioController {
         const isRelease = Boolean(meta?.released);
         // P1-2: Always allow spring release frames to reach WS so backend never stays stuck in drag state
         if (!isRelease && !canExecuteWriteAction(this.viewMode)) return;
-        const nativeEnt = mapStudioEntityToNative(entityId, this.currentScene.id);
-        const nativeTarget = studioPosToMujoco(targetPos, this.liveZOffsetM);
-        const nativeDelta: Vec3 = [deltaPos[0], -deltaPos[2], deltaPos[1]];
+        const mapped = mapDragPerturbToWire({
+          isSceneGraphActive: this.viewport.isSceneGraphActive(),
+          entityId,
+          sceneId: this.currentScene.id,
+          targetPos,
+          deltaPos,
+          liveZOffsetM: this.liveZOffsetM,
+          worldToMujocoLocal: (p) => this.viewport.worldToMujocoLocal(p),
+        });
         this.wsClient.sendIntervention({
           action: 'drag_perturb',
           branch: this.dagStore.getActiveBranch().id,
           at_step: this.wsClient.isLiveConnected() ? this.liveSimStep : this.dagStore.getCurrentStep(),
-          entity: nativeEnt,
+          entity: mapped.entity,
           payload: {
-            target_pos: nativeTarget,
-            delta_pos: nativeDelta,
+            target_pos: mapped.target_pos,
+            delta_pos: mapped.delta_pos,
             streaming: meta?.streaming ?? true,
             released: isRelease,
           },
@@ -777,14 +1060,21 @@ export class StudioController {
           description: `Virtual spring-damper perturbation committed to branch.`,
         });
         if (!alreadyReleased) {
-          const nativeEnt = mapStudioEntityToNative(entityId, this.currentScene.id);
-          const nativeDelta: Vec3 = [deltaPos[0], -deltaPos[2], deltaPos[1]];
+          const mapped = mapDragPerturbToWire({
+            isSceneGraphActive: this.viewport.isSceneGraphActive(),
+            entityId,
+            sceneId: this.currentScene.id,
+            targetPos: [0, 0, 0],
+            deltaPos,
+            liveZOffsetM: this.liveZOffsetM,
+            worldToMujocoLocal: (p) => this.viewport.worldToMujocoLocal(p),
+          });
           this.wsClient.sendIntervention({
             action: 'drag_perturb',
             branch: branch.id,
             at_step: this.wsClient.isLiveConnected() ? this.liveSimStep : this.dagStore.getCurrentStep(),
-            entity: nativeEnt,
-            payload: { delta_pos: nativeDelta, streaming: false, released: true },
+            entity: mapped.entity,
+            payload: { delta_pos: mapped.delta_pos, streaming: false, released: true },
           });
         }
         this.diffSentConfirmed = false;
@@ -797,21 +1087,25 @@ export class StudioController {
           kind: 'apply_impulse',
           entity: entityId,
           impulseNs,
-          title: `⚡ Applied Impulse J = ${mag} N·s → ${entityId}`,
+          title: `Applied Impulse J = ${mag} N·s → ${entityId}`,
           description: `Step-aligned impulse vector (${impulseNs.map((v) => v.toFixed(2)).join(', ')}) N·s.`,
           category: 'force',
         });
-        const nativeEnt = mapStudioEntityToNative(entityId, this.currentScene.id);
-        const nativeImpulse: Vec3 = [impulseNs[0], -impulseNs[2], impulseNs[1]];
+        const mapped = mapImpulseToWire({
+          isSceneGraphActive: this.viewport.isSceneGraphActive(),
+          entityId,
+          sceneId: this.currentScene.id,
+          impulseNs,
+        });
         this.wsClient.sendIntervention({
           action: 'apply_impulse',
           branch: branch.id,
           at_step: this.wsClient.isLiveConnected() ? this.liveSimStep : this.dagStore.getCurrentStep(),
-          entity: nativeEnt,
-          payload: { impulse_ns: nativeImpulse },
+          entity: mapped.entity,
+          payload: { impulse_ns: mapped.impulse_ns },
         });
         this.diffSentConfirmed = false;
-        this.showToast(`⚡ Applied impulse J=${mag} N·s on ${entityId}`, '--sem-force');
+        this.showToast(`Applied impulse J=${mag} N·s on ${entityId}`, '--sem-force');
       },
       onDragIkGizmoTarget: (targetPos, deltaEuler) => {
         if (!canExecuteWriteAction(this.viewMode) || !this.dragIk.isActive()) return;
@@ -834,8 +1128,191 @@ export class StudioController {
 
     const active = this.dagStore.getActiveBranch();
     this.viewport.loadScene(this.currentScene, active.params.slope_deg ?? 25);
+    this.dragIk.setCoordinateFrame('three_y_up');
     this.viewport.setTool(this.tool);
     this.viewport.setOverlays(this.overlays);
+
+    this.orientationCompass = new OrientationCompass(
+      this.q<HTMLCanvasElement>('#orientationCompass'),
+      (axis) => {
+        this.viewport.setCameraPreset(axis);
+      }
+    );
+  }
+
+  private setRightTab(tab: RightRailTab): void {
+    this.activeRightTab = tab;
+    if (tab === 'events') {
+      this.unreadEventsCount = 0;
+      this.syncEventsUnreadBadge();
+    }
+    this.root.querySelectorAll<HTMLButtonElement>('[data-right-tab]').forEach((btn) => {
+      const isAct = btn.dataset.rightTab === tab;
+      btn.classList.toggle('active', isAct);
+      btn.setAttribute('aria-selected', isAct ? 'true' : 'false');
+    });
+    this.root.querySelectorAll<HTMLElement>('[data-tab-pane]').forEach((pane) => {
+      pane.classList.toggle('active', pane.dataset.tabPane === tab);
+    });
+  }
+
+  private syncEventsUnreadBadge(): void {
+    const badge = this.q('#eventsTabBadge');
+    badge.textContent = String(this.unreadEventsCount);
+    badge.classList.toggle('visible', this.unreadEventsCount > 0 && this.activeRightTab !== 'events');
+  }
+
+  private applyLoadedSceneGraph(graph: SceneGraphPayload, autoFit = true): void {
+    this.currentSceneGraph = graph;
+    this.wsClient.setLoadedSceneGraphHash(graph.scene_graph_hash);
+
+    this.offlineJointQpos = {};
+    for (const j of graph.joints) {
+      this.offlineJointQpos[j.name] = j.home_qpos;
+    }
+
+    this.viewport.loadSceneGraph(graph, false);
+    this.dragIk.setCoordinateFrame('mujoco_z_up');
+    const initialPoses = evaluateSceneGraphFK(graph, this.offlineJointQpos);
+    this.viewport.applySceneGraphPosesF32(initialPoses);
+    this.viewport.setSceneGraphVisibilityFlags(this.sceneGraphFlags);
+    if (autoFit) {
+      this.viewport.fitView(false);
+    }
+
+    this.sceneTreePanel.setGraph(graph);
+    this.jointControlPanel.setSceneGraph(graph);
+    this.q('#activeModelLabel').textContent = `▾ ${graph.scene_name}`;
+    this.q('#exportTitleText').textContent = graph.scene_name;
+
+    const dofLabel = graph.joints.length > 0 ? `${graph.joints.length}-DoF` : '0-DoF';
+    this.q('#jointSourceTag').textContent = `${dofLabel} · ${this.wsClient.isLiveConnected() ? 'LIVE WS' : graph.scene_id}`;
+
+    // Auto-hide PiP when loaded model has no cameras (SimDesigner §3.2)
+    const pipWin = this.q('#pipWindow');
+    pipWin.classList.toggle('no-cameras', graph.cameras.length === 0);
+
+    this.renderModelPresetList();
+  }
+
+  private async fetchAndApplySceneGraph(urlPath: string, expectedHash?: string): Promise<void> {
+    this.sceneFetchAbort?.abort();
+    const abort = new AbortController();
+    this.sceneFetchAbort = abort;
+    try {
+      const result = await this.apiClient.fetchSceneGraph(urlPath, expectedHash, abort.signal);
+      if (abort.signal.aborted || !result) return;
+      this.applyLoadedSceneGraph(result.graph, true);
+      this.showToast(
+        `Loaded SceneGraph: ${result.graph.scene_name} (${result.graph.joints.length} DoF${result.fromCache ? ' · cached' : ''})`,
+        '--sem-policy-ok'
+      );
+    } catch {
+      // Keep active fallback scene graph if server does not expose /api/scene-graph (0.1–0.3 server)
+    }
+  }
+
+  private async refreshPresetsFromServer(): Promise<void> {
+    const res = await this.apiClient.fetchPresets();
+    this.availablePresets = res.presets;
+    this.renderModelPresetList();
+  }
+
+  private renderModelPresetList(): void {
+    const listEl = this.q('#modelPresetList');
+    listEl.textContent = '';
+    const doc = listEl.ownerDocument;
+    for (const preset of this.availablePresets) {
+      const item = doc.createElement('button');
+      item.type = 'button';
+      item.className =
+        preset.id === this.activePresetId || preset.id === this.currentSceneGraph?.scene_id
+          ? 'model-preset-item active'
+          : 'model-preset-item';
+      item.dataset.presetId = preset.id;
+
+      const head = doc.createElement('div');
+      head.className = 'model-preset-head';
+      const title = doc.createElement('span');
+      title.textContent = preset.name;
+      const dof = doc.createElement('span');
+      dof.className = 'model-preset-dof mono';
+      dof.textContent = preset.dof_count > 0 ? `${preset.dof_count} DoF` : preset.category.toUpperCase();
+      head.append(title, dof);
+
+      const sub = doc.createElement('div');
+      sub.className = 'model-preset-sub';
+      sub.textContent = preset.subtitle;
+
+      item.append(head, sub);
+      item.addEventListener('click', () => {
+        this.q('#modelSwitcherPopover').classList.remove('open');
+        void this.handleSelectModelPreset(preset);
+      });
+      listEl.appendChild(item);
+    }
+  }
+
+  private async handleSelectModelPreset(preset: ScenePresetInfo): Promise<void> {
+    this.activePresetId = preset.id;
+    this.currentMode = preset.default_mode;
+    this.applyDocumentAttributes();
+
+    if (this.wsClient.isLiveConnected() && canExecuteWriteAction(this.viewMode)) {
+      const res = await this.apiClient.loadPreset(preset.id);
+      if (res.ok) {
+        if (res.scene_graph_url) {
+          await this.fetchAndApplySceneGraph(res.scene_graph_url, res.scene_graph_hash);
+        }
+        this.showToast(`Loaded live preset: ${preset.name}`, '--sem-policy-ok');
+        return;
+      }
+    }
+
+    // Offline high-fidelity v0.2 SceneGraph preset switch
+    const graph = getOfflineSceneGraphForPreset(preset.id);
+    this.applyLoadedSceneGraph(graph, true);
+    this.showToast(`Loaded ${preset.name} (Preview PBR SceneGraph)`, '--sem-human');
+  }
+
+  private async handleLocalModelFiles(fileList: FileList | File[]): Promise<void> {
+    if (!canExecuteWriteAction(this.viewMode)) {
+      this.showToast('Model upload is disabled in Standalone Viewer read-only mode', '--sem-force');
+      return;
+    }
+    const files = Array.from(fileList);
+    const check = validateModelUploadFiles(files);
+    if (!check.valid) {
+      this.showToast(check.error ?? 'Invalid model file', '--sem-alert');
+      return;
+    }
+
+    if (this.wsClient.isLiveConnected()) {
+      const res = await this.apiClient.uploadModelFiles(files);
+      if (!res.ok) {
+        this.showToast(`Model load failed: ${res.error ?? 'unknown error'}`, '--sem-alert');
+        return;
+      }
+      if (res.scene_graph_url) {
+        await this.fetchAndApplySceneGraph(res.scene_graph_url, res.scene_graph_hash);
+      }
+      this.showToast(`Compiled & loaded ${files[0]!.name}`, '--sem-policy-ok');
+      return;
+    }
+
+    // Offline graceful preview: pick closest fixture based on extension
+    const lower = files[0]!.name.toLowerCase();
+    const fallbackPreset = lower.endsWith('.stl') || lower.endsWith('.glb') || lower.endsWith('.obj')
+      ? 'iso9409_flange'
+      : lower.endsWith('.urdf')
+        ? 'so_arm100'
+        : 'franka_panda';
+    const graph = getOfflineSceneGraphForPreset(fallbackPreset);
+    this.applyLoadedSceneGraph({ ...graph, scene_name: `${files[0]!.name} (Preview)` }, true);
+    this.showToast(
+      `Offline Preview: connect actua-server to compile native ${files[0]!.name}`,
+      '--sem-human'
+    );
   }
 
   private setupSubscriptions(): void {
@@ -852,13 +1329,18 @@ export class StudioController {
         this.renderAuthorityBadge(snap);
         this.q<HTMLElement>('#viewportWrap').dataset.controlState = snap.controlState;
 
-        // P2-2: Sync Drag-IK lifecycle with server-initiated HUMAN_TAKEOVER transitions
+        // P2-2 / P1-3: Sync Drag-IK lifecycle with server-initiated HUMAN_TAKEOVER transitions
         const curFrame = this.getCurrentActiveFrame();
+        const initEeForSync: Vec3 = this.viewport.isSceneGraphActive()
+          ? (this.viewport.sceneGraphRenderer.getTargetWorldPosMj(
+              this.jointControlPanel.getSelectedIkTarget()
+            ) ?? [0.25, 0.0, 0.45])
+          : (curFrame.eePos ?? [0.22, 0.28, 0.02]);
         const ikSync = syncDragIkForControlState(
           this.dragIk,
           snap.controlState,
           this.viewMode,
-          curFrame.eePos ?? [0.22, 0.28, 0.02],
+          initEeForSync,
           curFrame.gripperOpen ?? 0.65
         );
         if (ikSync === 'activated') {
@@ -887,9 +1369,32 @@ export class StudioController {
           this.handleTakeoverHandoffCompleted();
         }
       },
+      onSceneGraphRequired: (meta) => {
+        void this.fetchAndApplySceneGraph(meta.url, meta.hash);
+      },
+      onSceneGraphInvalidated: (msg) => {
+        this.showToast(`Scene graph updated (${msg.reason}) · hot-reloading...`, '--sem-human');
+      },
       onPoseFrame: (frame) => {
         this.livePoseFrame = frame;
         this.liveSimStep = frame.sim_step;
+
+        // WS 0.4.0 fast path (P2-4): reuse decoded Float32Array buffers from decodeServerMessage()
+        if (this.viewport.isSceneGraphActive()) {
+          const decoded =
+            frame.decoded_body_poses ??
+            (frame.body_poses_f32_b64 ? decodeFloat32ArrayBase64(frame.body_poses_f32_b64) : null);
+          if (decoded) {
+            this.viewport.applySceneGraphPosesF32(decoded, frame.ee_sites);
+          }
+        }
+        const qpos =
+          frame.decoded_joint_qpos ??
+          (frame.joint_qpos_f32_b64 ? decodeFloat32ArrayBase64(frame.joint_qpos_f32_b64) : null);
+        if (qpos) {
+          this.jointControlPanel.syncLiveJointPositions(qpos, null);
+        }
+
         const adapted = adaptNativePoseFrame(
           frame,
           this.currentScene.id,
@@ -910,8 +1415,9 @@ export class StudioController {
         this.renderAuthorityBadge(this.wsClient.getSnapshot());
       },
       onJointTelemetryFrame: (jointFrame) => {
-        if (this.currentMode === 'C' && this.viewMode === 'workspace') {
+        if (this.viewMode === 'workspace') {
           this.jointTelemetryPanel.update(jointFrame);
+          this.jointControlPanel.syncLiveJointPositions(null, jointFrame.joints);
           this.q('#jointSourceTag').textContent = `${jointFrame.joints.length}-DoF · LIVE WS`;
         }
       },
@@ -919,6 +1425,10 @@ export class StudioController {
         this.liveHumanDiff = diffMsg;
         this.diffSentConfirmed = false;
         this.focusDiffCardOnNextRender = true;
+        if (this.activeRightTab !== 'events') {
+          this.unreadEventsCount += 1;
+          this.syncEventsUnreadBadge();
+        }
         this.renderEventsAndDiff();
         this.showToast(`Intervention Diff ready (${diffMsg.diff_id} · ~${diffMsg.token_estimate} tok)`, '--sem-human');
       },
@@ -947,9 +1457,14 @@ export class StudioController {
             '--sem-agent'
           );
         } else if (msg.type === 'session_hello') {
-          const inferredScene = inferSceneFromServerHello(msg.scene_id, msg.scene_name);
-          if (inferredScene && inferredScene !== this.currentScene.id) {
-            this.switchScene(inferredScene, true);
+          if (!msg.scene_graph_url) {
+            // Backward compatibility with WS 0.1.0–0.3.0 servers without /api/scene-graph
+            const inferredScene = inferSceneFromServerHello(msg.scene_id, msg.scene_name);
+            if (inferredScene && inferredScene !== this.currentScene.id) {
+              this.switchScene(inferredScene, true);
+            }
+          } else {
+            void this.refreshPresetsFromServer();
           }
           if (Number.isFinite(msg.dt_ns) && msg.dt_ns > 0) {
             this.dagStore.syncTiming(msg.dt_ns / 1e9, msg.duration_s);
@@ -1035,9 +1550,11 @@ export class StudioController {
 
   private handleDragIkTarget(cmd: DragIkTargetCmd): void {
     if (!canExecuteWriteAction(this.viewMode)) return;
-    const wireCmd = this.wsClient.isLiveConnected()
-      ? mapStudioDragIkToNative(cmd, this.currentScene.id, this.liveZOffsetM)
-      : cmd;
+    // When SceneGraphRenderer is active, Drag-IK gizmo already operates in MuJoCo Z-up natively!
+    const wireCmd =
+      this.wsClient.isLiveConnected() && !this.viewport.isSceneGraphActive()
+        ? mapStudioDragIkToNative(cmd, this.currentScene.id, this.liveZOffsetM)
+        : cmd;
     this.wsClient.sendDragIkTarget(wireCmd);
     const gripPct = Math.round(cmd.gripper_open * 100);
     const srcLabel = cmd.source === 'mouse_gizmo' ? 'GIZMO' : cmd.source === 'gamepad' ? 'GAMEPAD' : 'KB';
@@ -1050,6 +1567,7 @@ export class StudioController {
     if (this.viewMode !== 'workspace') return;
 
     this.setRailCollapsed('right', false, true);
+    this.setRightTab('events');
     this.focusDiffCardOnNextRender = true;
     this.renderEventsAndDiff();
   }
@@ -1118,6 +1636,7 @@ export class StudioController {
     this.dagStore.loadScene(this.currentScene);
     const active = this.dagStore.getActiveBranch();
     this.viewport.loadScene(this.currentScene, active.params.slope_deg ?? 25);
+    this.dragIk.setCoordinateFrame('three_y_up');
     this.viewport.setTool(this.tool);
     this.viewport.setOverlays(this.overlays);
     this.applyDocumentAttributes();
@@ -1142,6 +1661,12 @@ export class StudioController {
       this.syncAllStaticUi();
       this.viewport.resize();
     }
+    const presetForMode =
+      mode === 'A' ? 'physics_lab' : mode === 'B' ? 'iso9409_flange' : 'franka_panda';
+    this.activePresetId = presetForMode;
+    if (!this.wsClient.isLiveConnected()) {
+      this.applyLoadedSceneGraph(getOfflineSceneGraphForPreset(presetForMode), true);
+    }
     this.showToast(
       `Mode ${mode}: ${mode === 'A' ? 'Physics Lab' : mode === 'B' ? 'Structure Inspect' : 'Embodied Loop'}`
     );
@@ -1150,8 +1675,10 @@ export class StudioController {
   private toggleTakeover(force?: boolean): void {
     // P1-5: Strictly block takeover in read-only Standalone Viewer Mode
     if (this.viewMode === 'export') return;
-    if (this.currentMode !== 'C') {
-      this.showToast('Takeover is available in Mode C (Embodied).');
+    const hasArticulation =
+      this.currentMode === 'C' || (this.currentSceneGraph?.joints.length ?? 0) > 0;
+    if (!hasArticulation) {
+      this.showToast('Drag-IK Takeover requires an articulated robot model (Mode C or N-DoF robot).');
       return;
     }
     const snap = this.wsClient.getSnapshot();
@@ -1165,7 +1692,10 @@ export class StudioController {
 
     if (next) {
       const currentFrame = this.getCurrentActiveFrame();
-      const initEe: Vec3 = currentFrame.eePos ?? [0.22, 0.28, 0.02];
+      const selectedTarget = this.jointControlPanel.getSelectedIkTarget();
+      const initEe: Vec3 = this.viewport.isSceneGraphActive()
+        ? (this.viewport.sceneGraphRenderer.getTargetWorldPosMj(selectedTarget) ?? [0.25, 0.0, 0.45])
+        : (currentFrame.eePos ?? [0.22, 0.28, 0.02]);
       const initGrip = currentFrame.gripperOpen ?? 0.65;
       this.dragIk.activate(initEe, initGrip);
       this.takeoverStartS = this.dagStore.getState().current_time_s;
@@ -1174,15 +1704,19 @@ export class StudioController {
       this.playing = false;
       this.syncPlayButtons();
       this.wsClient.setLocalControlState('HUMAN_TAKEOVER');
+      const takeoverEntity = this.viewport.isSceneGraphActive()
+        ? (selectedTarget || this.currentSceneGraph?.scene_id || 'robot')
+        : mapStudioEntityToNative('robot_arm', this.currentScene.id);
       this.wsClient.sendIntervention({
         action: 'takeover_start',
         branch: this.dagStore.getActiveBranch().id,
         at_step: this.wsClient.isLiveConnected() ? this.liveSimStep : this.dagStore.getCurrentStep(),
         actor: 'human:teleop_ik',
-        entity: mapStudioEntityToNative('robot_arm', this.currentScene.id),
+        entity: takeoverEntity,
       });
       btnPip.classList.add('active');
       btnPip.textContent = 'Hand Back';
+      this.jointControlPanel.setDragIkActive(true);
       bannerTitle.textContent = 'HUMAN TAKEOVER ACTIVE';
       handBackBtn.textContent = `Hand Back (Shift+T · ${this.handoffBlendMs}ms)`;
       handBackBtn.style.display = 'inline-flex';
@@ -1245,6 +1779,7 @@ export class StudioController {
       this.diffSentConfirmed = false;
       btnPip.classList.remove('active');
       btnPip.textContent = 'Takeover';
+      this.jointControlPanel.setDragIkActive(false);
       bannerTitle.textContent = `${isLive ? 'HANDOFF_BLENDING' : 'PREVIEW · HANDOFF_BLENDING'} · ${blendMs}ms (reset_action_chunk=true)`;
       handBackBtn.style.display = 'none';
       this.q('#handoffProgressFill').style.width = '0%';
@@ -1256,10 +1791,21 @@ export class StudioController {
     }
   }
 
+  private syncReadOnlyWriteControls(): void {
+    const isReadOnly = this.viewMode === 'export';
+    this.q<HTMLButtonElement>('#btnImportLocalModel').disabled = isReadOnly;
+    this.q<HTMLInputElement>('#localModelFileInput').disabled = isReadOnly;
+    if (isReadOnly) {
+      this.q('#modelSwitcherPopover').classList.remove('open');
+    }
+  }
+
   private setViewMode(mode: 'workspace' | 'export'): void {
     this.viewMode = mode;
     document.documentElement.dataset.view = mode;
     this.dragIk.setReadOnly(mode === 'export');
+    this.jointControlPanel.setReadOnly(mode === 'export');
+    this.syncReadOnlyWriteControls();
     if (mode === 'export') {
       this.paramPanel.cancelPendingCommits();
       this.resetTakeoverUiState();
@@ -1297,6 +1843,8 @@ export class StudioController {
       activeFrames,
       baselineFrames,
       diff,
+      sceneGraph: this.currentSceneGraph,
+      jointQpos: this.offlineJointQpos,
     });
     const safeName = `${this.currentScene.id}-${activeBranch.id}.viewer.html`;
     downloadHtmlSnapshot(safeName, html);
@@ -1333,25 +1881,50 @@ export class StudioController {
     if (e.code === 'Space') {
       e.preventDefault();
       this.togglePlayback();
+    } else if (e.shiftKey && (e.code === 'Digit1' || e.code === 'Digit2' || e.code === 'Digit3' || e.code === 'Digit4')) {
+      const presetMap: Record<string, CameraPreset> = {
+        Digit1: 'iso',
+        Digit2: 'top',
+        Digit3: 'front',
+        Digit4: 'side',
+      };
+      this.viewport.setCameraPreset(presetMap[e.code] ?? 'iso');
+    } else if (!e.shiftKey && key === '1') {
+      this.toggleSceneGraphLayer('visual');
+    } else if (!e.shiftKey && key === '2') {
+      this.toggleSceneGraphLayer('collision');
+    } else if (!e.shiftKey && key === '3') {
+      this.toggleSceneGraphLayer('wireframe');
+    } else if (!e.shiftKey && key === '4') {
+      this.toggleSceneGraphLayer('joints');
+    } else if (!e.shiftKey && key === '5') {
+      this.toggleOverlay('forces');
+    } else if (!e.shiftKey && key === '6') {
+      this.toggleOverlay('com');
     } else if (key === 'v') {
       this.tool = 'select';
       this.viewport.setTool('select');
       this.syncToolButtons();
+      this.updateProbeHint(true);
     } else if (key === 'g') {
       this.tool = 'push';
       this.viewport.setTool('push');
       this.syncToolButtons();
-    } else if (key === 'f') {
+      this.updateProbeHint(true);
+    } else if (key === 'f' && e.shiftKey) {
       this.tool = 'force';
       this.viewport.setTool('force');
       this.syncToolButtons();
+      this.updateProbeHint(true);
+    } else if (key === 'f') {
+      this.viewport.fitView(true);
     } else if (key === 'o') {
       this.viewport.toggleObstacleVisibility();
     } else if (key === 'm') {
       this.tool = 'probe';
       this.viewport.setTool('probe');
       this.syncToolButtons();
-      this.updateProbeHint();
+      this.updateProbeHint(true);
     } else if (key === 'c') {
       this.toggleOverlay('ghost');
     } else if (key === 'r') {
@@ -1384,6 +1957,84 @@ export class StudioController {
     this.q<HTMLSelectElement>('#sceneSelect').addEventListener('change', (e) => {
       const id = (e.target as HTMLSelectElement).value as SceneId;
       this.switchScene(id, true);
+    });
+
+    // Model Switcher Popover & Local Model File Picker
+    const modelPopover = this.q('#modelSwitcherPopover');
+    this.q('#btnModelSwitcher').addEventListener('click', () => {
+      modelPopover.classList.toggle('open');
+      if (modelPopover.classList.contains('open')) {
+        this.renderModelPresetList();
+      }
+    });
+    this.q('#btnCloseModelPopover').addEventListener('click', () => {
+      modelPopover.classList.remove('open');
+    });
+    const fileInput = this.q<HTMLInputElement>('#localModelFileInput');
+    this.q('#btnImportLocalModel').addEventListener('click', () => {
+      if (!canExecuteWriteAction(this.viewMode)) return;
+      modelPopover.classList.remove('open');
+      fileInput.click();
+    });
+    fileInput.addEventListener('change', () => {
+      if (fileInput.files && fileInput.files.length > 0) {
+        void this.handleLocalModelFiles(fileInput.files);
+        fileInput.value = '';
+      }
+    });
+
+    // Global Drag & Drop model import overlay (strictly blocked in read-only Standalone mode)
+    const viewportWrap = this.q('#viewportWrap');
+    const dropOverlay = this.q('#dropOverlay');
+    viewportWrap.addEventListener('dragenter', (e) => {
+      if (!canExecuteWriteAction(this.viewMode)) return;
+      e.preventDefault();
+      this.dragDropDepth += 1;
+      dropOverlay.classList.add('active');
+    });
+    viewportWrap.addEventListener('dragover', (e) => {
+      if (!canExecuteWriteAction(this.viewMode)) return;
+      e.preventDefault();
+    });
+    viewportWrap.addEventListener('dragleave', () => {
+      this.dragDropDepth = Math.max(0, this.dragDropDepth - 1);
+      if (this.dragDropDepth === 0) {
+        dropOverlay.classList.remove('active');
+      }
+    });
+    viewportWrap.addEventListener('drop', (e) => {
+      e.preventDefault();
+      this.dragDropDepth = 0;
+      dropOverlay.classList.remove('active');
+      if (!canExecuteWriteAction(this.viewMode)) return;
+      if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+        void this.handleLocalModelFiles(e.dataTransfer.files);
+      }
+    });
+
+    // Right Rail 3-Tab switching
+    this.root.querySelectorAll<HTMLButtonElement>('[data-right-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const tab = btn.dataset.rightTab as RightRailTab;
+        this.setRightTab(tab);
+      });
+    });
+
+    // Viewport Inspect Bar: SceneGraph layer toggles & Camera presets
+    this.root.querySelectorAll<HTMLButtonElement>('[data-sg-layer]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const layer = btn.dataset.sgLayer as keyof SceneGraphVisibilityFlags;
+        this.toggleSceneGraphLayer(layer);
+      });
+    });
+    this.q('#btnFitView').addEventListener('click', () => {
+      this.viewport.fitView(true);
+    });
+    this.root.querySelectorAll<HTMLButtonElement>('[data-cam-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const preset = btn.dataset.camPreset as CameraPreset;
+        this.viewport.setCameraPreset(preset);
+      });
     });
 
     this.root.querySelectorAll<HTMLButtonElement>('[data-set-mode]').forEach((btn) => {
@@ -1474,7 +2125,7 @@ export class StudioController {
         this.tool = t;
         this.viewport.setTool(t);
         this.syncToolButtons();
-        this.updateProbeHint();
+        this.updateProbeHint(true);
       });
     });
 
@@ -1659,6 +2310,7 @@ export class StudioController {
       if (!url) return;
       // P1-3: Clear stale exportPendingFormat / old server Diff & Export state before connecting
       this.resetLiveSessionUiState();
+      this.apiClient.setBaseUrlFromWsUrl(url);
       this.wsClient.connect(url);
       this.showToast(`Connecting to ${url}...`);
     });
@@ -1689,6 +2341,12 @@ export class StudioController {
     window.addEventListener('keydown', this.boundKeyDown);
   }
 
+  private toggleSceneGraphLayer(layer: keyof SceneGraphVisibilityFlags): void {
+    this.sceneGraphFlags[layer] = !this.sceneGraphFlags[layer];
+    this.viewport.setSceneGraphVisibilityFlags(this.sceneGraphFlags);
+    this.syncOverlayButtons();
+  }
+
   private toggleOverlay(key: keyof PhysicsOverlayFlags): void {
     this.overlays[key] = !this.overlays[key];
     this.viewport.setOverlays(this.overlays);
@@ -1697,8 +2355,12 @@ export class StudioController {
 
   private syncAllStaticUi(): void {
     this.q<HTMLSelectElement>('#sceneSelect').value = this.currentScene.id;
-    this.q('#exportTitleText').textContent = this.currentScene.exportTitle;
+    this.q('#exportTitleText').textContent = resolveExportTitleText(
+      this.currentSceneGraph,
+      this.currentScene
+    );
     this.q('#exportSubtitleText').textContent = this.currentScene.subtitle;
+    this.syncReadOnlyWriteControls();
 
     this.root.querySelectorAll<HTMLButtonElement>('[data-set-mode]').forEach((b) => {
       b.classList.toggle('active', b.dataset.setMode === this.currentMode);
@@ -1731,8 +2393,13 @@ export class StudioController {
 
   private syncThemeButtons(): void {
     const isDark = this.themeManager.getTheme() === 'dark';
-    this.q('#btnToggleTheme').textContent = isDark ? '☾ Dark' : '☀ Light';
-    this.q('#btnExportTheme').textContent = isDark ? '☾' : '☀';
+    setButtonIconAndLabel(
+      this.q('#btnToggleTheme'),
+      isDark ? 'moon' : 'sun',
+      isDark ? 'Dark' : 'Light',
+      13
+    );
+    setButtonIconAndLabel(this.q('#btnExportTheme'), isDark ? 'moon' : 'sun', undefined, 13);
   }
 
   private syncToolButtons(): void {
@@ -1744,6 +2411,10 @@ export class StudioController {
   }
 
   private syncOverlayButtons(): void {
+    this.root.querySelectorAll<HTMLButtonElement>('[data-sg-layer]').forEach((b) => {
+      const key = b.dataset.sgLayer as keyof SceneGraphVisibilityFlags;
+      b.classList.toggle('on', Boolean(this.sceneGraphFlags[key]));
+    });
     this.root.querySelectorAll<HTMLButtonElement>('[data-ov]').forEach((b) => {
       b.classList.toggle('on', !!this.overlays[b.dataset.ov as keyof PhysicsOverlayFlags]);
     });
@@ -1751,15 +2422,20 @@ export class StudioController {
       b.classList.toggle('on', !!this.overlays[b.dataset.ovSync as keyof PhysicsOverlayFlags]);
     });
     const ghostBtn = this.q('#btnGhostToggle');
-    ghostBtn.textContent = this.overlays.ghost ? '◉ Ghost Diff: ON' : '○ Ghost Diff: OFF';
+    setButtonIconAndLabel(
+      ghostBtn,
+      this.overlays.ghost ? 'ghost-on' : 'ghost-off',
+      this.overlays.ghost ? 'Ghost Diff: ON' : 'Ghost Diff: OFF',
+      12
+    );
     ghostBtn.classList.toggle('active-human', this.overlays.ghost);
     this.q('#expToggleGhost').classList.toggle('active', this.overlays.ghost);
   }
 
   private syncPlayButtons(): void {
-    const icon = this.playing ? '⏸' : '▶';
-    this.q('#btnPlayPause').textContent = icon;
-    this.q('#expPlayBtn').textContent = icon;
+    const iconName = this.playing ? 'pause' : 'play';
+    setButtonIconAndLabel(this.q('#btnPlayPause'), iconName, undefined, 13);
+    setButtonIconAndLabel(this.q('#expPlayBtn'), iconName, undefined, 13);
   }
 
   private syncExportBranchButtons(): void {
@@ -1822,10 +2498,17 @@ export class StudioController {
       simulatedBlend: snap.handoff.active && snap.handoff.simulated,
       remainingMs: snap.handoff.remainingMs,
     });
+    const compactProv = formatCompactProvenanceLabel(snap.authority, snap.platformTag, {
+      simulatedBlend: snap.handoff.active && snap.handoff.simulated,
+      remainingMs: snap.handoff.remainingMs,
+    });
     const isNative = snap.authority === 'native' && Boolean(snap.platformTag);
 
     expProv.textContent = formatProvenanceLabel(snap.authority, snap.platformTag);
     expProv.classList.toggle('native', isNative);
+    badge.title = isNative
+      ? `Authoritative Native Backend: ${snap.platformTag}`
+      : 'Data source & 200ms authority handoff (Preview)';
 
     if (snap.handoff.active && snap.handoff.simulated) {
       badge.className = 'authority-badge blending mono';
@@ -1838,14 +2521,14 @@ export class StudioController {
     } else if (isNative) {
       badge.className = 'authority-badge native mono';
       dot.className = 'pulse-dot';
-      label.textContent = honestProv;
+      label.textContent = compactProv;
     } else {
       badge.className = 'authority-badge preview mono';
       dot.className = 'pulse-dot cyan';
       label.textContent =
         snap.status === 'connecting' || snap.status === 'reconnecting'
           ? `WS ${snap.status}...`
-          : 'Preview · Offline';
+          : 'Preview';
     }
 
     this.q('#wsStatusText').textContent = `${snap.status}${snap.lastError ? ` (${snap.lastError})` : ''}`;
@@ -1855,84 +2538,9 @@ export class StudioController {
   }
 
   private renderSceneTree(): void {
-    const container = this.q('#sceneTreeContainer');
-    container.textContent = '';
-
-    const groupsOrder: EntityGroupName[] = [
-      'Articulations',
-      'Dynamic Bodies',
-      'Static Fixtures',
-      'Sensors & Probes',
-    ];
-
-    for (const groupName of groupsOrder) {
-      const items = this.currentScene.entities.filter((e) => e.group === groupName);
-      if (items.length === 0) continue;
-
-      const groupEl = document.createElement('div');
-      groupEl.className = 'tree-group';
-
-      const titleEl = document.createElement('div');
-      titleEl.className = 'tree-group-title';
-      titleEl.textContent = `▾ ${groupName}`;
-      groupEl.appendChild(titleEl);
-
-      for (const it of items) {
-        const selected = it.id === this.selectedEntityId;
-        const hidden = this.hiddenEntities.has(it.id);
-
-        const itemEl = document.createElement('div');
-        itemEl.className = selected ? 'tree-item selected' : 'tree-item';
-        itemEl.dataset.entity = it.id;
-
-        const left = document.createElement('div');
-        left.className = 'tree-item-left';
-        const tag = document.createElement('span');
-        tag.className = 'tree-tag';
-        tag.style.background = `var(${it.accentVar})`;
-        const name = document.createElement('span');
-        name.className = 'tree-item-name';
-        name.textContent = it.label;
-        left.append(tag, name);
-
-        const actions = document.createElement('div');
-        actions.className = 'tree-actions';
-        if (it.isStatic) {
-          const lock = document.createElement('span');
-          lock.className = 'tree-lock';
-          lock.title = 'Static fixture';
-          lock.textContent = '🔒';
-          actions.appendChild(lock);
-        }
-        const eyeBtn = document.createElement('button');
-        eyeBtn.className = hidden ? 'tree-eye off' : 'tree-eye';
-        eyeBtn.type = 'button';
-        eyeBtn.title = 'Toggle visibility';
-        eyeBtn.textContent = hidden ? 'OFF' : 'ON';
-        eyeBtn.addEventListener('click', (e) => {
-          e.stopPropagation();
-          const nextVisible = this.hiddenEntities.has(it.id);
-          if (nextVisible) this.hiddenEntities.delete(it.id);
-          else this.hiddenEntities.add(it.id);
-          this.viewport.setEntityVisibility(it.id, nextVisible);
-          this.renderSceneTree();
-        });
-        actions.appendChild(eyeBtn);
-
-        itemEl.append(left, actions);
-        itemEl.addEventListener('click', () => {
-          this.selectedEntityId = it.id;
-          this.viewport.setSelectedEntity(it.id);
-          this.renderSceneTree();
-          this.updateProbeHint();
-        });
-        groupEl.appendChild(itemEl);
-      }
-
-      container.appendChild(groupEl);
+    if (this.currentSceneGraph) {
+      this.sceneTreePanel.renderNodes();
     }
-
-    this.q('#entityCount').textContent = `${this.currentScene.entities.length} entities`;
   }
 
   /**
@@ -2148,9 +2756,10 @@ export class StudioController {
     }
   }
 
-  private updateProbeHint(): void {
+  private updateProbeHint(flashTransient = false): void {
     const label = this.q('#contextLabel');
     const text = this.q('#contextText');
+
     if (this.tool === 'probe') {
       const frame = this.getCurrentActiveFrame();
       const body = frame.bodies.find((b) => b.entity === this.selectedEntityId);
@@ -2158,18 +2767,35 @@ export class StudioController {
       if (body) {
         const speed = Math.hypot(body.lin_vel[0], body.lin_vel[1], body.lin_vel[2]);
         text.textContent = `${body.entity} · pos=(${body.pos.map((v) => v.toFixed(2)).join(', ')})m · |v|=${speed.toFixed(2)}m/s · F=${frame.telemetry.contact_force_n.toFixed(1)}N`;
-        return;
+      } else {
+        text.textContent = 'Click any body to inspect real-time position, speed, and contact force';
       }
+      if (flashTransient) this.flashContextPill(2500);
+      return;
     }
+
     label.textContent = this.tool.toUpperCase();
     const hints: Record<ViewportTool, string> = {
-      select: 'Click any entity to inspect & highlight · Drag background to orbit 3D viewport',
-      push: 'Drag dynamic body to apply spring-damper perturbation & auto-fork branch',
-      force: 'Pull outward from any dynamic body (or Alt+Drag) to apply impulse vector J (N·s)',
+      select: 'Click any body to inspect & highlight · Drag background to orbit',
+      push: 'Drag dynamic body to apply spring-damper perturbation & auto-fork',
+      force: 'Pull outward from any dynamic body (or Alt+Drag) for impulse vector J',
       obstacle: 'Toggle secondary obstacle / test mass visibility',
       probe: 'Inspect real-time CoM position, speed, and contact force readout',
     };
     text.textContent = hints[this.tool];
+    if (flashTransient) {
+      this.flashContextPill(2500);
+    }
+  }
+
+  private flashContextPill(durationMs = 2500): void {
+    const pill = this.q('#contextPill');
+    pill.classList.add('visible');
+    if (this.contextHintTimer !== null) clearTimeout(this.contextHintTimer);
+    this.contextHintTimer = setTimeout(() => {
+      this.contextHintTimer = null;
+      pill.classList.remove('visible');
+    }, durationMs);
   }
 
   private getCurrentActiveFrame(): SimFrame {
@@ -2394,11 +3020,18 @@ export class StudioController {
         eeQuatOverride: ikState?.quat ?? null,
         gripperOpenOverride: ikState?.gripperOpen ?? null,
         shadowEePos,
+        selectedIkTarget: this.jointControlPanel.getSelectedIkTarget(),
+        suppressLegacyOverlays: !isLive,
         isReadOnly: this.viewMode === 'export',
         nowMs,
       });
 
-      if (this.currentMode === 'C') {
+      this.orientationCompass.update(
+        this.viewport.getCameraQuaternion(),
+        this.themeManager.getTheme() === 'light'
+      );
+
+      if ((this.currentSceneGraph?.cameras.length ?? 0) > 0 || this.currentMode === 'C') {
         const livePolicy = isLive ? this.wsClient.getLatestPolicyStatus() : null;
         this.pipController.render({
           frame: activeFrame,
@@ -2463,6 +3096,10 @@ export class StudioController {
       clearTimeout(this.toastTimer);
       this.toastTimer = null;
     }
+    if (this.contextHintTimer !== null) {
+      clearTimeout(this.contextHintTimer);
+      this.contextHintTimer = null;
+    }
     if (this.resizeTimer !== null) {
       clearTimeout(this.resizeTimer);
       this.resizeTimer = null;
@@ -2471,7 +3108,12 @@ export class StudioController {
       clearTimeout(this.diffHighlightTimer);
       this.diffHighlightTimer = null;
     }
+    this.sceneFetchAbort?.abort();
+    this.sceneFetchAbort = null;
     window.removeEventListener('keydown', this.boundKeyDown);
+    this.orientationCompass.dispose();
+    this.sceneTreePanel.dispose();
+    this.jointControlPanel.dispose();
     this.paramPanel.dispose();
     this.dragIk.deactivate();
     this.unsubscribeDag?.();

@@ -1,4 +1,5 @@
 import { PhysicsParamSpec } from '../sim/types';
+import { createSvgIcon } from './icons';
 
 export const DEFAULT_PARAM_COMMIT_DEBOUNCE_MS = 600;
 
@@ -213,7 +214,10 @@ export class ParamSliderPanel {
       resetBtn.type = 'button';
       resetBtn.dataset.resetParam = spec.key;
       resetBtn.title = `Reset to baseline ${spec.defaultValue}`;
-      resetBtn.textContent = '↺';
+      if (typeof resetBtn.setAttribute === 'function') {
+        resetBtn.setAttribute('aria-label', `Reset ${spec.label}`);
+      }
+      resetBtn.appendChild(createSvgIcon(doc, 'reset', 12));
 
       const valEl = doc.createElement('span');
       valEl.className = 'param-val';

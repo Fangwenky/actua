@@ -595,7 +595,21 @@ export interface RobotCameraPipElements {
   stateBadgeEl: HTMLElement;
   provenanceBadgeEl: HTMLElement;
   viewTabs: NodeListOf<HTMLButtonElement> | HTMLButtonElement[];
+  /** v0.2 optional dock-to-right-rail button & host container */
+  dockBtn?: HTMLButtonElement | null;
+  dockHost?: HTMLElement | null;
 }
+
+export interface RobotCameraPipOptions {
+  /** When true, PiP starts collapsed as a 220x30px bottom-left capsule (SimDesigner v0.2 §3.2). */
+  defaultCollapsed?: boolean;
+  onDockChange?: (docked: boolean) => void;
+}
+
+export const PIP_CAPSULE_WIDTH_PX = 220;
+export const PIP_CAPSULE_HEIGHT_PX = 30;
+export const PIP_EXPANDED_WIDTH_PX = 236;
+export const PIP_EXPANDED_HEIGHT_PX = 166;
 
 interface DecodedFrameEntry {
   signature: string;
@@ -647,20 +661,27 @@ export class RobotCameraPipController {
   private abortController = new AbortController();
   private camView: PipCameraView = 'wrist';
   private colormap: DepthColormap = 'turbo';
+  private lastBadges: PipPolicyBadges | null = null;
   private collapsed = false;
+  private docked = false;
   private disposed = false;
   private hasCustomPosition = false;
-  private customX = 14;
-  private customY = 14;
+  private customX = 12;
+  private customY = 12;
+  private onDockChange?: (docked: boolean) => void;
   private channelSlots = new Map<string, CameraChannelSlot>();
   private depthColorCache = new Map<string, ImageData>();
   private depthScratchCanvas: HTMLCanvasElement | null = null;
   private resizeObserver: ResizeObserver | null = null;
 
-  constructor(els: RobotCameraPipElements) {
+  constructor(els: RobotCameraPipElements, options: RobotCameraPipOptions = {}) {
     this.els = els;
+    this.onDockChange = options.onDockChange;
     this.bindEvents();
     this.syncControlsUi();
+    if (options.defaultCollapsed) {
+      this.setCollapsed(true);
+    }
   }
 
   getView(): PipCameraView {
@@ -686,12 +707,46 @@ export class RobotCameraPipController {
     return this.collapsed;
   }
 
+  isDocked(): boolean {
+    return this.docked;
+  }
+
+  setDocked(docked: boolean): void {
+    if (!this.els.dockHost) return;
+    if (this.docked === docked) return;
+    this.docked = docked;
+    this.els.pipWindow.classList.toggle('docked', docked);
+    if (docked) {
+      this.hasCustomPosition = false;
+      this.els.pipWindow.style.left = '';
+      this.els.pipWindow.style.top = '';
+      this.els.pipWindow.style.right = '';
+      this.els.pipWindow.style.bottom = '';
+      this.setCollapsed(false);
+      this.els.dockHost.appendChild(this.els.pipWindow);
+    } else {
+      this.els.viewportWrap.appendChild(this.els.pipWindow);
+    }
+    if (this.els.dockBtn) {
+      this.els.dockBtn.classList.toggle('active', docked);
+      this.els.dockBtn.title = docked ? 'Undock PiP to viewport corner' : 'Dock PiP to right rail';
+    }
+    this.onDockChange?.(docked);
+  }
+
   setCollapsed(collapsed: boolean): void {
     this.collapsed = collapsed;
     this.els.pipWindow.classList.toggle('collapsed', collapsed);
     this.els.collapseBtn.textContent = collapsed ? '▸' : '▾';
     this.els.collapseBtn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
-    this.clampCurrentPositionToViewport();
+    if (this.lastBadges) {
+      this.els.policyMetricsEl.textContent = collapsed
+        ? this.lastBadges.hzText
+        : `${this.lastBadges.hzText} · ${this.lastBadges.latencyText}`;
+    }
+    if (!this.docked) {
+      this.clampCurrentPositionToViewport();
+    }
   }
 
   clearDecodedFrames(): void {
@@ -724,8 +779,11 @@ export class RobotCameraPipController {
     if (this.disposed) return;
 
     const badges = formatPipPolicyBadges(input.policyStatus, input.controlState);
+    this.lastBadges = badges;
     this.els.policyNameEl.textContent = badges.policyName;
-    this.els.policyMetricsEl.textContent = `${badges.hzText} · ${badges.latencyText}`;
+    this.els.policyMetricsEl.textContent = this.collapsed
+      ? badges.hzText
+      : `${badges.hzText} · ${badges.latencyText}`;
     this.els.chunkBadgeEl.textContent = badges.chunkText;
     this.els.clockBadgeEl.textContent = badges.clockMode;
     this.els.stateBadgeEl.textContent = badges.stateLabel;
@@ -982,6 +1040,16 @@ export class RobotCameraPipController {
       { signal }
     );
 
+    if (this.els.dockBtn) {
+      this.els.dockBtn.addEventListener(
+        'click',
+        () => {
+          this.setDocked(!this.docked);
+        },
+        { signal }
+      );
+    }
+
     const tabs = Array.from(this.els.viewTabs);
     for (const tab of tabs) {
       tab.addEventListener(
@@ -1003,6 +1071,7 @@ export class RobotCameraPipController {
     this.els.dragHandle.addEventListener(
       'pointerdown',
       (e) => {
+        if (this.docked) return;
         if ((e.target as HTMLElement | null)?.closest('button')) return;
         const rect = this.els.pipWindow.getBoundingClientRect();
         const parent = this.els.viewportWrap.getBoundingClientRect();

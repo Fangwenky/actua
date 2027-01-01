@@ -62,6 +62,33 @@ export function formatProvenanceLabel(
   return 'Preview';
 }
 
+/**
+ * Compact topbar provenance badge (SimDesigner v0.2 §3.2):
+ * Condenses verbose tags like `linux-x86_64-mj4.2.0` -> `Native · MJ 4.2`
+ * while preserving the full `platform_tag` for tooltips/popovers and strictly
+ * honoring Risk R1 (always `Preview` offline or without a non-empty tag).
+ */
+export function formatCompactProvenanceLabel(
+  authority: AuthoritySource,
+  platformTag?: string | null,
+  options?: { simulatedBlend?: boolean; remainingMs?: number }
+): string {
+  if (options?.simulatedBlend) {
+    return formatProvenanceLabel(authority, platformTag, options);
+  }
+  const cleanTag =
+    typeof platformTag === 'string' && platformTag.trim().length > 0 ? platformTag.trim() : null;
+  if (authority !== 'native' || cleanTag === null) {
+    return 'Preview';
+  }
+  const mjMatch = cleanTag.match(/mj(\d+\.\d+)/i);
+  if (mjMatch) {
+    return `Native · MJ ${mjMatch[1]}`;
+  }
+  const shortTag = cleanTag.length > 14 ? `${cleanTag.slice(0, 14)}` : cleanTag;
+  return `Native · ${shortTag}`;
+}
+
 const WRITE_SHORTCUT_KEYS = new Set([
   'v',
   'g',
@@ -79,7 +106,7 @@ const WRITE_SHORTCUT_KEYS = new Set([
   ']',
 ]);
 const DRAG_IK_KEYS = new Set(['w', 'a', 's', 'd', 'q', 'e']);
-const READONLY_SHORTCUT_KEYS = new Set(['c', 'r', 'arrowleft', 'arrowright']);
+const READONLY_SHORTCUT_KEYS = new Set(['c', 'r', 'arrowleft', 'arrowright', '1', '2', '3', '4', '5', '6']);
 
 export interface ShortcutModifierState {
   ctrlKey?: boolean;

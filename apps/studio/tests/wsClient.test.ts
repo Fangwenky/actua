@@ -925,8 +925,8 @@ describe('Phase 2 (M2) WS Protocol Backward Compatibility & New Embodied Frames'
 });
 
 describe('Phase 3 (M3) WS 0.3.0 Protocol: drag_ik_target, export_dataset, human_diff_ready & export_result', () => {
-  it('declares STUDIO_PROTOCOL_VERSION === 0.3.0 and sends M3 capabilities in client_hello', () => {
-    expect(STUDIO_PROTOCOL_VERSION).toBe('0.3.0');
+  it('declares STUDIO_PROTOCOL_VERSION === 0.4.0 and sends M3/v0.2 capabilities in client_hello', () => {
+    expect(STUDIO_PROTOCOL_VERSION).toBe('0.4.0');
     let socket: MockWebSocket | null = null;
     const client = new ActuaWsClient({
       wsFactory: () => {
@@ -940,13 +940,14 @@ describe('Phase 3 (M3) WS 0.3.0 Protocol: drag_ik_target, export_dataset, human_
     const hello = JSON.parse(socket!.sent[0]!);
     expect(hello).toMatchObject({
       type: 'client_hello',
-      protocol_ver: '0.3.0',
+      protocol_ver: '0.4.0',
       capabilities: {
         supports_handoff_blending: true,
         default_handoff_blend_ms: 200,
         supports_human_perturb: true,
         supports_drag_ik: true,
         supports_dataset_export: true,
+        supports_scene_graph: true,
       },
     });
   });

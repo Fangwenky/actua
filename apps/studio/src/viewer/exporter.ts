@@ -1,4 +1,11 @@
-import { AuthoritySource, DatasetExportFormat, ExportResultMsg, TimelineBranch } from '../protocol/types';
+import {
+  AuthoritySource,
+  DatasetExportFormat,
+  ExportResultMsg,
+  SceneGraphPayload,
+  TimelineBranch,
+} from '../protocol/types';
+import { evaluateSceneGraphFK } from '../protocol/sceneGraphFixtures';
 import { BranchDiffSummary, SceneDefinition, SimFrame } from '../sim/types';
 import { escapeHtml, formatProvenanceLabel } from '../ui/sanitize';
 import { StudioTheme } from '../ui/theme';
@@ -13,6 +20,9 @@ export interface StandaloneExportPayload {
   activeFrames: SimFrame[];
   baselineFrames: SimFrame[];
   diff: BranchDiffSummary;
+  /** Optional v0.2 compact SceneGraph snapshot for real model + PBR color playback */
+  sceneGraph?: SceneGraphPayload | null;
+  jointQpos?: Record<string, number>;
 }
 
 export function downsampleFrames(frames: SimFrame[], targetCount = 120): SimFrame[] {
@@ -57,8 +67,69 @@ export function generateStandaloneHtmlSnapshot(payload: StandaloneExportPayload)
   const activeSampled = downsampleFrames(payload.activeFrames, 120);
   const baselineSampled = downsampleFrames(payload.baselineFrames, 120);
 
+  // Build compact v0.2 SceneGraph visual snapshot (positions in Three.js Y-up + PBR hex palette)
+  let compactSceneGraph: {
+    name: string;
+    dof: number;
+    bodies: Array<{
+      id: number;
+      parent: number;
+      name: string;
+      pos: number[];
+      robot: boolean;
+      color: string;
+      radius: number;
+    }>;
+  } | null = null;
+
+  if (payload.sceneGraph && payload.sceneGraph.bodies.length > 0) {
+    const sg = payload.sceneGraph;
+    const fkPoses = evaluateSceneGraphFK(sg, payload.jointQpos ?? {});
+    const geomByBody = new Map<number, { color: string; radius: number }>();
+    for (const g of sg.geoms) {
+      if (!g.is_visual || g.geom_type === 'plane') continue;
+      if (geomByBody.has(g.body_id)) continue;
+      const r = Math.round(Math.max(0, Math.min(1, g.rgba[0])) * 255);
+      const gr = Math.round(Math.max(0, Math.min(1, g.rgba[1])) * 255);
+      const bl = Math.round(Math.max(0, Math.min(1, g.rgba[2])) * 255);
+      const hex = `#${r.toString(16).padStart(2, '0')}${gr.toString(16).padStart(2, '0')}${bl.toString(16).padStart(2, '0')}`;
+      const rad = Math.max(0.025, Math.min(0.14, g.size[0] || 0.055));
+      geomByBody.set(g.body_id, { color: hex, radius: Number(rad.toFixed(3)) });
+    }
+
+    compactSceneGraph = {
+      name: sg.scene_name,
+      dof: sg.joints.length,
+      bodies: sg.bodies
+        .filter((b) => b.body_id !== 0)
+        .map((b) => {
+          const off = b.body_id * 7;
+          const px = fkPoses[off] ?? b.initial_pos[0];
+          const py = fkPoses[off + 1] ?? b.initial_pos[1];
+          const pz = fkPoses[off + 2] ?? b.initial_pos[2];
+          // Map MuJoCo Z-up (x, y, z) -> Y-up (x, z, -y) for lightweight 2D canvas projection
+          const visual = geomByBody.get(b.body_id);
+          return {
+            id: b.body_id,
+            parent: b.parent_id,
+            name: b.name,
+            pos: [
+              Number(safeFinite(px).toFixed(3)),
+              Number(safeFinite(pz).toFixed(3)),
+              Number(safeFinite(-py).toFixed(3)),
+            ],
+            robot: b.is_robot_link,
+            color: visual?.color ?? (b.is_robot_link ? '#EFF2F6' : '#06B6D4'),
+            radius: visual?.radius ?? 0.045,
+          };
+        }),
+    };
+  }
+
+  const displayTitle = payload.sceneGraph ? payload.sceneGraph.scene_name : payload.scene.exportTitle;
+
   const compactData = {
-    title: payload.scene.exportTitle,
+    title: displayTitle,
     subtitle: payload.scene.subtitle,
     provenance: provenanceLabel,
     duration_s: safeFinite(payload.scene.duration_s, 5.0),
@@ -66,6 +137,7 @@ export function generateStandaloneHtmlSnapshot(payload: StandaloneExportPayload)
     activeBranchName: payload.activeBranchName,
     baselineBranchName: payload.baselineBranchName,
     diff: payload.diff,
+    sceneGraph: compactSceneGraph,
     active: activeSampled.map((f) => ({
       t: Number(safeFinite(f.t_s).toFixed(3)),
       bodies: f.bodies.map((b) => ({
@@ -95,12 +167,12 @@ export function generateStandaloneHtmlSnapshot(payload: StandaloneExportPayload)
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>${escapeHtml(payload.scene.exportTitle)} — Actua Standalone Viewer</title>
+<title>${escapeHtml(displayTitle)} — Actua Standalone Viewer</title>
 <style>
-  :root,[data-theme="dark"]{--bg-top:#12161E;--bg-bot:#0B0D11;--glass:rgba(17,20,26,0.82);--border:rgba(255,255,255,0.12);--text:#E6E9EF;--muted:#9AA4B2;--human:#06B6D4;--agent:#8B5CF6;--force:#F59E0B;--ok:#10B981;}
-  [data-theme="light"]{--bg-top:#F7F8FA;--bg-bot:#EAECEF;--glass:rgba(255,255,255,0.86);--border:rgba(15,23,42,0.12);--text:#111827;--muted:#4B5563;--human:#0891B2;--agent:#7C3AED;--force:#D97706;--ok:#059669;}
+  :root,[data-theme="dark"]{--bg-center:#1C2230;--bg-mid:#11151E;--bg-edge:#0B0E14;--glass:rgba(17,20,26,0.82);--border:rgba(255,255,255,0.12);--text:#E6E9EF;--muted:#9AA4B2;--human:#06B6D4;--agent:#8B5CF6;--force:#F59E0B;--ok:#10B981;}
+  [data-theme="light"]{--bg-center:#FFFFFF;--bg-mid:#F1F4F8;--bg-edge:#E3E8F0;--glass:rgba(255,255,255,0.86);--border:rgba(15,23,42,0.12);--text:#111827;--muted:#4B5563;--human:#0891B2;--agent:#7C3AED;--force:#D97706;--ok:#059669;}
   *{box-sizing:border-box;margin:0;padding:0;}
-  html,body{width:100%;height:100%;overflow:hidden;font-family:Inter,-apple-system,sans-serif;color:var(--text);background:linear-gradient(180deg,var(--bg-top),var(--bg-bot));}
+  html,body{width:100%;height:100%;overflow:hidden;font-family:Inter,-apple-system,sans-serif;color:var(--text);background:radial-gradient(ellipse 75% 65% at 50% 44%,var(--bg-center) 0%,var(--bg-mid) 58%,var(--bg-edge) 100%);}
   canvas{width:100%;height:100%;display:block;cursor:grab;}
   .glass{background:var(--glass);backdrop-filter:blur(12px);border:1px solid var(--border);border-radius:8px;}
   .mono{font-family:'JetBrains Mono',ui-monospace,monospace;font-variant-numeric:tabular-nums;}
@@ -119,7 +191,7 @@ export function generateStandaloneHtmlSnapshot(payload: StandaloneExportPayload)
 <body>
 <canvas id="c"></canvas>
 <div class="title-pill glass">
-  <div style="font-weight:600;font-size:12.5px;">${escapeHtml(payload.scene.exportTitle)}</div>
+  <div style="font-weight:600;font-size:12.5px;">${escapeHtml(displayTitle)}</div>
   <div style="display:flex;align-items:center;gap:8px;font-size:10.5px;color:var(--muted);">
     <span>Actua Standalone Interactive Replay · Zero Dependencies</span>
     <span class="prov-badge mono" data-provenance="${escapeHtml(provenanceLabel)}">${escapeHtml(provenanceLabel)}</span>
@@ -177,9 +249,34 @@ function render(){
   if(canvas.width!==Math.floor(w*dpr)||canvas.height!==Math.floor(h*dpr)){canvas.width=Math.floor(w*dpr);canvas.height=Math.floor(h*dpr);}
   ctx.save();ctx.scale(dpr,dpr);ctx.clearRect(0,0,w,h);
   const dark=document.documentElement.dataset.theme!=='light';
-  const bg=ctx.createLinearGradient(0,0,0,h);bg.addColorStop(0,dark?'#12161E':'#F7F8FA');bg.addColorStop(1,dark?'#0B0D11':'#EAECEF');ctx.fillStyle=bg;ctx.fillRect(0,0,w,h);
-  ctx.strokeStyle=dark?'rgba(255,255,255,0.08)':'rgba(15,23,42,0.10)';
+  const baseBg=ctx.createLinearGradient(0,0,0,h);
+  baseBg.addColorStop(0,dark?'#11151E':'#F1F4F8');baseBg.addColorStop(1,dark?'#0B0E14':'#E3E8F0');
+  ctx.fillStyle=baseBg;ctx.fillRect(0,0,w,h);
+  const bg=ctx.createRadialGradient(w*0.5,h*0.44,10,w*0.5,h*0.44,Math.max(w,h)*0.72);
+  bg.addColorStop(0,dark?'rgba(28,34,48,0.92)':'rgba(255,255,255,0.95)');bg.addColorStop(0.58,dark?'rgba(17,21,30,0.45)':'rgba(241,244,248,0.45)');bg.addColorStop(1,'rgba(0,0,0,0)');
+  ctx.fillStyle=bg;ctx.fillRect(0,0,w,h);
+  ctx.strokeStyle=dark?'rgba(255,255,255,0.06)':'rgba(15,23,42,0.08)';
   for(let i=-5;i<=5;i++){const v=i*0.25;const a=proj([-1.25,0,v],w,h),b=proj([1.25,0,v],w,h);if(a&&b){ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.stroke();}const c=proj([v,0,-1.25],w,h),d=proj([v,0,1.25],w,h);if(c&&d){ctx.beginPath();ctx.moveTo(c.x,c.y);ctx.lineTo(d.x,d.y);ctx.stroke();}}
+  if(DATA.sceneGraph&&Array.isArray(DATA.sceneGraph.bodies)&&DATA.sceneGraph.bodies.length>0){
+    const byId={};for(const sb of DATA.sceneGraph.bodies){byId[sb.id]=sb;}
+    for(const sb of DATA.sceneGraph.bodies){
+      const sp=proj([sb.pos[0],0.002,sb.pos[2]],w,h);
+      if(sp){ctx.fillStyle=dark?'rgba(0,0,0,0.32)':'rgba(15,23,42,0.14)';ctx.beginPath();ctx.ellipse(sp.x,sp.y,Math.max(6,sb.radius*sp.s*0.9),Math.max(3,sb.radius*sp.s*0.42),0,0,Math.PI*2);ctx.fill();}
+    }
+    for(const sb of DATA.sceneGraph.bodies){
+      const parent=byId[sb.parent];
+      if(parent&&sb.robot&&parent.robot){
+        const p0=proj(parent.pos,w,h),p1=proj(sb.pos,w,h);
+        if(p0&&p1){ctx.strokeStyle=sb.color;ctx.lineWidth=Math.max(4,sb.radius*p0.s*0.7);ctx.lineCap='round';ctx.beginPath();ctx.moveTo(p0.x,p0.y);ctx.lineTo(p1.x,p1.y);ctx.stroke();}
+      }
+    }
+    for(const sb of DATA.sceneGraph.bodies){
+      const p=proj(sb.pos,w,h);if(!p)continue;
+      const r=Math.max(5,Math.min(26,sb.radius*p.s*0.65));
+      ctx.fillStyle=sb.color;ctx.strokeStyle=dark?'rgba(255,255,255,0.28)':'rgba(15,23,42,0.25)';ctx.lineWidth=1.2;
+      ctx.beginPath();ctx.arc(p.x,p.y,r,0,Math.PI*2);ctx.fill();ctx.stroke();
+    }
+  }
   const pair=getFramePair(idx);
   const cur=useMain?(pair.bf||pair.af):(pair.af||pair.bf);
   if(ghost&&!useMain&&pair.bf){for(const b of pair.bf.bodies){if(b.e==='floor'||b.e==='ramp'||b.e==='test_plate'||b.e==='table')continue;const p=proj(b.p,w,h);if(!p)continue;ctx.save();ctx.setLineDash([3,3]);ctx.strokeStyle='rgba(148,163,184,0.65)';ctx.beginPath();ctx.arc(p.x,p.y,14,0,Math.PI*2);ctx.stroke();ctx.restore();}}

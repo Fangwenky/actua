@@ -71,6 +71,20 @@
   --shadow-hud:        0 8px 24px rgba(0, 0, 0, 0.28);
   --font-sans:         'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans SC', sans-serif;
   --font-mono:         'JetBrains Mono', 'IBM Plex Mono', 'SF Mono', ui-monospace, monospace;
+
+  /* === Actua Studio v0.2 PBR & Stage Token Delta === */
+  --bg-stage-center:       #1C2230;
+  --bg-stage-mid:          #11151E;
+  --bg-stage-edge:         #0B0E14;
+  --pbr-exposure:          1.08;
+  --pbr-env-intensity:     0.78;
+  --shadow-floor-opacity:  0.44;
+  --grid-major-alpha:      0.11;
+  --grid-minor-alpha:      0.032;
+  --collision-fill:        rgba(6, 182, 212, 0.20);
+  --collision-wire:        rgba(6, 182, 212, 0.48);
+  --joint-axis-color:      #38BDF8;
+  --joint-limit-warn:      #F59E0B;
 }
 
 [data-theme="light"] {
@@ -137,4 +151,18 @@
   --pip-tag-text:           #0F172A;
 
   --shadow-hud:        0 8px 24px rgba(15, 23, 42, 0.10);
+
+  /* === Actua Studio v0.2 PBR & Stage Token Delta === */
+  --bg-stage-center:       #FFFFFF;
+  --bg-stage-mid:          #F1F4F8;
+  --bg-stage-edge:         #E3E8F0;
+  --pbr-exposure:          1.02;
+  --pbr-env-intensity:     0.95;
+  --shadow-floor-opacity:  0.22;
+  --grid-major-alpha:      0.13;
+  --grid-minor-alpha:      0.045;
+  --collision-fill:        rgba(8, 145, 178, 0.18);
+  --collision-wire:        rgba(8, 145, 178, 0.52);
+  --joint-axis-color:      #0284C7;
+  --joint-limit-warn:      #D97706;
 }
