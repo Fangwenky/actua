@@ -551,16 +551,16 @@ f 3 1 4
         let sb = Sandbox::new(vec![root.clone()]).unwrap();
         let mut session = McpSession::new(sb);
 
-        let mut evil_cases = vec![
+        let evil_cases: &[(&str, &str)] = &[
             ("inc_passwd.xml", "mjcf"),
             ("inc_outside.xml", "mjcf"),
             ("mesh_outside.urdf", "urdf"),
             ("xxe.xml", "mjcf"),
             ("is_a_dir", "mjcf"),
             ("bad_utf8.xml", "mjcf"),
+            #[cfg(unix)]
+            ("sym_mesh.xml", "mjcf"),
         ];
-        #[cfg(unix)]
-        evil_cases.push(("sym_mesh.xml", "mjcf"));
 
         for (fname, fmt) in evil_cases {
             let dsl = format!(

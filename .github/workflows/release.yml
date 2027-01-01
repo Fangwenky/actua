@@ -241,7 +241,7 @@ jobs:
             target: linux-x86_64
             bin_name: actua
             archive_ext: tar.gz
-          - os: macos-14
+          - os: macos-latest
             target: macos-arm64
             bin_name: actua
             archive_ext: tar.gz
