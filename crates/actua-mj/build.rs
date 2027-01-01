@@ -32,8 +32,8 @@ fn main() {
                         .filter(|v| !v.is_empty())
                 });
             if let Some(dir) = dir {
-                println!("cargo:rustc-link-arg=-Wl,-rpath,{dir}");
                 println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path");
+                println!("cargo:rustc-link-arg=-Wl,-rpath,{dir}");
             }
         }
         _ => {}

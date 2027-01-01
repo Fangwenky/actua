@@ -653,8 +653,15 @@ impl SanitizeCtx {
                 detail: "URI scheme not allowed in <compiler> directory attribute".to_string(),
             });
         }
+        if is_drive_relative_windows_path(raw) {
+            return Err(RobotXmlError::SandboxViolation {
+                reference: raw.to_string(),
+                detail: "Windows drive-relative path rejected in <compiler> directory attribute"
+                    .to_string(),
+            });
+        }
         let p = Path::new(raw);
-        let cand = if p.is_absolute() || p.has_root() {
+        let cand = if p.is_absolute() || p.has_root() || has_windows_drive_prefix(raw) {
             p.to_path_buf()
         } else {
             xml_dir.join(p)
@@ -771,8 +778,15 @@ impl SanitizeCtx {
             });
         }
 
+        if is_drive_relative_windows_path(raw) {
+            return Err(RobotXmlError::SandboxViolation {
+                reference: raw.to_string(),
+                detail: "Windows drive-relative path rejected".to_string(),
+            });
+        }
+
         let p = Path::new(raw);
-        if p.is_absolute() || p.has_root() {
+        if p.is_absolute() || p.has_root() || has_windows_drive_prefix(raw) {
             let canon = fs::canonicalize(p).map_err(|_| RobotXmlError::SandboxViolation {
                 reference: raw.to_string(),
                 detail: "absolute path does not exist or escapes configured --root sandbox"
@@ -869,6 +883,19 @@ impl SanitizeCtx {
     fn is_within_effective_roots(&self, canon: &Path) -> bool {
         self.effective_roots.iter().any(|r| canon.starts_with(r))
     }
+}
+
+fn has_windows_drive_prefix(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+fn is_drive_relative_windows_path(raw: &str) -> bool {
+    if !has_windows_drive_prefix(raw) {
+        return false;
+    }
+    let b = raw.as_bytes();
+    b.len() == 2 || (b[2] != b'\\' && b[2] != b'/')
 }
 
 fn has_parent_traversal(p: &Path) -> bool {
@@ -1366,6 +1393,29 @@ f 3 1 4
         assert!(!sanitized.xml_content.contains("sub_assets.xml"));
         assert_eq!(sanitized.vfs_assets.len(), 2);
         assert!(verify_sanitized_xml(&sanitized.xml_content, &sanitized.vfs_assets).is_ok());
+
+        // 13. Windows drive-relative paths (`C:foo`, `d:bar/baz`) rejected in <compiler> and nested assets
+        let comp_drive_rel = root.join("comp_drive_rel.xml");
+        fs::write(
+            &comp_drive_rel,
+            "<mujoco><compiler meshdir=\"C:meshes\"/><worldbody/></mujoco>",
+        )
+        .unwrap();
+        assert!(matches!(
+            load_and_sanitize_robot_xml(&comp_drive_rel, &roots),
+            Err(RobotXmlError::SandboxViolation { .. })
+        ));
+
+        let mesh_drive_rel = root.join("mesh_drive_rel.xml");
+        fs::write(
+            &mesh_drive_rel,
+            "<mujoco><asset><mesh name=\"m\" file=\"d:bar/baz.obj\"/></asset><worldbody/></mujoco>",
+        )
+        .unwrap();
+        assert!(matches!(
+            load_and_sanitize_robot_xml(&mesh_drive_rel, &roots),
+            Err(RobotXmlError::SandboxViolation { .. })
+        ));
 
         let _ = fs::remove_dir_all(&base);
     }

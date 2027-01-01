@@ -361,6 +361,7 @@ jobs:
           fi
 
           # Bundle MuJoCo 4.2.0 runtime library alongside the CLI binary for zero-config relocatability
+          MJ_ROOT=""
           if [[ "${RUNNER_OS}" == "Linux" ]]; then
             MJ_ROOT="${MUJOCO_DIR:-${ACTUA_MUJOCO_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/actua/mujoco-4.2.0}}"
             cp -a "${MJ_ROOT}/lib/"libmujoco.so* "${STAGE_DIR}/"
@@ -368,6 +369,7 @@ jobs:
             MJ_ROOT="${MUJOCO_DIR:-${ACTUA_MUJOCO_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/actua/mujoco-4.2.0}}"
             ditto "${MJ_ROOT}/mujoco.framework" "${STAGE_DIR}/mujoco.framework"
           elif [[ "${RUNNER_OS}" == "Windows" ]]; then
+            MJ_ROOT="${MUJOCO_DIR:-${ACTUA_MUJOCO_CACHE_DIR:-${LOCALAPPDATA}/actua/mujoco-4.2.0}}"
             cp "target/release/mujoco.dll" "${STAGE_DIR}/mujoco.dll"
           fi
 
@@ -400,8 +402,14 @@ jobs:
           PY
           fi
 
+          # Remove the runner's MuJoCo cache before verifying the extracted release archive so
+          # the relocated binary MUST load the bundled MuJoCo library (zero host-cache fallback).
+          if [[ -n "${MJ_ROOT}" && -d "${MJ_ROOT}" ]]; then
+            rm -rf "${MJ_ROOT}"
+          fi
+
           # Verify packaged archive in a fresh isolated temp directory with zero env-var overrides
-          VERIFY_DIR="$(python -c 'import tempfile; print(tempfile.mkdtemp(prefix="actua-rel-verify-"))')"
+          VERIFY_DIR="$(python -c 'import pathlib, tempfile; print(pathlib.Path(tempfile.mkdtemp(prefix="actua-rel-verify-")).as_posix())' | tr -d '\r')"
           trap 'rm -rf "$VERIFY_DIR"' EXIT
           if [[ "${ARCHIVE_EXT}" == "tar.gz" ]]; then
             tar -xzf "${OUT_DIR}/${ARCHIVE_NAME}" -C "$VERIFY_DIR"
@@ -409,12 +417,16 @@ jobs:
             python -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "${OUT_DIR}/${ARCHIVE_NAME}" "$VERIFY_DIR"
           fi
           unset LD_LIBRARY_PATH DYLD_LIBRARY_PATH DYLD_FRAMEWORK_PATH
-          PACKED_VER="$("${VERIFY_DIR}/${STEM}/${BIN_NAME}" --version | tr -d '\r')"
+          PACKED_BIN="${VERIFY_DIR}/${STEM}/${BIN_NAME}"
+          PACKED_VER="$("${PACKED_BIN}" --version | tr -d '\r')"
           echo "Relocated packaged binary output: ${PACKED_VER}"
           if [[ "${PACKED_VER}" != "actua ${EXPECTED_VERSION}" ]]; then
             echo "ERROR: Relocated binary returned '${PACKED_VER}', expected 'actua ${EXPECTED_VERSION}'" >&2
             exit 1
           fi
+          # Execute a real MuJoCo-linked physics lint command to prove bundled MuJoCo 4.2.0 loads cleanly
+          "${PACKED_BIN}" lint --strict --format json examples/scenario_a_ramp.actua >/dev/null
+          echo "Relocated packaged binary MuJoCo physics smoke check passed."
 
           # Write LF-normalized GNU sha256sum sidecar and verify it cleanly across all OSes
           python - "${OUT_DIR}" "${ARCHIVE_NAME}" <<'PY'

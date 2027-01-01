@@ -397,6 +397,36 @@ endsolid tetra
         let part_in = scene_in.find_entity("part").unwrap();
         assert!(part_in.mesh_analysis.is_some());
 
+        // Windows drive-relative paths (e.g. `C:foo`, `d:bar/baz`) are rejected upfront on all OSes
+        for drive_rel in ["C:ok.stl", "d:sub/secret.stl"] {
+            let dsl_dr = format!("part = mesh(\"{drive_rel}\", unit=\"m\") | at(0, 0, 0.5m)\n");
+            let scene_dr = compile_dsl(
+                &dsl_dr,
+                &CompileOptions {
+                    base_dir: Some(root_dir.clone()),
+                    ..opts.clone()
+                },
+            )
+            .unwrap();
+            let part_dr = scene_dr.find_entity("part").unwrap();
+            assert!(
+                part_dr.mesh_analysis.is_none(),
+                "drive-relative path '{drive_rel}' must not load"
+            );
+            let lint_dr = actua_kernel::lint_scene_static(
+                &scene_dr,
+                &actua_kernel::LintConfig {
+                    sandbox_roots: vec![root_dir.clone()],
+                    ..Default::default()
+                },
+            );
+            assert!(
+                lint_dr.error_codes().contains(&"PHY-E006"),
+                "expected PHY-E006 for drive-relative path '{drive_rel}', got {:?}",
+                lint_dr.diagnostics
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&root_dir);
         let _ = std::fs::remove_dir_all(&outside_dir);
     }

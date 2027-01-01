@@ -31,10 +31,10 @@ fn main() {
         return;
     }
     if let Some(dir) = resolve_runtime_dir(&target_os) {
-        println!("cargo:rustc-link-arg=-Wl,-rpath,{}", dir.display());
         if target_os == "macos" {
             println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path");
         }
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{}", dir.display());
     }
 }
 

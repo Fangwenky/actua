@@ -872,7 +872,7 @@ fn compile_entity(
                 }
             } else if let Some(ref base) = opts.base_dir {
                 let raw_p = PathBuf::from(&*path);
-                if !raw_p.is_absolute() {
+                if !raw_p.is_absolute() && !raw_p.has_root() && !has_windows_drive_prefix(path) {
                     *path = base.join(raw_p).to_string_lossy().into_owned();
                 }
             }
@@ -899,7 +899,7 @@ fn compile_entity(
             } else {
                 if let Some(ref base) = opts.base_dir {
                     let raw_p = PathBuf::from(uri);
-                    if !raw_p.is_absolute() {
+                    if !raw_p.is_absolute() && !raw_p.has_root() && !has_windows_drive_prefix(uri) {
                         if let Some(ref mut r) = entity.robot {
                             r.resolved_path = Some(base.join(raw_p).to_string_lossy().into_owned());
                         }
@@ -1625,11 +1625,27 @@ fn eval_string_list(expr: &Expr, span: SourceSpan) -> Result<Vec<String>, Compil
     }
 }
 
+fn has_windows_drive_prefix(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+fn is_drive_relative_windows_path(raw: &str) -> bool {
+    if !has_windows_drive_prefix(raw) {
+        return false;
+    }
+    let b = raw.as_bytes();
+    b.len() == 2 || (b[2] != b'\\' && b[2] != b'/')
+}
+
 /// Resolve an asset file path across `base_dir` and ALL configured `sandbox_roots`,
 /// strictly enforcing `is_path_within_sandbox` BEFORE returning any path to be read.
 fn resolve_asset_path_multi(raw: &str, opts: &CompileOptions) -> Option<PathBuf> {
+    if is_drive_relative_windows_path(raw) {
+        return None;
+    }
     let p = PathBuf::from(raw);
-    if p.is_absolute() || p.has_root() {
+    if p.is_absolute() || p.has_root() || has_windows_drive_prefix(raw) {
         if p.exists() && is_path_within_sandbox(&p, &opts.sandbox_roots) {
             return Some(p);
         }

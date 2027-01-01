@@ -487,12 +487,17 @@ fn download_and_extract_prebuilt(cache_dir: &Path, target_os: &str, target_arch:
     }
     fs::create_dir_all(&staging_dir).expect("failed to create staging directory");
 
-    download_file(&url, &archive_path, target_os, &staging_dir);
+    // RAII guard ensures partial downloads and staging directories are ALWAYS cleaned up
+    // on panic or abnormal error across Linux, macOS DMG, and Windows ZIP extraction.
+    let mut temp_guard = TempArtifactsGuard {
+        archive_path: Some(archive_path.clone()),
+        staging_dir: Some(staging_dir.clone()),
+    };
+
+    download_file(&url, &archive_path, target_os);
 
     let actual_sha256 = sha256_file(&archive_path);
     if !actual_sha256.eq_ignore_ascii_case(expected_sha256) {
-        let _ = fs::remove_file(&archive_path);
-        let _ = fs::remove_dir_all(&staging_dir);
         panic!(
             "actua-mujoco-sys: SHA-256 verification FAILED for {asset_name}!\n  expected: {expected_sha256}\n  actual:   {actual_sha256}"
         );
@@ -508,25 +513,23 @@ fn download_and_extract_prebuilt(cache_dir: &Path, target_os: &str, target_arch:
                 .arg(&staging_dir)
                 .status()
                 .expect("failed to invoke tar to extract MuJoCo .tar.gz archive");
-            let _ = fs::remove_file(&archive_path);
             if !status.success() {
-                let _ = fs::remove_dir_all(&staging_dir);
                 panic!("actua-mujoco-sys: failed to extract {asset_name} (exit={status})");
             }
         }
         ArchiveKind::MacOsDmg => {
             extract_macos_dmg(&archive_path, &staging_dir, parent, pid);
-            let _ = fs::remove_file(&archive_path);
         }
         ArchiveKind::WindowsZip => {
             extract_windows_zip(&archive_path, &staging_dir);
-            let _ = fs::remove_file(&archive_path);
             unwrap_single_subdir_if_needed(&staging_dir);
         }
     }
 
+    // Archive extracted cleanly; remove downloaded archive immediately.
+    temp_guard.remove_archive_now();
+
     if !verify_cache_integrity(&staging_dir, target_os) {
-        let _ = fs::remove_dir_all(&staging_dir);
         panic!(
             "actua-mujoco-sys: extracted archive {asset_name} failed integrity verification (missing headers or library)"
         );
@@ -535,7 +538,6 @@ fn download_and_extract_prebuilt(cache_dir: &Path, target_os: &str, target_arch:
     if cache_dir.exists() {
         if verify_cache_integrity(cache_dir, target_os) {
             // Another parallel build already populated a complete cache_dir.
-            let _ = fs::remove_dir_all(&staging_dir);
             return;
         }
         // Existing cache_dir is incomplete/corrupted: quarantine and replace atomically.
@@ -548,18 +550,46 @@ fn download_and_extract_prebuilt(cache_dir: &Path, target_os: &str, target_arch:
         }
     }
 
-    if fs::rename(&staging_dir, cache_dir).is_err() {
-        let _ = fs::remove_dir_all(&staging_dir);
-        if !verify_cache_integrity(cache_dir, target_os) {
-            panic!(
-                "actua-mujoco-sys: failed to move extracted MuJoCo cache into {}",
-                cache_dir.display()
-            );
+    if fs::rename(&staging_dir, cache_dir).is_ok() {
+        // Staging directory was atomically promoted to cache_dir; disarm cleanup.
+        temp_guard.disarm_staging();
+    } else if !verify_cache_integrity(cache_dir, target_os) {
+        panic!(
+            "actua-mujoco-sys: failed to move extracted MuJoCo cache into {}",
+            cache_dir.display()
+        );
+    }
+}
+
+struct TempArtifactsGuard {
+    archive_path: Option<PathBuf>,
+    staging_dir: Option<PathBuf>,
+}
+
+impl TempArtifactsGuard {
+    fn remove_archive_now(&mut self) {
+        if let Some(path) = self.archive_path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    fn disarm_staging(&mut self) {
+        self.staging_dir = None;
+    }
+}
+
+impl Drop for TempArtifactsGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.archive_path.take() {
+            let _ = fs::remove_file(path);
+        }
+        if let Some(dir) = self.staging_dir.take() {
+            let _ = fs::remove_dir_all(dir);
         }
     }
 }
 
-fn download_file(url: &str, archive_path: &Path, target_os: &str, staging_dir: &Path) {
+fn download_file(url: &str, archive_path: &Path, target_os: &str) {
     let curl_bin = if target_os == "windows" {
         "curl.exe"
     } else {
@@ -574,13 +604,9 @@ fn download_file(url: &str, archive_path: &Path, target_os: &str, staging_dir: &
     match curl_res {
         Ok(status) if status.success() => {}
         Ok(status) if target_os != "windows" => {
-            let _ = fs::remove_file(archive_path);
-            let _ = fs::remove_dir_all(staging_dir);
             panic!("actua-mujoco-sys: curl download failed for {url} (exit={status})");
         }
         Err(e) if target_os != "windows" => {
-            let _ = fs::remove_file(archive_path);
-            let _ = fs::remove_dir_all(staging_dir);
             panic!("actua-mujoco-sys: failed to invoke curl for {url}: {e}");
         }
         _ => {
@@ -596,15 +622,11 @@ fn download_file(url: &str, archive_path: &Path, target_os: &str, staging_dir: &
             match ps_status {
                 Ok(s) if s.success() => {}
                 Ok(s) => {
-                    let _ = fs::remove_file(archive_path);
-                    let _ = fs::remove_dir_all(staging_dir);
                     panic!(
                         "actua-mujoco-sys: both curl.exe and PowerShell Invoke-WebRequest failed for {url} (exit={s})"
                     );
                 }
                 Err(e) => {
-                    let _ = fs::remove_file(archive_path);
-                    let _ = fs::remove_dir_all(staging_dir);
                     panic!("actua-mujoco-sys: failed to invoke PowerShell download for {url}: {e}");
                 }
             }
@@ -963,14 +985,14 @@ fn link_static_sublibs(lib_dir: &Path, target_os: &str) {
 fn emit_rpath(dir: &Path, target_os: &str) {
     match target_os {
         "linux" => {
-            println!("cargo:rustc-link-arg=-Wl,-rpath,{}", dir.display());
             println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN");
             println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/../lib");
+            println!("cargo:rustc-link-arg=-Wl,-rpath,{}", dir.display());
         }
         "macos" => {
-            println!("cargo:rustc-link-arg=-Wl,-rpath,{}", dir.display());
             println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path");
             println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/../Frameworks");
+            println!("cargo:rustc-link-arg=-Wl,-rpath,{}", dir.display());
         }
         _ => {}
     }

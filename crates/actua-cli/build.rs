@@ -33,21 +33,25 @@ fn main() {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     match target_os.as_str() {
         "linux" => {
-            if let Some(dir) = resolve_runtime_dir(&target_os) {
-                println!("cargo:rustc-link-arg-bins=-Wl,-rpath,{}", dir.display());
-                println!("cargo:rustc-link-arg-tests=-Wl,-rpath,{}", dir.display());
-            }
+            // Emit relocatable $ORIGIN entries strictly BEFORE the local host cache path so
+            // packaged CLI binaries always prefer their bundled libmujoco.so over any host copy.
             println!("cargo:rustc-link-arg-bins=-Wl,-rpath,$ORIGIN");
             println!("cargo:rustc-link-arg-bins=-Wl,-rpath,$ORIGIN/../lib");
-        }
-        "macos" => {
             if let Some(dir) = resolve_runtime_dir(&target_os) {
                 println!("cargo:rustc-link-arg-bins=-Wl,-rpath,{}", dir.display());
                 println!("cargo:rustc-link-arg-tests=-Wl,-rpath,{}", dir.display());
             }
+        }
+        "macos" => {
+            // Emit relocatable @executable_path entries strictly BEFORE the local host cache path
+            // so packaged CLI binaries always prefer their bundled mujoco.framework.
             println!("cargo:rustc-link-arg-bins=-Wl,-rpath,@executable_path");
             println!("cargo:rustc-link-arg-bins=-Wl,-rpath,@executable_path/../Frameworks");
             println!("cargo:rustc-link-arg-tests=-Wl,-rpath,@executable_path");
+            if let Some(dir) = resolve_runtime_dir(&target_os) {
+                println!("cargo:rustc-link-arg-bins=-Wl,-rpath,{}", dir.display());
+                println!("cargo:rustc-link-arg-tests=-Wl,-rpath,{}", dir.display());
+            }
         }
         "windows" => {
             if let Some(bin_dir) = resolve_windows_bin_dir() {
