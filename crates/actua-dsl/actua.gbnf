@@ -1,10 +1,13 @@
-# Actua DSL v0.1 GBNF Grammar (llama.cpp compatible)
+# Actua DSL v0.2 GBNF Grammar (llama.cpp compatible)
 # Copyright 2026 Actua Contributors - SPDX-License-Identifier: Apache-2.0
 
 root          ::= ws (statement ws)*
-statement     ::= world-stmt | param-stmt | joint-stmt | goal-stmt | assert-stmt | entity-stmt
+statement     ::= world-stmt | param-stmt | robot-stmt | assembly-stmt | joint-stmt | goal-stmt | assert-stmt | entity-stmt
 
 world-stmt    ::= "world" ws "{" ws (kv-pair ws)* "}"
+robot-stmt    ::= "robot" ws (string | ident) ws "{" ws (kv-pair ws)* "}"
+assembly-stmt ::= "assembly" ws (string | ident) ws "{" ws ((part-stmt | kv-pair) ws)* "}"
+part-stmt     ::= "part" ws entity-stmt
 kv-pair       ::= ident ws ":" ws expr (ws ("," | ";"))?
 
 param-stmt    ::= "param" ws ident ws "=" ws expr (ws "range" ws "(" ws expr ws ".." ws expr ws ")")?
@@ -17,10 +20,10 @@ prim-name     ::= "plane" | "box" | "sphere" | "cyl" | "ramp" | "mesh" | "robot"
 modifier      ::= "static"
                 | "fixed"
                 | mod-name ws "(" ws arg-list? ws ")"
-mod-name      ::= "mat" | "mass" | "collider" | "at" | "on" | "offset" | "rot" | "facing" | "mount" | "vel" | "pose" | "actuator" | "group" | "groups" | "ee" | "gripper" | "probe"
+mod-name      ::= "mat" | "mass" | "collider" | "at" | "on" | "on_top_of" | "resting_on" | "mount_on" | "offset" | "rot" | "facing" | "mount" | "vel" | "pose" | "keyframe" | "actuator" | "group" | "groups" | "ee" | "gripper" | "probe"
 
 joint-stmt    ::= "joint" ws ident ws ":" ws joint-type ws "(" ws arg-list ws ")"
-joint-type    ::= "hinge" | "slide" | "ball" | "free" | "fixed"
+joint-type    ::= "hinge" | "slide" | "ball" | "free" | "fixed" | "weld"
 
 goal-stmt     ::= "goal" ws ident ws ":" ws expr (ws "hold" ws "(" ws expr ws ")")?
 assert-stmt   ::= "assert" ws ident ws ":" ws expr

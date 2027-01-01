@@ -24,7 +24,7 @@ use actua_kernel::{
     DEFAULT_SPRING_MAX_FORCE_N,
 };
 use actua_mj::{DragIkConfig, DragIkTarget, MuJoCoKernel};
-use actua_render::{RgbdCamera, RgbdRenderer};
+use actua_render::{RgbdCamera, RgbdRenderer, SceneGeometry};
 use actua_timeline::{
     collect_dsl_vfs_assets, export_lerobot_v2, export_rlds, record_actuabundle,
     record_dataset_episode, replay_from_root, ActorKind, ArbiterState, CausalMetricSnapshot,
@@ -757,6 +757,7 @@ impl StudioSession {
             .cached_render_snapshot
             .as_ref()
             .expect("cached_render_snapshot initialized above");
+        let geom = SceneGeometry::from_snapshot(snap);
         let mut out = Vec::with_capacity(snap.cameras.len() * 2);
 
         for ext in &snap.cameras {
@@ -772,7 +773,7 @@ impl StudioSession {
             cam.width = cam.width.clamp(1, MAX_CAMERA_PIP_DIMENSION);
             cam.height = cam.height.clamp(1, MAX_CAMERA_PIP_DIMENSION);
             cam.render_seg = false;
-            let frame = renderer.render_rgbd(snap, &cam);
+            let frame = renderer.render_geometry(&geom, &cam);
 
             let rgb_b64 = encode_base64(&frame.to_rgb_png());
             if !rgb_b64.is_empty() && rgb_b64.len() <= MAX_CAMERA_PIP_B64_LENGTH {
@@ -965,20 +966,59 @@ impl StudioSession {
         if let Some(r_ent) = self.scene.entities.iter().find(|e| e.name == robot_ent) {
             if let Some(gspec) = r_ent.robot.as_ref().and_then(|r| r.gripper.as_ref()) {
                 let g_pos = gspec.close_pos + g_clamped * (gspec.open_pos - gspec.close_pos);
+                let live_acts = self
+                    .kernels
+                    .get(&active)
+                    .map(|k| k.actuator_states())
+                    .unwrap_or_default();
+                let mut matched_any = false;
                 for gj in &gspec.joints {
-                    let aname = format!("{robot_ent}.{gj}_act");
-                    self.last_human_joint_targets.insert(aname.clone(), g_pos);
-                    tl_events.push(InterventionEvent {
-                        event_id: 0,
-                        step: head_step,
-                        actor: ActorKind::HumanTeleop,
-                        kind: InterventionKind::ActionCmd,
-                        entity: Some(robot_ent.clone()),
-                        payload: InterventionPayload::SetControl {
-                            actuator: aname,
-                            value: g_pos,
-                        },
-                    });
+                    let full_j = format!("{robot_ent}.{gj}");
+                    if let Some(a) = live_acts
+                        .iter()
+                        .find(|a| a.joint == full_j || a.name == format!("{full_j}_act"))
+                    {
+                        matched_any = true;
+                        self.last_human_joint_targets.insert(a.name.clone(), g_pos);
+                        tl_events.push(InterventionEvent {
+                            event_id: 0,
+                            step: head_step,
+                            actor: ActorKind::HumanTeleop,
+                            kind: InterventionKind::ActionCmd,
+                            entity: Some(robot_ent.clone()),
+                            payload: InterventionPayload::SetControl {
+                                actuator: a.name.clone(),
+                                value: g_pos,
+                            },
+                        });
+                    }
+                }
+                // Fallback for tendon-driven parallel grippers (e.g. Franka Panda `split` tendon `actuator8`).
+                if !matched_any {
+                    let robot_prefix = format!("{robot_ent}.");
+                    if let Some(a) = live_acts.iter().find(|a| {
+                        a.tendon.is_some()
+                            && (a.name.starts_with(&robot_prefix)
+                                || !sol.actuator_names.contains(&a.name))
+                    }) {
+                        let val = if a.ctrl_range[1] > a.ctrl_range[0] {
+                            a.ctrl_range[0] + g_clamped * (a.ctrl_range[1] - a.ctrl_range[0])
+                        } else {
+                            g_pos
+                        };
+                        self.last_human_joint_targets.insert(a.name.clone(), val);
+                        tl_events.push(InterventionEvent {
+                            event_id: 0,
+                            step: head_step,
+                            actor: ActorKind::HumanTeleop,
+                            kind: InterventionKind::ActionCmd,
+                            entity: Some(robot_ent.clone()),
+                            payload: InterventionPayload::SetControl {
+                                actuator: a.name.clone(),
+                                value: val,
+                            },
+                        });
+                    }
                 }
             }
         }
@@ -1176,10 +1216,11 @@ impl StudioSession {
                     let mut out = BTreeMap::new();
                     if let Some(ref mut r) = renderer {
                         let snap = k.render_snapshot();
+                        let geom = SceneGeometry::from_snapshot(&snap);
                         for ext in &snap.cameras {
                             let mut cam = RgbdCamera::from_extrinsics(ext);
                             cam.render_seg = false;
-                            let frame = r.render_rgbd(&snap, &cam);
+                            let frame = r.render_geometry(&geom, &cam);
                             out.insert(ext.name.clone(), frame.to_rgb_png());
                         }
                     }

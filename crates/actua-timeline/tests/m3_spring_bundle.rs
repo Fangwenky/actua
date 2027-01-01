@@ -70,7 +70,7 @@ fn m3_virtual_spring_damper_drag_moves_cup_continuously_without_teleport_and_rep
         kind: InterventionKind::ActionCmd,
         entity: Some("arm".to_string()),
         payload: InterventionPayload::SetControl {
-            actuator: "arm.shoulder_pan_act".to_string(),
+            actuator: "arm.actuator1".to_string(),
             value: 0.15,
         },
     };

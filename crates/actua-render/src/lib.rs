@@ -14,7 +14,10 @@ pub mod wgpu_backend;
 pub use geometry::{snapshot_from_scene, GpuVertex, SceneGeometry};
 pub use png::{encode_base64, encode_rgb8_png};
 pub use raster::{
-    render_four_view_sheet, render_four_views, render_view, DebugView, NamedRender, RenderedImage,
+    render_four_view_sheet, render_four_view_sheet_from_snapshot, render_four_views,
+    render_four_views_from_snapshot, render_view, render_view_from_snapshot, DebugView,
+    FourViewOptions, NamedRender, RenderedImage, StudioTheme, DEFAULT_FOUR_VIEW_QUAD_HEIGHT,
+    DEFAULT_FOUR_VIEW_QUAD_WIDTH,
 };
 pub use rgbd::{
     depth_m_to_u16_mm, CameraConvention, CameraIntrinsics, RenderBackendKind, RgbdCamera,
@@ -345,6 +348,36 @@ mod tests {
         let mut sum_mm = 0.0f64;
         let mut max_mm = 0.0f64;
         let w = frame.width as usize;
+
+        // Precompute world-space AABBs for visual mesh geoms so reprojection stays <0.2s on 55k-tri robots
+        let visual_geoms: Vec<&actua_kernel::RenderGeom> =
+            snapshot.geoms.iter().filter(|g| g.is_visual).collect();
+        let mesh_aabbs: Vec<Option<(glam::DVec3, glam::DVec3)>> = visual_geoms
+            .iter()
+            .map(|g| {
+                if let actua_kernel::RenderGeomPrimitive::Mesh { mesh_id } = g.primitive {
+                    let mesh = snapshot.meshes.get(mesh_id)?;
+                    let gpos = glam::DVec3::from_array(g.pos);
+                    let gq = match actua_kernel::validate_and_normalize_quat(g.quat) {
+                        Ok(q) => glam::DQuat::from_xyzw(q[1], q[2], q[3], q[0]),
+                        Err(_) => glam::DQuat::IDENTITY,
+                    };
+                    let mut mn = glam::DVec3::splat(f64::INFINITY);
+                    let mut mx = glam::DVec3::splat(f64::NEG_INFINITY);
+                    for v in &mesh.vertices {
+                        let pw =
+                            gpos + gq * glam::DVec3::new(v[0] as f64, v[1] as f64, v[2] as f64);
+                        mn = mn.min(pw);
+                        mx = mx.max(pw);
+                    }
+                    Some((mn, mx))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let seg_slice = frame.seg_id.as_deref();
         for v in (0..frame.height).step_by(2) {
             for u in (0..frame.width).step_by(2) {
                 let idx = (v as usize) * w + (u as usize);
@@ -366,10 +399,48 @@ mod tests {
                 };
                 let p_vec = glam::DVec3::from_array(pw);
                 let mut min_dist_m = f64::INFINITY;
-                for g in &snapshot.geoms {
-                    let d = point_to_geom_surface_dist_m(p_vec, g, &snapshot.meshes);
-                    if d < min_dist_m {
-                        min_dist_m = d;
+                let px_seg = seg_slice.map(|s| s[idx]).unwrap_or(0);
+
+                // Check geoms matching the pixel's exact seg_id first (usually hits in 1 geom!)
+                if px_seg > 0 {
+                    for (gi, g) in visual_geoms.iter().enumerate() {
+                        let g_seg = if g.body_id > 0 {
+                            g.body_id
+                        } else {
+                            g.geom_id + 1
+                        };
+                        if g_seg != px_seg {
+                            continue;
+                        }
+                        if let Some((mn, mx)) = mesh_aabbs[gi] {
+                            let dx = (mn.x - p_vec.x).max(0.0).max(p_vec.x - mx.x);
+                            let dy = (mn.y - p_vec.y).max(0.0).max(p_vec.y - mx.y);
+                            let dz = (mn.z - p_vec.z).max(0.0).max(p_vec.z - mx.z);
+                            if (dx * dx + dy * dy + dz * dz).sqrt() >= min_dist_m {
+                                continue;
+                            }
+                        }
+                        let d = point_to_geom_surface_dist_m(p_vec, g, &snapshot.meshes);
+                        if d < min_dist_m {
+                            min_dist_m = d;
+                        }
+                    }
+                }
+                // Fallback to all remaining visual geoms only if seg_id check didn't reach sub-0.5mm
+                if min_dist_m > 0.0005 {
+                    for (gi, g) in visual_geoms.iter().enumerate() {
+                        if let Some((mn, mx)) = mesh_aabbs[gi] {
+                            let dx = (mn.x - p_vec.x).max(0.0).max(p_vec.x - mx.x);
+                            let dy = (mn.y - p_vec.y).max(0.0).max(p_vec.y - mx.y);
+                            let dz = (mn.z - p_vec.z).max(0.0).max(p_vec.z - mx.z);
+                            if (dx * dx + dy * dy + dz * dz).sqrt() >= min_dist_m {
+                                continue;
+                            }
+                        }
+                        let d = point_to_geom_surface_dist_m(p_vec, g, &snapshot.meshes);
+                        if d < min_dist_m {
+                            min_dist_m = d;
+                        }
                     }
                 }
                 let err_mm = min_dist_m * 1000.0;
@@ -529,19 +600,20 @@ mod tests {
         .normalize();
 
         let joint_names = [
-            "arm.shoulder_pan",
-            "arm.shoulder_lift",
-            "arm.elbow",
-            "arm.wrist_1",
-            "arm.wrist_2",
-            "arm.wrist_3",
+            "arm.joint1",
+            "arm.joint2",
+            "arm.joint3",
+            "arm.joint4",
+            "arm.joint5",
+            "arm.joint6",
+            "arm.joint7",
         ];
-        let poses: [[f64; 6]; 5] = [
-            [0.0, 0.45, 1.25, 1.44, 0.0, 0.0],
-            [0.35, 0.30, 1.10, 1.20, 0.40, -0.25],
-            [-0.45, 0.60, 0.90, 1.35, -0.50, 0.30],
-            [0.20, 0.15, 1.40, 1.00, 0.80, -0.45],
-            [-0.25, 0.50, 1.05, 1.55, -0.20, 0.60],
+        let poses: [[f64; 7]; 5] = [
+            [0.0, 0.0, 0.0, -1.57, 0.0, 1.57, -0.785],
+            [0.35, -0.25, 0.15, -1.80, 0.20, 1.65, -0.50],
+            [-0.45, 0.20, -0.20, -1.40, -0.35, 1.45, -0.95],
+            [0.20, -0.35, 0.30, -2.05, 0.45, 1.80, -0.30],
+            [-0.25, 0.10, -0.10, -1.65, -0.15, 1.55, -0.60],
         ];
 
         let mut renderer = RgbdRenderer::new();
@@ -773,6 +845,81 @@ mod tests {
             assert!(
                 frame.depth_f32.iter().all(|d| d.is_finite()),
                 "non-finite depth produced for fovy_deg={bad_fovy}"
+            );
+        }
+    }
+
+    #[test]
+    fn v02_full_mesh_studio_render_and_auto_framing_coverage() {
+        use actua_kernel::SimKernel;
+        let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+
+        for (label, rel) in [
+            (
+                "franka_panda",
+                "examples/robots/franka_emika_panda/panda.xml",
+            ),
+            ("so_arm100", "examples/robots/trs_so_arm100/so_arm100.xml"),
+            ("iso_flange", "examples/assets/iso_flange_bracket.stl"),
+        ] {
+            let model_path = repo_root.join(rel);
+            let opts = actua_dsl::AutoStageOptions {
+                cache_dir: Some(std::env::temp_dir().join("actua-render-v02-cov-cache")),
+                ..Default::default()
+            };
+            let loaded = actua_dsl::load_any_model(&model_path, &opts).unwrap();
+            let kernel = actua_mj::MuJoCoKernel::from_scene(&loaded.scene).unwrap();
+            let mut snap = kernel.render_snapshot();
+            assert!(!snap.meshes.is_empty(), "{label} must export meshes");
+            // Exclude infinite ground plane so we measure exact foreground subject viewport fill
+            snap.geoms.retain(|g| {
+                !matches!(g.primitive, actua_kernel::RenderGeomPrimitive::Plane { .. })
+            });
+
+            // Render single ISO view without grid/HUD to measure exact foreground bounding coverage
+            let no_grid = FourViewOptions {
+                show_grid: false,
+                show_hud: false,
+                show_contacts: false,
+                ..FourViewOptions::default()
+            };
+            let iso = render_view_from_snapshot(&snap, &[], DebugView::Iso, 320, 240, &no_grid);
+            let mut min_x = 320usize;
+            let mut max_x = 0usize;
+            let mut min_y = 240usize;
+            let mut max_y = 0usize;
+            for y in 0..240usize {
+                // Sample background color at left edge of scanline
+                let bg_idx = y * 320 * 3;
+                let bg = [iso.rgb[bg_idx], iso.rgb[bg_idx + 1], iso.rgb[bg_idx + 2]];
+                for x in 0..320usize {
+                    let idx = (y * 320 + x) * 3;
+                    let diff = (iso.rgb[idx] as i32 - bg[0] as i32).abs()
+                        + (iso.rgb[idx + 1] as i32 - bg[1] as i32).abs()
+                        + (iso.rgb[idx + 2] as i32 - bg[2] as i32).abs();
+                    if diff > 18 {
+                        min_x = min_x.min(x);
+                        max_x = max_x.max(x);
+                        min_y = min_y.min(y);
+                        max_y = max_y.max(y);
+                    }
+                }
+            }
+            assert!(max_x > min_x && max_y > min_y, "{label} rendered blank");
+            let span_x_pct = ((max_x - min_x) as f64 / 320.0) * 100.0;
+            let span_y_pct = ((max_y - min_y) as f64 / 240.0) * 100.0;
+            let dom_pct = span_x_pct.max(span_y_pct);
+            println!(
+                "v02_auto_frame [{label}]: bbox_x={span_x_pct:.1}% bbox_y={span_y_pct:.1}% dominant={dom_pct:.1}%"
+            );
+            assert!(
+                (50.0..=95.0).contains(&dom_pct),
+                "{label} auto-framing dominant viewport coverage {dom_pct:.1}% outside [50%, 95%]"
             );
         }
     }

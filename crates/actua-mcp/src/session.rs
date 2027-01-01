@@ -5,7 +5,7 @@
 //! `define`, `simulate`, `observe`, `intervene`, `export`.
 
 use crate::sandbox::{Sandbox, SandboxError};
-use actua_dsl::{compile_dsl, patch_dsl, CompileOptions};
+use actua_dsl::{compile_dsl, load_any_model, patch_dsl, AutoStageOptions, CompileOptions};
 use actua_kernel::{
     canonical_pair, compute_embodied_metrics, compute_spring_damper_force,
     evaluate_goal_expression, lint_scene_static, lint_zero_step_kernel,
@@ -14,7 +14,10 @@ use actua_kernel::{
     DEFAULT_SPRING_MAX_FORCE_N,
 };
 use actua_mj::MuJoCoKernel;
-use actua_render::{render_four_view_sheet, render_view, DebugView, RgbdCamera, RgbdRenderer};
+use actua_render::{
+    render_four_view_sheet_from_snapshot, render_view_from_snapshot, DebugView, FourViewOptions,
+    RgbdCamera, RgbdRenderer, DEFAULT_FOUR_VIEW_QUAD_HEIGHT, DEFAULT_FOUR_VIEW_QUAD_WIDTH,
+};
 use actua_timeline::{
     collect_dsl_vfs_assets, export_lerobot_v2, export_rlds, record_actuabundle,
     record_dataset_episode, replay_from_root, ActorKind, CausalMetricSnapshot,
@@ -103,10 +106,13 @@ impl McpSession {
     }
 
     fn tool_define(&mut self, args: &Value) -> Result<ToolOutput, ToolError> {
-        let code = args
-            .get("code")
-            .and_then(Value::as_str)
-            .ok_or_else(|| ToolError::InvalidArgs("define requires string field `code`".into()))?;
+        let code_opt = args.get("code").and_then(Value::as_str);
+        let source_file_opt = args.get("source_file").and_then(Value::as_str);
+        if code_opt.is_none() && source_file_opt.is_none() {
+            return Err(ToolError::InvalidArgs(
+                "define requires string field `code` or `source_file`".into(),
+            ));
+        }
         let mode = args
             .get("mode")
             .and_then(Value::as_str)
@@ -119,46 +125,76 @@ impl McpSession {
             .map(ToString::to_string)
             .unwrap_or_else(|| self.store.active_branch.clone());
 
-        let effective_dsl = if mode == "patch" {
-            let base = self.branch_dsl.get(&branch).cloned().unwrap_or_default();
-            format!("{base}\n# patch\n{code}\n")
-        } else {
-            code.to_string()
-        };
-
-        let opts = CompileOptions {
-            seed_override,
-            base_dir: None,
-            cache_dir: Some(self.sandbox.primary_root().join(".actua-cache")),
-            sandbox_roots: self.sandbox.roots().to_vec(),
-            load_meshes: true,
-            ..Default::default()
-        };
-
-        // Parse, resolve multi-root sandboxed assets, and lower so `on(table.top)` uses real mesh AABB bottom clearance!
-        let mut scene = match if mode == "patch" {
-            let base = self.branch_dsl.get(&branch).cloned().unwrap_or_default();
-            patch_dsl(&base, code, &opts)
-        } else {
-            compile_dsl(code, &opts)
-        } {
-            Ok(s) => s,
-            Err(e) => {
-                let diag = Diagnostic {
-                    code: "DSL-E001".to_string(),
-                    severity: LintSeverity::Error,
-                    category: "dsl_parse_compile".to_string(),
-                    entity: None,
-                    related_entity: None,
-                    span: None,
-                    measured: json!({ "error": e.to_string() }),
-                    limit: json!({ "valid_dsl": true }),
-                    message: e.to_string(),
-                    hint: "Check Actua DSL v0.1 syntax via resource `actua://spec/dsl`."
-                        .to_string(),
-                };
-                return Ok(self.define_rollback_output(&branch, vec![diag]));
+        let (effective_dsl, mut scene) = if let Some(sf) = source_file_opt {
+            let safe_path = self.sandbox.resolve_read(sf)?;
+            let stage_opts = AutoStageOptions {
+                sandbox_roots: self.sandbox.roots().to_vec(),
+                cache_dir: Some(self.sandbox.primary_root().join(".actua-cache")),
+                seed_override,
+                ..AutoStageOptions::default()
+            };
+            match load_any_model(&safe_path, &stage_opts) {
+                Ok(loaded) => (loaded.dsl_source, loaded.scene),
+                Err(e) => {
+                    let diag = Diagnostic {
+                        code: "PHY-E006".to_string(),
+                        severity: LintSeverity::Error,
+                        category: "dangling_reference".to_string(),
+                        entity: None,
+                        related_entity: None,
+                        span: None,
+                        measured: json!({ "source_file": sf, "error": e }),
+                        limit: json!({ "valid_model": true }),
+                        message: format!("Failed to load source_file '{sf}': {e}"),
+                        hint: "Provide a valid .actua, .xml, .urdf, .stl, .obj, or .glb file inside --root."
+                            .to_string(),
+                    };
+                    return Ok(self.define_rollback_output(&branch, vec![diag]));
+                }
             }
+        } else {
+            let code = code_opt.unwrap_or_default();
+            let eff = if mode == "patch" {
+                let base = self.branch_dsl.get(&branch).cloned().unwrap_or_default();
+                format!("{base}\n# patch\n{code}\n")
+            } else {
+                code.to_string()
+            };
+
+            let opts = CompileOptions {
+                seed_override,
+                base_dir: None,
+                cache_dir: Some(self.sandbox.primary_root().join(".actua-cache")),
+                sandbox_roots: self.sandbox.roots().to_vec(),
+                load_meshes: true,
+                ..Default::default()
+            };
+
+            let compiled = match if mode == "patch" {
+                let base = self.branch_dsl.get(&branch).cloned().unwrap_or_default();
+                patch_dsl(&base, code, &opts)
+            } else {
+                compile_dsl(code, &opts)
+            } {
+                Ok(s) => s,
+                Err(e) => {
+                    let diag = Diagnostic {
+                        code: "DSL-E001".to_string(),
+                        severity: LintSeverity::Error,
+                        category: "dsl_parse_compile".to_string(),
+                        entity: None,
+                        related_entity: None,
+                        span: None,
+                        measured: json!({ "error": e.to_string() }),
+                        limit: json!({ "valid_dsl": true }),
+                        message: e.to_string(),
+                        hint: "Check Actua DSL v0.2 syntax via resource `actua://spec/dsl`."
+                            .to_string(),
+                    };
+                    return Ok(self.define_rollback_output(&branch, vec![diag]));
+                }
+            };
+            (eff, compiled)
         };
 
         // Resolve any unloaded mesh or robot assets across ALL configured --root directories via Sandbox::resolve_read!
@@ -882,6 +918,13 @@ impl McpSession {
                         obj.insert("embodied".into(), emb.clone());
                     }
                 }
+                if args.get("measure").and_then(Value::as_bool).unwrap_or(true) {
+                    if let Some(kernel) = self.kernels.get(&branch) {
+                        if let Some(obj) = m.as_object_mut() {
+                            obj.insert("assembly".into(), kernel.measure_assembly_report());
+                        }
+                    }
+                }
                 m
             }
             _ => {
@@ -918,6 +961,15 @@ impl McpSession {
                 if let Some(emb) = embodied_compact {
                     obj.insert("embodied".into(), emb);
                 }
+                if args
+                    .get("measure")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    if let Some(kernel) = self.kernels.get(&branch) {
+                        obj.insert("assembly".into(), kernel.measure_assembly_report());
+                    }
+                }
                 if let Some(diff) = ab_diff {
                     obj.insert("ab_diff".into(), diff);
                 }
@@ -927,15 +979,39 @@ impl McpSession {
 
         let mut images_base64 = Vec::new();
         if let Some(render_obj) = args.get("render").and_then(Value::as_object) {
-            let scene = self.branch_scene.get(&branch).ok_or(ToolError::NoScene)?;
             let kernel = self.kernels.get(&branch).ok_or(ToolError::NoScene)?;
-            let bodies = kernel.body_states();
+            let snapshot = kernel.render_snapshot();
             let contacts = kernel.contacts();
             let inline = render_obj
                 .get("inline")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
             let out_dir_opt = render_obj.get("out_dir").and_then(Value::as_str);
+
+            // Parse optional `render.size` (`[w, h]` bounded 32..=2048, or `"compact"`/`"hd"`)
+            let (req_w, req_h) = match render_obj.get("size") {
+                Some(Value::Array(arr)) if arr.len() == 2 => {
+                    let w = arr[0].as_u64().unwrap_or(640).clamp(32, 2048) as u32;
+                    let h = arr[1].as_u64().unwrap_or(480).clamp(32, 2048) as u32;
+                    (w, h)
+                }
+                Some(Value::String(s)) if s.eq_ignore_ascii_case("hd") => (
+                    DEFAULT_FOUR_VIEW_QUAD_WIDTH * 2,
+                    DEFAULT_FOUR_VIEW_QUAD_HEIGHT * 2,
+                ),
+                Some(Value::String(s)) if s.eq_ignore_ascii_case("compact") => (640, 480),
+                _ => {
+                    if out_dir_opt.is_some() && !inline {
+                        (
+                            DEFAULT_FOUR_VIEW_QUAD_WIDTH * 2,
+                            DEFAULT_FOUR_VIEW_QUAD_HEIGHT * 2,
+                        )
+                    } else {
+                        (640, 480)
+                    }
+                }
+            };
+            let opts = FourViewOptions::default();
 
             let requested_views: Vec<String> = render_obj
                 .get("views")
@@ -951,11 +1027,45 @@ impl McpSession {
             let mut saved_files = Vec::new();
             for vname in &requested_views {
                 let img = match vname.as_str() {
-                    "iso" => render_view(scene, &bodies, &contacts, DebugView::Iso, 240, 180),
-                    "top" => render_view(scene, &bodies, &contacts, DebugView::Top, 240, 180),
-                    "front" => render_view(scene, &bodies, &contacts, DebugView::Front, 240, 180),
-                    "side" => render_view(scene, &bodies, &contacts, DebugView::Side, 240, 180),
-                    _ => render_four_view_sheet(scene, &bodies, &contacts, 200, 150),
+                    "iso" => render_view_from_snapshot(
+                        &snapshot,
+                        &contacts,
+                        DebugView::Iso,
+                        req_w,
+                        req_h,
+                        &opts,
+                    ),
+                    "top" => render_view_from_snapshot(
+                        &snapshot,
+                        &contacts,
+                        DebugView::Top,
+                        req_w,
+                        req_h,
+                        &opts,
+                    ),
+                    "front" => render_view_from_snapshot(
+                        &snapshot,
+                        &contacts,
+                        DebugView::Front,
+                        req_w,
+                        req_h,
+                        &opts,
+                    ),
+                    "side" => render_view_from_snapshot(
+                        &snapshot,
+                        &contacts,
+                        DebugView::Side,
+                        req_w,
+                        req_h,
+                        &opts,
+                    ),
+                    _ => render_four_view_sheet_from_snapshot(
+                        &snapshot,
+                        &contacts,
+                        (req_w / 2).max(32),
+                        (req_h / 2).max(32),
+                        &opts,
+                    ),
                 };
                 if inline {
                     images_base64.push(img.to_png_base64());
@@ -1542,18 +1652,26 @@ impl McpSession {
                 bytes.len()
             }
             "png" => {
-                let scene = self.branch_scene.get(&branch).ok_or(ToolError::NoScene)?;
                 let kernel = self.kernels.get(&branch).ok_or(ToolError::NoScene)?;
-                let sheet = render_four_view_sheet(
-                    scene,
-                    &kernel.body_states(),
+                let snapshot = kernel.render_snapshot();
+                let sheet = render_four_view_sheet_from_snapshot(
+                    &snapshot,
                     &kernel.contacts(),
-                    240,
-                    180,
+                    DEFAULT_FOUR_VIEW_QUAD_WIDTH,
+                    DEFAULT_FOUR_VIEW_QUAD_HEIGHT,
+                    &FourViewOptions::default(),
                 );
                 let png = sheet.to_png();
                 fs::write(&dest, &png).map_err(|e| ToolError::Runtime(e.to_string()))?;
                 png.len()
+            }
+            "scene_graph" => {
+                let kernel = self.kernels.get(&branch).ok_or(ToolError::NoScene)?;
+                let sg = kernel.extract_scene_graph(&branch, &branch);
+                let bytes = serde_json::to_vec_pretty(&sg)
+                    .map_err(|e| ToolError::Runtime(e.to_string()))?;
+                fs::write(&dest, &bytes).map_err(|e| ToolError::Runtime(e.to_string()))?;
+                bytes.len()
             }
             "actuabundle" => {
                 let dsl = self

@@ -833,20 +833,36 @@ fn extract_robot_layout(
             r_ent.name,
             rspec.ee_site.as_deref().unwrap_or("ee")
         ));
-        let mut acts: Vec<String> = arm_joints.iter().map(|j| format!("{j}_act")).collect();
-        if let Some(ref gspec) = rspec.gripper {
-            for gj in &gspec.joints {
-                acts.push(format!("{}.{gj}_act", r_ent.name));
+        let all_actuators = kernel.actuator_states();
+        let mut acts: Vec<String> = Vec::new();
+        for j in &arm_joints {
+            if let Some(a) = all_actuators
+                .iter()
+                .find(|a| a.joint == *j || a.name == format!("{j}_act"))
+            {
+                acts.push(a.name.clone());
             }
         }
-        let available: BTreeSet<String> = kernel
-            .actuator_states()
-            .into_iter()
-            .map(|a| a.name)
-            .collect();
-        acts.retain(|a| available.contains(a));
+        if let Some(ref gspec) = rspec.gripper {
+            let mut matched_gripper = false;
+            for gj in &gspec.joints {
+                let full_j = format!("{}.{gj}", r_ent.name);
+                if let Some(a) = all_actuators
+                    .iter()
+                    .find(|a| a.joint == full_j || a.name == format!("{full_j}_act"))
+                {
+                    acts.push(a.name.clone());
+                    matched_gripper = true;
+                }
+            }
+            if !matched_gripper {
+                if let Some(a) = all_actuators.iter().find(|a| a.tendon.is_some()) {
+                    acts.push(a.name.clone());
+                }
+            }
+        }
         if acts.is_empty() {
-            acts = available.into_iter().collect();
+            acts = all_actuators.into_iter().map(|a| a.name).collect();
         }
         (r_ent.name.clone(), arm_joints, ee_site, acts)
     } else {

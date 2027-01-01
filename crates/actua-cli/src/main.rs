@@ -18,7 +18,11 @@ use actua_kernel::{
 };
 use actua_mcp::{run_stdio_server, Sandbox};
 use actua_mj::{DragIkConfig, DragIkTarget, MuJoCoKernel};
-use actua_render::{render_four_view_sheet, render_four_views, RgbdCamera, RgbdRenderer};
+use actua_render::{
+    render_four_view_sheet_from_snapshot, render_four_views_from_snapshot,
+    render_view_from_snapshot, DebugView, FourViewOptions, RgbdCamera, RgbdRenderer, StudioTheme,
+    DEFAULT_FOUR_VIEW_QUAD_HEIGHT, DEFAULT_FOUR_VIEW_QUAD_WIDTH,
+};
 use actua_server::{
     encode_base64, spawn_server_with_config, validate_bind_addr, ServerConfig, StudioSession,
 };
@@ -54,6 +58,7 @@ fn main() -> ExitCode {
         "replay" => cmd_run_or_replay("replay", &args[1..]),
         "export" => cmd_export(&args[1..]),
         "serve" => cmd_serve(&args[1..]),
+        "render" => cmd_render(&args[1..]),
         "fetch-robot" => fetch_robot::cmd_fetch_robot(&args[1..]),
         "mcp" => cmd_mcp(&args[1..]),
         "bridge" => cmd_bridge(&args[1..]),
@@ -81,6 +86,7 @@ fn print_usage() {
            actua replay [<file> | --scene <file> | --bundle <file.actuabundle>] [--log <events.json>] [--seed <n>] [--steps <n>] [--duration-s <sec>] [--format <json|text>]\n  \
            actua export [<file.actua> | --scene <file.actua> | --bundle <file.actuabundle>] [--rollout <rollout.json>] [--log <events.json>] [--seed <n>] [--steps <n>] [--duration-s <sec>] [--adversarial-demo] [--simulate-handoff] [--include-cameras] --format <actuabundle|lerobot|rlds> (--out <path> | --output <path>) [--format-output <json|text>]\n  \
            actua serve <file.actua|xml|urdf|stl|obj|glb> [--host 127.0.0.1] [--port 7310] [--root <dir>]\n  \
+           actua render <file.actua|xml|urdf|stl|obj|glb> --output <png|dir> [--width 1280] [--height 960] [--view 4view|iso|front|side|top] [--camera <name>] [--rgbd] [--theme dark|light] [--show-collision]\n  \
            actua fetch-robot (<name> [--dir <path>] | --list)\n  \
            actua mcp [--root <dir>]...\n  \
            actua bridge <file.actua> [--uds <sock>] [--tcp <host:port>] [--clock lockstep|paced] [--hz <rate>] [--depth-format Depth16|Depth32Float] [--record-log <path>] [--max-connections <n>]\n  \
@@ -694,16 +700,29 @@ fn cmd_run_or_replay(mode: &str, args: &[String]) -> ExitCode {
             eprintln!("failed to create render dir: {e}");
             return ExitCode::from(1);
         }
-        let bodies = kernel.body_states();
+        let snapshot = kernel.render_snapshot();
         let contacts = kernel.contacts();
-        for named in render_four_views(&scene, &bodies, &contacts, 240, 180) {
+        let opts = FourViewOptions::default();
+        for named in render_four_views_from_snapshot(
+            &snapshot,
+            &contacts,
+            DEFAULT_FOUR_VIEW_QUAD_WIDTH,
+            DEFAULT_FOUR_VIEW_QUAD_HEIGHT,
+            &opts,
+        ) {
             let out_p = dir.join(format!("{}.png", named.view.name()));
             if let Err(e) = fs::write(&out_p, named.image.to_png()) {
                 eprintln!("failed to write {}: {e}", out_p.display());
                 return ExitCode::from(1);
             }
         }
-        let sheet = render_four_view_sheet(&scene, &bodies, &contacts, 240, 180);
+        let sheet = render_four_view_sheet_from_snapshot(
+            &snapshot,
+            &contacts,
+            DEFAULT_FOUR_VIEW_QUAD_WIDTH,
+            DEFAULT_FOUR_VIEW_QUAD_HEIGHT,
+            &opts,
+        );
         let sheet_p = dir.join("4view.png");
         if let Err(e) = fs::write(&sheet_p, sheet.to_png()) {
             eprintln!("failed to write {}: {e}", sheet_p.display());
@@ -1935,9 +1954,15 @@ fn run_offline_bundle_replay(
 
     if let Some(dir) = render_dir {
         let _ = fs::create_dir_all(&dir);
-        let bodies = kernel.body_states();
+        let snapshot = kernel.render_snapshot();
         let contacts = kernel.contacts();
-        let sheet = render_four_view_sheet(&scene, &bodies, &contacts, 240, 180);
+        let sheet = render_four_view_sheet_from_snapshot(
+            &snapshot,
+            &contacts,
+            DEFAULT_FOUR_VIEW_QUAD_WIDTH,
+            DEFAULT_FOUR_VIEW_QUAD_HEIGHT,
+            &FourViewOptions::default(),
+        );
         let _ = fs::write(dir.join("4view.png"), sheet.to_png());
     }
 
@@ -2690,7 +2715,17 @@ fn run_takeover_trace_rollout(
             eprintln!("takeover trace requires a scene with a robot entity");
             return ExitCode::from(1);
         };
-    let arm_actuators: Vec<String> = arm_joints.iter().map(|j| format!("{j}_act")).collect();
+    let live_actuators = kernel.actuator_states();
+    let arm_actuators: Vec<String> = arm_joints
+        .iter()
+        .map(|j| {
+            live_actuators
+                .iter()
+                .find(|a| a.joint == *j || a.name == format!("{j}_act"))
+                .map(|a| a.name.clone())
+                .unwrap_or_else(|| format!("{j}_act"))
+        })
+        .collect();
     let dof = arm_joints.len();
     if dof == 0 {
         eprintln!("robot '{robot_name}' has no arm joints");
@@ -2970,6 +3005,434 @@ fn run_takeover_trace_rollout(
             total_steps,
             dof,
             blend_duration_ms
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_render(args: &[String]) -> ExitCode {
+    let mut file: Option<String> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut width: Option<u32> = None;
+    let mut height: Option<u32> = None;
+    let mut view_str = "4view".to_string();
+    let mut camera_name: Option<String> = None;
+    let mut rgbd_mode = false;
+    let mut show_collision = false;
+    let mut theme = StudioTheme::Dark;
+    let mut steps: u64 = 0;
+    let mut format = OutputFormat::Text;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "usage: actua render <model.actua|xml|urdf|stl|obj|glb> --output <png|dir> \
+                     [--width 1280] [--height 960] [--size WxH] [--view 4view|iso|front|side|top|cameras] \
+                     [--camera <name>] [--rgbd] [--theme dark|light] [--show-collision] [--steps <n>] [--format json|text]"
+                );
+                return ExitCode::SUCCESS;
+            }
+            "--output" | "--out" | "-o" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: {} requires a path", args[i]);
+                    return ExitCode::from(2);
+                }
+                output = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--width" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --width requires an integer");
+                    return ExitCode::from(2);
+                }
+                match args[i + 1].parse::<u32>() {
+                    Ok(v) if (32..=4096).contains(&v) => width = Some(v),
+                    _ => {
+                        eprintln!(
+                            "error: invalid --width '{}' (expected 32..=4096)",
+                            args[i + 1]
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            "--height" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --height requires an integer");
+                    return ExitCode::from(2);
+                }
+                match args[i + 1].parse::<u32>() {
+                    Ok(v) if (32..=4096).contains(&v) => height = Some(v),
+                    _ => {
+                        eprintln!(
+                            "error: invalid --height '{}' (expected 32..=4096)",
+                            args[i + 1]
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            "--size" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --size requires WxH (e.g. 1280x960)");
+                    return ExitCode::from(2);
+                }
+                let s = args[i + 1].to_ascii_lowercase();
+                if let Some((ws, hs)) = s.split_once('x') {
+                    match (ws.parse::<u32>(), hs.parse::<u32>()) {
+                        (Ok(w), Ok(h)) if (32..=4096).contains(&w) && (32..=4096).contains(&h) => {
+                            width = Some(w);
+                            height = Some(h);
+                        }
+                        _ => {
+                            eprintln!("error: invalid --size '{}'", args[i + 1]);
+                            return ExitCode::from(2);
+                        }
+                    }
+                } else {
+                    eprintln!("error: invalid --size '{}' (expected WxH)", args[i + 1]);
+                    return ExitCode::from(2);
+                }
+                i += 2;
+            }
+            "--view" | "--views" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: {} requires a view name", args[i]);
+                    return ExitCode::from(2);
+                }
+                view_str = args[i + 1].to_ascii_lowercase();
+                i += 2;
+            }
+            "--camera" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --camera requires a camera name");
+                    return ExitCode::from(2);
+                }
+                camera_name = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--rgbd" => {
+                rgbd_mode = true;
+                i += 1;
+            }
+            "--show-collision" => {
+                show_collision = true;
+                i += 1;
+            }
+            "--theme" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --theme requires 'dark' or 'light'");
+                    return ExitCode::from(2);
+                }
+                match args[i + 1].to_ascii_lowercase().as_str() {
+                    "dark" => theme = StudioTheme::Dark,
+                    "light" => theme = StudioTheme::Light,
+                    other => {
+                        eprintln!("error: invalid --theme '{other}' (expected 'dark' or 'light')");
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            "--steps" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --steps requires an integer");
+                    return ExitCode::from(2);
+                }
+                match args[i + 1].parse::<u64>() {
+                    Ok(v) => steps = v,
+                    Err(_) => {
+                        eprintln!("error: invalid --steps '{}'", args[i + 1]);
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            "--json" => {
+                format = OutputFormat::Json;
+                i += 1;
+            }
+            "--format" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --format requires 'json' or 'text'");
+                    return ExitCode::from(2);
+                }
+                match parse_format(&args[i + 1]) {
+                    Ok(f) => format = f,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            a if !a.starts_with('-') && file.is_none() => {
+                file = Some(a.to_string());
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unexpected argument '{other}' for actua render");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let Some(file_path) = file else {
+        eprintln!("error: missing model file argument for actua render");
+        return ExitCode::from(2);
+    };
+    let out_path = output.unwrap_or_else(|| PathBuf::from("render.png"));
+
+    let loaded = match load_model_from_file(Path::new(&file_path), None) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("render load error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let mut kernel = match MuJoCoKernel::from_scene(&loaded.scene) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("render compile error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    for _ in 0..steps {
+        if let Err(e) = kernel.step() {
+            eprintln!("render simulation step error: {e}");
+            return ExitCode::from(1);
+        }
+    }
+
+    let t0 = std::time::Instant::now();
+    let snapshot = kernel.render_snapshot();
+    let contacts = kernel.contacts();
+
+    let mut written_files: Vec<String> = Vec::new();
+    let out_w: u32;
+    let out_h: u32;
+
+    if rgbd_mode || camera_name.is_some() || view_str == "cameras" {
+        let mut renderer = RgbdRenderer::new();
+        let cams = snapshot.cameras.clone();
+        if cams.is_empty() {
+            eprintln!(
+                "error: model '{}' defines no cameras for --rgbd/--camera rendering",
+                file_path
+            );
+            return ExitCode::from(1);
+        }
+        let selected: Vec<_> = if let Some(ref cname) = camera_name {
+            cams.into_iter().filter(|c| &c.name == cname).collect()
+        } else {
+            cams
+        };
+        if selected.is_empty() {
+            eprintln!(
+                "error: camera '{}' not found in model '{}'",
+                camera_name.as_deref().unwrap_or(""),
+                file_path
+            );
+            return ExitCode::from(1);
+        }
+
+        let is_png_file = out_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+
+        if is_png_file {
+            if let Some(p) = out_path.parent() {
+                if !p.as_os_str().is_empty() {
+                    let _ = fs::create_dir_all(p);
+                }
+            }
+        } else if let Err(e) = fs::create_dir_all(&out_path) {
+            eprintln!("failed to create output dir '{}': {e}", out_path.display());
+            return ExitCode::from(1);
+        }
+
+        let mut last_w = 0u32;
+        let mut last_h = 0u32;
+        for (idx, ext) in selected.iter().enumerate() {
+            let mut cam = RgbdCamera::from_extrinsics(ext);
+            if let Some(w) = width {
+                cam.width = w;
+            } else if rgbd_mode {
+                cam.width = 512;
+            }
+            if let Some(h) = height {
+                cam.height = h;
+            } else if rgbd_mode {
+                cam.height = 512;
+            }
+            let frame = renderer.render_rgbd(&snapshot, &cam);
+            last_w = frame.width;
+            last_h = frame.height;
+            let rgb_path = if is_png_file && idx == 0 {
+                out_path.clone()
+            } else if is_png_file {
+                out_path.with_file_name(format!("{}.png", ext.name))
+            } else {
+                out_path.join(format!("{}_rgb.png", ext.name))
+            };
+            if let Err(e) = fs::write(&rgb_path, frame.to_rgb_png()) {
+                eprintln!("failed to write '{}': {e}", rgb_path.display());
+                return ExitCode::from(1);
+            }
+            written_files.push(rgb_path.display().to_string());
+
+            if rgbd_mode {
+                let depth_path = if is_png_file {
+                    let stem = rgb_path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("render");
+                    rgb_path.with_file_name(format!("{stem}_depth.png"))
+                } else {
+                    out_path.join(format!("{}_depth.png", ext.name))
+                };
+                if let Err(e) = fs::write(
+                    &depth_path,
+                    frame.to_depth_png(cam.near as f32, cam.far as f32),
+                ) {
+                    eprintln!("failed to write '{}': {e}", depth_path.display());
+                    return ExitCode::from(1);
+                }
+                written_files.push(depth_path.display().to_string());
+            }
+        }
+        out_w = last_w;
+        out_h = last_h;
+    } else {
+        let req_w = width.unwrap_or(DEFAULT_FOUR_VIEW_QUAD_WIDTH * 2);
+        let req_h = height.unwrap_or(DEFAULT_FOUR_VIEW_QUAD_HEIGHT * 2);
+        let opts = FourViewOptions {
+            theme,
+            show_collision,
+            show_contacts: true,
+            show_grid: true,
+            show_hud: true,
+        };
+        let is_png_file = out_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+
+        if is_png_file {
+            if let Some(p) = out_path.parent() {
+                if !p.as_os_str().is_empty() {
+                    let _ = fs::create_dir_all(p);
+                }
+            }
+            let img = match view_str.as_str() {
+                "iso" => render_view_from_snapshot(
+                    &snapshot,
+                    &contacts,
+                    DebugView::Iso,
+                    req_w,
+                    req_h,
+                    &opts,
+                ),
+                "top" => render_view_from_snapshot(
+                    &snapshot,
+                    &contacts,
+                    DebugView::Top,
+                    req_w,
+                    req_h,
+                    &opts,
+                ),
+                "front" => render_view_from_snapshot(
+                    &snapshot,
+                    &contacts,
+                    DebugView::Front,
+                    req_w,
+                    req_h,
+                    &opts,
+                ),
+                "side" => render_view_from_snapshot(
+                    &snapshot,
+                    &contacts,
+                    DebugView::Side,
+                    req_w,
+                    req_h,
+                    &opts,
+                ),
+                _ => render_four_view_sheet_from_snapshot(
+                    &snapshot,
+                    &contacts,
+                    (req_w / 2).max(32),
+                    (req_h / 2).max(32),
+                    &opts,
+                ),
+            };
+            out_w = img.width;
+            out_h = img.height;
+            if let Err(e) = fs::write(&out_path, img.to_png()) {
+                eprintln!("failed to write '{}': {e}", out_path.display());
+                return ExitCode::from(1);
+            }
+            written_files.push(out_path.display().to_string());
+        } else {
+            if let Err(e) = fs::create_dir_all(&out_path) {
+                eprintln!("failed to create output dir '{}': {e}", out_path.display());
+                return ExitCode::from(1);
+            }
+            let qw = (req_w / 2).max(32);
+            let qh = (req_h / 2).max(32);
+            let views = render_four_views_from_snapshot(&snapshot, &contacts, qw, qh, &opts);
+            for v in &views {
+                let p = out_path.join(format!("{}.png", v.view.name()));
+                if let Err(e) = fs::write(&p, v.image.to_png()) {
+                    eprintln!("failed to write '{}': {e}", p.display());
+                    return ExitCode::from(1);
+                }
+                written_files.push(p.display().to_string());
+            }
+            let sheet = render_four_view_sheet_from_snapshot(&snapshot, &contacts, qw, qh, &opts);
+            out_w = sheet.width;
+            out_h = sheet.height;
+            let sp = out_path.join("4view.png");
+            if let Err(e) = fs::write(&sp, sheet.to_png()) {
+                eprintln!("failed to write '{}': {e}", sp.display());
+                return ExitCode::from(1);
+            }
+            written_files.push(sp.display().to_string());
+        }
+    }
+
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if format == OutputFormat::Json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "model": file_path,
+                "view": view_str,
+                "width": out_w,
+                "height": out_h,
+                "rgbd": rgbd_mode,
+                "visual_geoms": snapshot.geoms.iter().filter(|g| g.is_visual).count(),
+                "meshes": snapshot.meshes.len(),
+                "render_ms": (elapsed_ms * 100.0).round() / 100.0,
+                "files": written_files,
+            }))
+            .unwrap()
+        );
+    } else {
+        println!(
+            "RENDER OK: {} ({}x{}, {} visual geoms, {} meshes, {:.1} ms) -> {}",
+            file_path,
+            out_w,
+            out_h,
+            snapshot.geoms.iter().filter(|g| g.is_visual).count(),
+            snapshot.meshes.len(),
+            elapsed_ms,
+            written_files.join(", ")
         );
     }
     ExitCode::SUCCESS

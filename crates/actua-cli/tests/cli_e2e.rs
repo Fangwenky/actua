@@ -436,8 +436,8 @@ fn cli_scenario_c_urdf_mjcf_lint_eval_run_replay_and_robot_sandbox() {
     assert_eq!(run_v["state_sha256"], replay_v["state_sha256"]);
     assert_eq!(run_v["qpos"], replay_v["qpos"]);
     assert_eq!(run_v["qvel"], replay_v["qvel"]);
-    // 6 arm revolute + 2 gripper slide + 7 freejoint (cup) = 15 qpos
-    assert_eq!(run_v["qpos"].as_array().unwrap().len(), 15);
+    // 7 arm revolute + 2 gripper slide + 7 freejoint (cup) = 16 qpos (Franka Emika Panda)
+    assert_eq!(run_v["qpos"].as_array().unwrap().len(), 16);
 
     // 4. Also verify MJCF robot import (examples/assets/actua_arm6.xml) + torque actuator mode
     let tmp = std::env::temp_dir().join(format!("actua-cli-mjcf-{}", std::process::id()));
@@ -692,7 +692,7 @@ fn cli_m3_export_actuabundle_isolated_offline_replay_and_takeover_trace() {
     );
     let trace: Value =
         serde_json::from_str(&std::fs::read_to_string(&trace_path).unwrap()).unwrap();
-    assert_eq!(trace["dof"], 6);
+    assert_eq!(trace["dof"], 7);
     assert_eq!(trace["handoff_config"]["blend_duration_ms"], 200.0);
     assert!(trace["ctrl_events"]
         .as_array()
@@ -851,5 +851,69 @@ fn v02_universal_loader_and_fetch_robot_cli() {
     );
     let stl_json: Value = serde_json::from_slice(&run_stl.stdout).unwrap();
     assert_eq!(stl_json["steps"], 100);
+
+    // 5. `actua render` on real Franka Panda, SO-ARM100 URDF, and Scenario C (valid non-blank PNGs)
+    for (label, rel) in [
+        ("panda", "examples/robots/franka_emika_panda/panda.xml"),
+        ("so100_urdf", "examples/robots/trs_so_arm100/so100.urdf"),
+        ("scenario_c", "examples/scenario_c_grasp.actua"),
+    ] {
+        let out_png = tmp.join(format!("{label}_4view.png"));
+        let r = Command::new(actua_bin())
+            .args([
+                "render",
+                root.join(rel).to_str().unwrap(),
+                "--output",
+                out_png.to_str().unwrap(),
+                "--width",
+                "640",
+                "--height",
+                "480",
+                "--format",
+                "json",
+            ])
+            .output()
+            .expect("run actua render");
+        assert!(
+            r.status.success(),
+            "actua render {rel} failed: stderr={}",
+            String::from_utf8_lossy(&r.stderr)
+        );
+        let rv: Value = serde_json::from_slice(&r.stdout).unwrap();
+        assert_eq!(rv["ok"], true);
+        assert_eq!(rv["width"], 640);
+        assert_eq!(rv["height"], 480);
+        assert!(rv["meshes"].as_u64().unwrap() >= 10);
+        let png_bytes = std::fs::read(&out_png).unwrap();
+        assert_eq!(&png_bytes[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert!(png_bytes.len() > 2000);
+    }
+
+    // 6. Strict lint (0 errors) on all 5 official v0.2 examples
+    for rel in [
+        "examples/scenario_a_ramp.actua",
+        "examples/scenario_b_bracket.actua",
+        "examples/scenario_c_grasp.actua",
+        "examples/scenario_c_so_arm100.actua",
+        "examples/scenario_c_so100_urdf.actua",
+    ] {
+        let l = Command::new(actua_bin())
+            .args([
+                "lint",
+                "--strict",
+                "--format",
+                "json",
+                root.join(rel).to_str().unwrap(),
+            ])
+            .output()
+            .expect("run actua lint --strict");
+        assert!(
+            l.status.success(),
+            "actua lint --strict {rel} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&l.stdout),
+            String::from_utf8_lossy(&l.stderr)
+        );
+    }
+
     let _ = std::fs::remove_dir_all(&tmp);
 }

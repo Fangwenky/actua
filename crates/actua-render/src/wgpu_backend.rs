@@ -20,6 +20,7 @@ use glam::{DQuat, DVec3, Mat4, Vec3};
 const SHADER_WGSL: &str = r#"
 struct Uniforms {
     view_proj: mat4x4<f32>,
+    cam_pos: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -30,13 +31,18 @@ struct VertexIn {
     @location(1) normal: vec3<f32>,
     @location(2) color: vec4<f32>,
     @location(3) seg_id: u32,
+    @location(4) pbr: vec2<f32>,
+    @location(5) flags: u32,
 };
 
 struct VertexOut {
     @builtin(position) clip_pos: vec4<f32>,
-    @location(0) normal: vec3<f32>,
-    @location(1) color: vec4<f32>,
-    @location(2) @interpolate(flat) seg_id: u32,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) @interpolate(flat) seg_id: u32,
+    @location(4) pbr: vec2<f32>,
+    @location(5) @interpolate(flat) flags: u32,
 };
 
 struct FragmentOut {
@@ -44,29 +50,83 @@ struct FragmentOut {
     @location(1) seg_id: u32,
 };
 
+fn aces_approx(x: vec3<f32>) -> vec3<f32> {
+    let v = max(x * 1.06, vec3<f32>(0.0));
+    return clamp((v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
 @vertex
 fn vs_main(v: VertexIn) -> VertexOut {
     var out: VertexOut;
     out.clip_pos = u.view_proj * vec4<f32>(v.pos, 1.0);
+    out.world_pos = v.pos;
     out.normal = v.normal;
     out.color = v.color;
     out.seg_id = v.seg_id;
+    out.pbr = v.pbr;
+    out.flags = v.flags;
     return out;
 }
 
 @fragment
 fn fs_main(in: VertexOut) -> FragmentOut {
     let n_len = length(in.normal);
-    let n = select(vec3<f32>(0.0, 0.0, 1.0), in.normal / n_len, n_len > 1e-6);
-    let light_dir = normalize(vec3<f32>(0.45, -0.55, 0.85));
-    let fill_dir = normalize(vec3<f32>(-0.5, 0.6, 0.4));
-    let key = max(dot(n, light_dir), 0.0) * 0.62 + abs(dot(n, light_dir)) * 0.10;
-    let fill = max(dot(n, fill_dir), 0.0) * 0.18;
-    let hemi = (n.z * 0.5 + 0.5) * 0.14 + 0.16;
-    let shade = min(key + fill + hemi, 1.0);
+    var n = select(vec3<f32>(0.0, 0.0, 1.0), in.normal / n_len, n_len > 1e-6);
+    let view_vec = u.cam_pos.xyz - in.world_pos;
+    let v_len = length(view_vec);
+    let v = select(vec3<f32>(0.0, 0.0, 1.0), view_vec / v_len, v_len > 1e-6);
+    if (dot(n, v) < 0.0) {
+        n = -n;
+    }
+
     var out: FragmentOut;
-    out.color = vec4<f32>(in.color.rgb * shade, 1.0);
     out.seg_id = in.seg_id;
+
+    // Ground plane: crisp procedural engineering grid
+    if ((in.flags & 1u) != 0u) {
+        let gx = abs(fract(in.world_pos.x * 2.0 + 0.5) - 0.5);
+        let gy = abs(fract(in.world_pos.y * 2.0 + 0.5) - 0.5);
+        let major = smoothstep(0.014, 0.0, min(gx, gy));
+        let mx = abs(fract(in.world_pos.x * 10.0 + 0.5) - 0.5);
+        let my = abs(fract(in.world_pos.y * 10.0 + 0.5) - 0.5);
+        let minor = smoothstep(0.025, 0.0, min(mx, my));
+        let dist = length(in.world_pos.xy);
+        let fade = clamp(1.0 - smoothstep(1.2, 5.0, dist), 0.0, 1.0);
+        var floor_col = vec3<f32>(0.075, 0.095, 0.128);
+        floor_col = mix(floor_col, vec3<f32>(0.125, 0.16, 0.215), minor * 0.35 * fade);
+        floor_col = mix(floor_col, vec3<f32>(0.19, 0.25, 0.34), major * 0.65 * fade);
+        out.color = vec4<f32>(floor_col, 1.0);
+        return out;
+    }
+
+    let l_key = normalize(vec3<f32>(0.55, -0.45, 0.78));
+    let l_fill = normalize(vec3<f32>(-0.65, 0.55, 0.45));
+    let l_rim = normalize(vec3<f32>(-0.25, 0.85, 0.45));
+
+    let ndl_key = max(dot(n, l_key), 0.0);
+    let ndl_fill = max(dot(n, l_fill), 0.0);
+    let ndv = max(dot(n, v), 0.0);
+
+    let key_col = vec3<f32>(1.00, 0.98, 0.95) * (ndl_key * 0.78);
+    let fill_col = vec3<f32>(0.80, 0.88, 1.00) * (ndl_fill * 0.30);
+    let hemi = mix(vec3<f32>(0.14, 0.16, 0.20), vec3<f32>(0.24, 0.28, 0.34), clamp(n.z * 0.5 + 0.5, 0.0, 1.0));
+
+    let fresnel = pow(1.0 - ndv, 3.0);
+    let rim_gate = 0.35 + 0.65 * max(dot(n, l_rim), 0.0);
+    let rim_col = vec3<f32>(0.75, 0.90, 1.00) * (fresnel * rim_gate * 0.28);
+
+    let metal = clamp(in.pbr.x, 0.0, 1.0);
+    let rough = clamp(in.pbr.y, 0.08, 0.98);
+    let shininess = mix(128.0, 12.0, rough);
+    let h_key = normalize(l_key + v);
+    let spec_pow = pow(max(dot(n, h_key), 0.0), shininess);
+    let spec_strength = (0.14 + 0.68 * metal) * (1.15 - 0.75 * rough);
+    let spec_tint = mix(vec3<f32>(1.0), in.color.rgb, metal);
+    let spec_col = spec_tint * (spec_pow * spec_strength);
+
+    let diff_weight = 1.0 - 0.42 * metal;
+    let lit = in.color.rgb * (hemi + (key_col + fill_col) * diff_weight) + spec_col + rim_col;
+    out.color = vec4<f32>(aces_approx(lit), 1.0);
     return out;
 }
 "#;
@@ -75,6 +135,7 @@ fn fs_main(in: VertexOut) -> FragmentOut {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct CameraUniform {
     view_proj: [[f32; 4]; 4],
+    cam_pos: [f32; 4],
 }
 
 struct CachedTargets {
@@ -161,7 +222,7 @@ impl WgpuHeadlessBackend {
             label: Some("actua_rgbd_bgl"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -197,6 +258,16 @@ impl WgpuHeadlessBackend {
                 format: wgpu::VertexFormat::Uint32,
                 offset: 40,
                 shader_location: 3,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x2,
+                offset: 44,
+                shader_location: 4,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Uint32,
+                offset: 52,
+                shader_location: 5,
             },
         ];
 
@@ -426,6 +497,12 @@ impl WgpuHeadlessBackend {
         let vp = compute_camera_view_proj(camera);
         let uniform = CameraUniform {
             view_proj: vp.to_cols_array_2d(),
+            cam_pos: [
+                camera.pos[0] as f32,
+                camera.pos[1] as f32,
+                camera.pos[2] as f32,
+                1.0,
+            ],
         };
         self.queue
             .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniform));
@@ -770,24 +847,31 @@ mod tests {
                     normal: [0.0, 0.0, 1.0],
                     color: [0.9, 0.2, 0.1, 1.0],
                     seg_id: 7,
-                    _pad: [0; 3],
+                    metallic: 0.2,
+                    roughness: 0.5,
+                    flags: 0,
                 },
                 GpuVertex {
                     pos: [0.2, -0.2, 0.0],
                     normal: [0.0, 0.0, 1.0],
                     color: [0.9, 0.2, 0.1, 1.0],
                     seg_id: 7,
-                    _pad: [0; 3],
+                    metallic: 0.2,
+                    roughness: 0.5,
+                    flags: 0,
                 },
                 GpuVertex {
                     pos: [0.0, 0.2, 0.0],
                     normal: [0.0, 0.0, 1.0],
                     color: [0.9, 0.2, 0.1, 1.0],
                     seg_id: 7,
-                    _pad: [0; 3],
+                    metallic: 0.2,
+                    roughness: 0.5,
+                    flags: 0,
                 },
             ],
             indices: vec![0, 1, 2],
+            ..SceneGeometry::default()
         };
         let mut cam = RgbdCamera {
             name: "test_cam".into(),

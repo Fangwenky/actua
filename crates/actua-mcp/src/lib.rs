@@ -822,4 +822,138 @@ f 3 1 4
 
         let _ = std::fs::remove_dir_all(&out_dir);
     }
+
+    #[test]
+    fn v02_mcp_source_file_measure_render_size_and_scene_graph_export_with_sandbox() {
+        let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let out_dir = std::env::temp_dir().join(format!("actua_mcp_v02_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out_dir);
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let sandbox = Sandbox::new(vec![repo_root.clone(), out_dir.clone()]).unwrap();
+        let mut session = McpSession::new(sandbox);
+
+        // 1. Verify strictly 5 canonical MCP primitives in tools/list
+        let tools_payload = crate::schema::tools_list_payload();
+        let tool_names: Vec<&str> = tools_payload["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(
+            tool_names,
+            vec!["define", "simulate", "observe", "intervene", "export"]
+        );
+
+        // 2. `define.source_file` directly loads Franka Panda inside --root
+        let def = session
+            .dispatch_tool(
+                "define",
+                &json!({
+                    "source_file": repo_root.join("examples/robots/franka_emika_panda/panda.xml").to_string_lossy(),
+                    "strict": false
+                }),
+            )
+            .unwrap();
+        assert_eq!(def.json["committed"], true);
+
+        // Reject `define.source_file` outside --root sandbox
+        let bad_src = session.dispatch_tool("define", &json!({ "source_file": "/etc/passwd" }));
+        assert!(
+            bad_src.is_err(),
+            "source_file outside --root must be rejected"
+        );
+
+        // 3. `define` DSL v0.2 precision assembly (`on_top_of` + `assembly` + `weld`) -> simulate -> `observe(measure=true, render={size:[640,480]})`
+        let dsl = r#"
+world { gravity: -9.81 m/s^2; dt: 2ms; seed: 7; }
+floor = plane() | mat("concrete")
+table = box(1.0m, 0.8m, 0.70m) | static | mat("wood") | on_top_of(floor)
+assembly "stand" {
+  place: on_top_of("table", offset=(-0.20m, 0.0, 0.0))
+  static: true
+  part base = box(0.20m, 0.20m, 0.02m) | mat("aluminum") | at(0, 0, 0.01m)
+  part post = cyl(0.02m, 0.15m) | mat("steel") | on_top_of(base)
+}
+cup = box(0.07m, 0.07m, 0.09m) | mat("ceramic") | mass(0.3kg) | on_top_of(table, offset=(0.15m, 0.0, 0.0))
+"#;
+        let def_asm = session
+            .dispatch_tool("define", &json!({ "code": dsl, "strict": true }))
+            .unwrap();
+        assert_eq!(def_asm.json["committed"], true, "got: {}", def_asm.json);
+
+        let sim = session
+            .dispatch_tool("simulate", &json!({ "duration_s": 0.5 }))
+            .unwrap();
+        assert!(!sim.is_error);
+
+        let obs = session
+            .dispatch_tool(
+                "observe",
+                &json!({
+                    "detail": "summary",
+                    "measure": true,
+                    "render": { "views": ["iso"], "size": [320, 240], "inline": true }
+                }),
+            )
+            .unwrap();
+        assert!(obs.json["assembly"].is_object(), "expected assembly report");
+        let contacts = obs.json["assembly"]["contacts_mm"].as_array().unwrap();
+        let clearances = obs.json["assembly"]["min_clearances_mm"]
+            .as_array()
+            .unwrap();
+        let cup_seated_ok = contacts.iter().any(|c| {
+            let p = c["pair"].as_array().unwrap();
+            p.iter().any(|x| x == "cup") && c["pen_mm"].as_f64().unwrap() < 0.5
+        }) || clearances.iter().any(|c| {
+            let p = c["pair"].as_array().unwrap();
+            p.iter().any(|x| x == "cup")
+                && p.iter().any(|x| x == "table")
+                && c["gap_mm"].as_f64().unwrap() < 0.5
+        });
+        assert!(
+            cup_seated_ok,
+            "expected cup seated on table within < 0.5mm, got {:?}",
+            obs.json["assembly"]
+        );
+        let stability = obs.json["assembly"]["stability"].as_array().unwrap();
+        assert!(
+            stability
+                .iter()
+                .any(|s| s["entity"] == "cup" && s["stable"] == true),
+            "expected cup stable=true, got {:?}",
+            stability
+        );
+        assert_eq!(obs.images_base64.len(), 1);
+
+        // 4. `export(format="scene_graph")` strictly inside --root sandbox
+        let sg_out = out_dir.join("scene_graph.json");
+        let exp_sg = session
+            .dispatch_tool(
+                "export",
+                &json!({ "format": "scene_graph", "out": sg_out.to_string_lossy() }),
+            )
+            .unwrap();
+        assert_eq!(exp_sg.json["exported"], true);
+        assert_eq!(exp_sg.json["format"], "scene_graph");
+        let sg_val: Value =
+            serde_json::from_str(&std::fs::read_to_string(&sg_out).unwrap()).unwrap();
+        assert_eq!(sg_val["schema_ver"], "0.4.0");
+        assert!(sg_val["geoms"].as_array().unwrap().len() >= 4);
+
+        // Reject scene_graph export outside --root
+        let bad_sg = session.dispatch_tool(
+            "export",
+            &json!({ "format": "scene_graph", "out": "/tmp/evil_sg.json" }),
+        );
+        assert!(bad_sg.is_err());
+
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
 }

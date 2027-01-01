@@ -224,6 +224,18 @@ pub struct MeshAnalysis {
     pub content_sha256: String,
 }
 
+/// Sub-part within a composite multi-geom rigid-body `assembly`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubPartSpec {
+    pub name: String,
+    pub primitive: GeometryPrimitive,
+    pub material: MaterialSpec,
+    pub collider: ColliderSpec,
+    pub local_pose: Pose,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_analysis: Option<MeshAnalysis>,
+}
+
 /// Geometric primitive specification (all lengths in meters, angles in degrees).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum GeometryPrimitive {
@@ -252,6 +264,10 @@ pub enum GeometryPrimitive {
         unit_scale: f64,
         repair: bool,
         mesh: Option<TriangleMesh>,
+    },
+    /// Composite multi-part rigid body compiled to a single MuJoCo `<body>` with multiple local `<geom>`s.
+    Assembly {
+        parts: Vec<SubPartSpec>,
     },
     Robot {
         uri: String,
@@ -286,6 +302,21 @@ impl GeometryPrimitive {
                 let horiz = length * rad.cos();
                 let height = length * rad.sin();
                 Some(0.5 * horiz * height * width)
+            }
+            GeometryPrimitive::Assembly { parts } => {
+                let mut total = 0.0;
+                for p in parts {
+                    if let Some(ref a) = p.mesh_analysis {
+                        total += a.mass_props.volume_m3;
+                    } else if let Some(v) = p.primitive.analytical_volume() {
+                        total += v;
+                    }
+                }
+                if total > 0.0 {
+                    Some(total)
+                } else {
+                    None
+                }
             }
             _ => None,
         }
@@ -447,6 +478,17 @@ impl EntitySpec {
         if let Some(ref analysis) = self.mesh_analysis {
             return Some(analysis.mass_props.mass_kg);
         }
+        if let GeometryPrimitive::Assembly { ref parts } = self.primitive {
+            let mut total_mass = 0.0;
+            for p in parts {
+                if let Some(ref a) = p.mesh_analysis {
+                    total_mass += a.mass_props.mass_kg;
+                } else if let Some(v) = p.primitive.analytical_volume() {
+                    total_mass += v * p.material.density_kg_m3;
+                }
+            }
+            return (total_mass > 0.0).then_some(total_mass);
+        }
         self.primitive
             .analytical_volume()
             .map(|v| v * self.material.density_kg_m3)
@@ -493,6 +535,7 @@ pub enum JointKind {
     Ball,
     Free,
     Fixed,
+    Weld,
 }
 
 /// Explicit joint connecting two entities.

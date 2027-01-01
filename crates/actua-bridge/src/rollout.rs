@@ -107,6 +107,8 @@ pub struct RobotActuatorMap {
     pub gripper_joint_adrs: Vec<Option<(usize, usize)>>,
     pub gripper_open: f64,
     pub gripper_close: f64,
+    pub gripper_ctrl_open: f64,
+    pub gripper_ctrl_close: f64,
     pub ee_site_name: String,
     pub ee_site_id: Option<usize>,
     pub target_body_name: Option<String>,
@@ -151,6 +153,8 @@ impl RobotActuatorMap {
         let all_actuators = kernel.actuator_states();
         let mut arm_actuators = Vec::new();
         let mut gripper_actuators = Vec::new();
+        let mut gripper_ctrl_open = gripper_open;
+        let mut gripper_ctrl_close = gripper_close;
         if !arm_joints.is_empty() {
             for jname in &arm_joints {
                 if let Some(a) = all_actuators
@@ -164,7 +168,11 @@ impl RobotActuatorMap {
             }
         } else {
             for a in &all_actuators {
-                if !a.joint.contains("finger") && !a.joint.contains("gripper") {
+                if a.tendon.is_none()
+                    && !a.joint.contains("finger")
+                    && !a.joint.contains("gripper")
+                    && !a.joint.to_ascii_lowercase().contains("jaw")
+                {
                     arm_joints.push(a.joint.clone());
                     arm_actuators.push(a.name.clone());
                 }
@@ -178,7 +186,19 @@ impl RobotActuatorMap {
                     .find(|a| a.joint == *jname || a.name.ends_with(jname))
                 {
                     gripper_actuators.push(a.name.clone());
-                } else {
+                }
+            }
+        }
+        // Fallback for tendon-driven parallel grippers (e.g. Franka Panda `split` tendon `actuator8`)
+        if gripper_actuators.is_empty() {
+            if let Some(a) = all_actuators.iter().find(|a| a.tendon.is_some()) {
+                gripper_actuators.push(a.name.clone());
+                if a.ctrl_range[1] > a.ctrl_range[0] {
+                    gripper_ctrl_close = a.ctrl_range[0];
+                    gripper_ctrl_open = a.ctrl_range[1];
+                }
+            } else {
+                for jname in &gripper_joints {
                     gripper_actuators.push(format!("{jname}_act"));
                 }
             }
@@ -215,6 +235,8 @@ impl RobotActuatorMap {
             gripper_joint_adrs,
             gripper_open,
             gripper_close,
+            gripper_ctrl_open,
+            gripper_ctrl_close,
             ee_site_name,
             ee_site_id: None,
             target_body_name,
@@ -376,7 +398,8 @@ impl RobotActuatorMap {
         } else {
             1.0
         };
-        let grip_pos = self.gripper_close + grip_clamped * (self.gripper_open - self.gripper_close);
+        let grip_pos = self.gripper_ctrl_close
+            + grip_clamped * (self.gripper_ctrl_open - self.gripper_ctrl_close);
         for aname in &self.gripper_actuator_names {
             out.push(InterventionEvent {
                 event_id: 0,
@@ -429,7 +452,8 @@ impl RobotActuatorMap {
         } else {
             1.0
         };
-        let grip_pos = self.gripper_close + grip_clamped * (self.gripper_open - self.gripper_close);
+        let grip_pos = self.gripper_ctrl_close
+            + grip_clamped * (self.gripper_ctrl_open - self.gripper_ctrl_close);
         for handle in &self.gripper_actuator_handles {
             if let Some(ah) = *handle {
                 let _ = kernel.apply_perturbation(&Perturbation::SetControl {

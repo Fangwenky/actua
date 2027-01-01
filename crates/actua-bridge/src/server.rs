@@ -20,7 +20,7 @@ use actua_kernel::{
     SimKernel, SpringDamperParams,
 };
 use actua_mj::{DragIkConfig, DragIkTarget, MuJoCoKernel};
-use actua_render::{RgbdCamera, RgbdFrame, RgbdRenderer};
+use actua_render::{RgbdCamera, RgbdFrame, RgbdRenderer, SceneGeometry};
 use actua_timeline::{
     ActorKind, ArbiterState, InterventionEvent, InterventionKind, InterventionPayload,
     TimelineStore, DEFAULT_HANDOFF_BLENDING_MS,
@@ -843,6 +843,7 @@ impl BridgeConnectionState {
         self.frame_scratch.clear();
         if let Some(ref mut renderer) = self.renderer {
             let snap = self.kernel.render_snapshot();
+            let geom = SceneGeometry::from_snapshot_policy_fast(&snap);
             for req_name in &self.requested_cameras {
                 if let Some(ext) = snap.cameras.iter().find(|c| {
                     c.name == *req_name
@@ -851,7 +852,8 @@ impl BridgeConnectionState {
                 }) {
                     let mut cam = RgbdCamera::from_extrinsics(ext);
                     cam.render_seg = false; // Hot path skips unused seg buffer
-                    self.frame_scratch.push(renderer.render_rgbd(&snap, &cam));
+                    self.frame_scratch
+                        .push(renderer.render_geometry(&geom, &cam));
                 }
             }
         }

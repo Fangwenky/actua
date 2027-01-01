@@ -1,5 +1,5 @@
-# Scenario C: Desktop 6-DOF Manipulator + Parallel Gripper + Dual RGB-D Cameras + Ceramic Mug Grasp
-# Official Actua Phase 2 (M2) Embodied Closed-Loop Benchmark (PRD Section 2.3)
+# Scenario C: Real 7-DoF Franka Emika Panda + Parallel Tendon Gripper + Dual RGB-D Cameras + Mug Grasp
+# Official Actua v0.2 Embodied Closed-Loop Benchmark (Apache-2.0 Menagerie MJCF)
 
 world {
   gravity: -9.81 m/s^2
@@ -15,26 +15,24 @@ floor = plane() | mat("concrete")
 table = box(1.20m, 0.80m, 0.75m)
   | static
   | mat("wood", mu=0.55)
-  | on(floor.top, at=(0, 0))
+  | on_top_of(floor, at=(0, 0))
 
-# Pure Apache-2.0 6-DOF desktop arm + 2-finger parallel gripper imported from URDF
-arm = robot("assets/actua_arm6.urdf", format="urdf")
-  | on(table.top, at=(-0.26m, 0.0))
+# Real Apache-2.0 7-DoF Franka Emika Panda (MuJoCo Menagerie MJCF with split-tendon parallel gripper)
+arm = robot("robots/franka_emika_panda/panda.xml", format="mjcf")
+  | mount_on(table.top, at=(-0.34m, 0.0))
   | groups(
-      arm=["shoulder_pan", "shoulder_lift", "elbow", "wrist_1", "wrist_2", "wrist_3"],
-      gripper=["finger_left_joint", "finger_right_joint"]
+      arm=["joint1", "joint2", "joint3", "joint4", "joint5", "joint6", "joint7"],
+      gripper=["finger_joint1", "finger_joint2"]
     )
-  | ee(site="ee", body="wrist_3_link", offset=(0, 0, 0.065m))
+  | ee(site="ee", body="hand", offset=(0, 0, 0.103m))
   | gripper(
-      joints=["finger_left_joint", "finger_right_joint"],
+      joints=["finger_joint1", "finger_joint2"],
       stroke=0.08m,
-      open=0.035m,
-      close=0.004m,
-      pads=["gripper_left", "gripper_right"]
+      open=0.04m,
+      close=0.002m,
+      pads=["left_finger", "right_finger"]
     )
-  | pose("home")
-  | actuator(group="arm", mode="pd", kp=120, kv=14, max_torque=25 N*m)
-  | actuator(group="gripper", mode="position", kp=80, kv=8, max_torque=30 N)
+  | keyframe("home")
   | probe(qpos, qvel, qfrc, ee_pose, gripper_width, gripper_contact_force)
 
 # Wrist-mounted RGB-D camera attached dynamically to arm.ee (local -Z looks along wrist +Z toward cup)
@@ -44,22 +42,22 @@ cam_wrist = camera(res=(224, 224), fov=65deg, channels=["rgb", "depth", "seg"], 
 
 # Fixed third-person RGB-D camera overlooking the tabletop manipulation workspace
 cam_front = camera(res=(224, 224), fov=55deg, channels=["rgb", "depth", "seg"], near=0.05m, far=3.0m)
-  | at(0.68m, -0.18m, 1.32m)
-  | facing(table.top, offset=(0.04m, 0.0, 0.08m))
+  | at(0.76m, -0.22m, 1.38m)
+  | facing(table.top, offset=(0.04m, 0.0, 0.14m))
 
-# Target ceramic mug (watertight Apache-2.0 OBJ mesh with CoACD convex decomposition)
+# Target ceramic mug (watertight Apache-2.0 OBJ mesh seated flush on table.top)
 cup = mesh("assets/ceramic_mug.obj", unit="m", repair="auto")
   | mat("ceramic", mu=0.70, restitution=0.10)
   | mass(0.28kg)
   | collider("coacd", max_hulls=12, threshold=0.03)
-  | on(table.top, offset=(0.14m, -0.04m, 0))
-  | probe(pos, vel, grasp_slip, contact_with(arm.gripper_left), contact_with(arm.gripper_right))
+  | on_top_of(table, offset=(0.18m, -0.04m, 0))
+  | probe(pos, vel, grasp_slip, contact_with(arm.left_finger), contact_with(arm.right_finger))
 
 # Target placement zone (non-colliding semantic goal region)
 target_zone = region_circle(radius=0.08m)
-  | on(table.top, offset=(0.14m, 0.18m, 0))
+  | on_top_of(table, offset=(0.18m, 0.18m, 0))
 
-# Staged grasp task goals (PRD Section 2.3 Scenario C)
-goal grasped: contact(arm.gripper_left, cup) and contact(arm.gripper_right, cup)
+# Staged grasp task goals
+goal grasped: contact(arm.left_finger, cup) and contact(arm.right_finger, cup)
 goal lifted:  cup.pos.z > 0.87m hold(0.5s)
 goal placed:  within(cup.com, target_zone) and on_surface(cup, table) hold(0.5s)

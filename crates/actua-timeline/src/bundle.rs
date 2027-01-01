@@ -667,7 +667,7 @@ pub fn collect_dsl_vfs_assets(
     let mut total_bytes = 0usize;
 
     let mut rel_refs = Vec::new();
-    for needle in ["mesh(\"", "robot(\""] {
+    for needle in ["mesh(\"", "robot(\"", "source: \"", "source:\""] {
         let mut rest = dsl_source;
         while let Some(idx) = rest.find(needle) {
             let after = &rest[idx + needle.len()..];
@@ -710,6 +710,62 @@ pub fn collect_dsl_vfs_assets(
                 });
             }
             assets.insert(rel.clone(), encode_base64(&raw));
+
+            // If this is a robot MJCF/URDF XML, also bundle its sibling mesh/asset subdirectories
+            // (e.g. `robots/franka_emika_panda/assets/*`) so offline isolated replay works self-contained!
+            let is_xml = canon_file
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("xml") || e.eq_ignore_ascii_case("urdf"));
+            if is_xml {
+                if let Some(xml_dir) = canon_file.parent() {
+                    let mut stack = vec![xml_dir.to_path_buf()];
+                    while let Some(dir) = stack.pop() {
+                        let Ok(entries) = fs::read_dir(&dir) else {
+                            continue;
+                        };
+                        let mut paths: Vec<PathBuf> =
+                            entries.filter_map(Result::ok).map(|e| e.path()).collect();
+                        paths.sort();
+                        for p in paths {
+                            let Ok(meta) = fs::symlink_metadata(&p) else {
+                                continue;
+                            };
+                            if meta.file_type().is_symlink() {
+                                continue;
+                            }
+                            if meta.is_dir() {
+                                stack.push(p);
+                            } else if meta.is_file() {
+                                let Ok(cp) = fs::canonicalize(&p) else {
+                                    continue;
+                                };
+                                if !cp.starts_with(&canon_root) || cp == canon_file {
+                                    continue;
+                                }
+                                let Ok(sub_rel_path) = cp.strip_prefix(&canon_root) else {
+                                    continue;
+                                };
+                                let sub_rel = sub_rel_path.to_string_lossy().replace('\\', "/");
+                                if assets.contains_key(&sub_rel)
+                                    || validate_bundle_asset_rel_path(&sub_rel).is_err()
+                                {
+                                    continue;
+                                }
+                                let sub_raw = fs::read(&cp)?;
+                                total_bytes = total_bytes.saturating_add(sub_raw.len());
+                                if total_bytes > MAX_ACTUABUNDLE_BYTES {
+                                    return Err(BundleError::SizeLimitExceeded {
+                                        actual: total_bytes,
+                                        limit: MAX_ACTUABUNDLE_BYTES,
+                                    });
+                                }
+                                assets.insert(sub_rel, encode_base64(&sub_raw));
+                            }
+                        }
+                    }
+                }
+            }
             break;
         }
     }

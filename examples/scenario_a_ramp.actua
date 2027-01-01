@@ -1,5 +1,5 @@
-# Scenario A: Inclined ramp slider friction & elastic bumper impact
-# Official Actua Phase 1 (M1) Benchmark Example A (PRD Section 2.3)
+# Scenario A: Precision Inclined Ramp Slider Friction & Elastic Bumper Impact
+# Official Actua v0.2 Benchmark Example A (100/100 Bit-Exact Determinism Gate)
 
 world {
   gravity: -9.81 m/s^2
@@ -16,7 +16,7 @@ floor = plane() | mat("concrete")
 ramp = ramp(length=1.6m, width=0.4m, angle=slope_deg)
   | static
   | mat("wood", mu=0.22)
-  | on(floor.top, at=(0, 0))
+  | on_top_of(floor, at=(0, 0))
 
 bumper = box(0.04m, 0.40m, 0.12m)
   | static
