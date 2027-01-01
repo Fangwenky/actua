@@ -14,12 +14,12 @@ pub fn tools_list_payload() -> Value {
         "tools": [
             {
                 "name": "define",
-                "description": "Define or patch scene in Actua DSL with Physics Lint and CoW rollback.",
+                "description": "Define/patch Actua DSL scene or load model file with Physics Lint and CoW rollback.",
                 "inputSchema": {
                     "type": "object",
-                    "required": ["code"],
                     "properties": {
                         "code": { "type": "string" },
+                        "source_file": { "type": "string" },
                         "mode": { "type": "string", "enum": ["replace", "patch"] },
                         "branch": { "type": "string" },
                         "from_node": { "type": "string" },
@@ -57,13 +57,14 @@ pub fn tools_list_payload() -> Value {
             },
             {
                 "name": "observe",
-                "description": "Return low-token physical summary, A/B diff, or 4-view debug PNG renders.",
+                "description": "Return low-token physical summary, assembly clearances, A/B diff, or PNG renders.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "branch": { "type": "string" },
                         "compare_branch": { "type": "string" },
                         "detail": { "type": "string", "enum": ["summary", "events", "metrics", "state"] },
+                        "measure": { "type": "boolean" },
                         "window_s": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
                         "entities": { "type": "array", "items": { "type": "string" } },
                         "max_events": { "type": "integer", "maximum": 100 },
@@ -71,6 +72,7 @@ pub fn tools_list_payload() -> Value {
                             "type": "object",
                             "properties": {
                                 "views": { "type": "array", "items": { "type": "string" } },
+                                "size": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 },
                                 "at_s": { "type": "number" },
                                 "inline": { "type": "boolean" },
                                 "out_dir": { "type": "string" }
@@ -111,7 +113,7 @@ pub fn tools_list_payload() -> Value {
                         "branch": { "type": "string" },
                         "format": {
                             "type": "string",
-                            "enum": ["actua", "mjcf", "csv", "json", "png", "actuabundle", "lerobot", "rlds"]
+                            "enum": ["actua", "mjcf", "csv", "json", "png", "scene_graph", "actuabundle", "lerobot", "rlds"]
                         },
                         "out": { "type": "string" },
                         "include_cameras": { "type": "boolean" },
@@ -131,7 +133,7 @@ pub fn resources_list_payload() -> Value {
         "resources": [
             {
                 "uri": "actua://spec/dsl",
-                "name": "Actua DSL v0.1 Grammar & Reference",
+                "name": "Actua DSL v0.2 Grammar & Reference",
                 "mimeType": "text/plain"
             }
         ]
@@ -141,9 +143,11 @@ pub fn resources_list_payload() -> Value {
 /// Content for `actua://spec/dsl`.
 pub fn dsl_spec_resource_text() -> String {
     format!(
-        "# Actua DSL v0.1 Quick Reference\n\
+        "# Actua DSL v0.2 Quick Reference\n\
          # Primitives: plane, box, sphere, cyl, ramp, mesh, robot, camera, region_circle, region_box\n\
-         # Modifiers: static, fixed, mat(name, mu=, density=, restitution=), mass(val), collider(mode), on(anchor), mount(anchor), at(x,y,z), offset(dx,dy,dz), rot(rx,ry,rz), facing(target), vel(vx,vy,vz), probe(...)\n\
+         # First-class blocks: robot \"name\" {{ source, keyframe, mount_on, base_pos, base_rot }}, assembly \"name\" {{ place, static, part p = ... }}\n\
+         # Modifiers: static, fixed, mat(...), mass(val), collider(mode), on(anchor), on_top_of(target), resting_on(target), mount_on(target), mount(anchor), at(x,y,z), offset(dx,dy,dz), rot(rx,ry,rz), facing(target), vel(vx,vy,vz), keyframe(\"home\"), pose(...), probe(...)\n\
+         # Joints: hinge, slide, ball, free, fixed, weld\n\
          # Angles default to degrees (deg); explicit rad supported.\n\n{}",
         actua_dsl::ACTUA_GBNF
     )

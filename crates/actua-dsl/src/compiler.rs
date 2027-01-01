@@ -7,14 +7,18 @@
 //! `facing(target)`, `mount(anchor)`, pipe modifiers, built-in physical materials,
 //! and optional mesh asset loading + `.actua-cache/` convex decomposition.
 
-use crate::ast::{BinOp, CallArg, EntityDecl, Expr, JointDecl, Program, Statement};
+use crate::ast::{
+    AssemblyDecl, BinOp, CallArg, EntityDecl, Expr, JointDecl, ModifierDecl, Program,
+    RobotBlockDecl, Statement,
+};
 use crate::materials::lookup_material;
 use crate::parser::{parse_dsl, ParseError};
 use actua_kernel::{
-    is_path_within_sandbox, load_and_sanitize_robot_xml, load_mesh_file, ActuatorSpec, AnchorFrame,
-    AssetCache, CameraSpec, ColliderMode, ColliderSpec, EntitySpec, GeometryPrimitive, GoalSpec,
-    GripperSpec, Integrator, JointKind, JointSpec, MaterialSpec, ParamSpec, Pose,
-    RobotActuatorSpec, RobotSpec, SceneSpec, SourceSpan, UnresolvedRef, WorldConfig,
+    is_path_within_sandbox, load_and_sanitize_robot_xml, load_mesh_bytes, load_mesh_file,
+    ActuatorSpec, AnchorFrame, AssetCache, CameraSpec, ColliderMode, ColliderSpec, EntitySpec,
+    GeometryPrimitive, GoalSpec, GripperSpec, Integrator, JointKind, JointSpec, MaterialSpec,
+    MeshFormat, ParamSpec, Pose, RobotActuatorSpec, RobotSpec, SceneSpec, SourceSpan, SubPartSpec,
+    UnresolvedRef, WorldConfig,
 };
 use glam::{DQuat, DVec3, EulerRot};
 use std::collections::BTreeMap;
@@ -124,6 +128,25 @@ pub fn compile_program(
             }
             Statement::Entity(e) => {
                 let compiled = compile_entity(e, &mut scene, &env, opts)?;
+                register_entity_anchors(&compiled, &mut scene.anchors);
+                if let Some(existing) = scene.find_entity_mut(&compiled.name) {
+                    *existing = compiled;
+                } else {
+                    scene.entities.push(compiled);
+                }
+            }
+            Statement::RobotBlock(rb) => {
+                let decl = desugar_robot_block(rb)?;
+                let compiled = compile_entity(&decl, &mut scene, &env, opts)?;
+                register_entity_anchors(&compiled, &mut scene.anchors);
+                if let Some(existing) = scene.find_entity_mut(&compiled.name) {
+                    *existing = compiled;
+                } else {
+                    scene.entities.push(compiled);
+                }
+            }
+            Statement::Assembly(asm) => {
+                let compiled = compile_assembly(asm, &mut scene, &env, opts)?;
                 register_entity_anchors(&compiled, &mut scene.anchors);
                 if let Some(existing) = scene.find_entity_mut(&compiled.name) {
                     *existing = compiled;
@@ -816,7 +839,7 @@ fn compile_entity(
                     });
                 }
             }
-            "pose" => {
+            "pose" | "keyframe" => {
                 if let Some(ref mut r) = entity.robot {
                     for a in &m.args {
                         if let Some(ref jname) = a.name {
@@ -951,19 +974,24 @@ fn compile_entity(
                     }
                 }
             }
-            "on" => {
+            "on" | "on_top_of" | "resting_on" | "mount_on" => {
                 let target_arg =
                     find_arg(&m.args, "surface", 0).ok_or_else(|| CompileError::Semantic {
                         line: m.span.line,
                         col: m.span.col,
-                        message: "on() requires a surface anchor target".to_string(),
+                        message: format!("{}() requires a surface anchor target", m.name),
                     })?;
-                let target_name = eval_string(&target_arg.value, target_arg.span)?;
-                let Some(&anchor) = scene.anchors.get(&target_name) else {
+                let raw_target = eval_string(&target_arg.value, target_arg.span)?;
+                let resolved_anchor = scene
+                    .anchors
+                    .get(&raw_target)
+                    .copied()
+                    .or_else(|| scene.anchors.get(&format!("{raw_target}.top")).copied());
+                let Some(anchor) = resolved_anchor else {
                     scene.unresolved_refs.push(UnresolvedRef {
                         entity: entity.name.clone(),
-                        kind: "on".to_string(),
-                        target: target_name,
+                        kind: m.name.clone(),
+                        target: raw_target,
                         span: Some(m.span),
                     });
                     continue;
@@ -997,14 +1025,20 @@ fn compile_entity(
                     base_pos += DVec3::from_array(off);
                 }
 
+                let default_clearance = if m.name == "mount_on" || entity.is_static {
+                    0.0
+                } else if m.name == "on_top_of" || m.name == "resting_on" {
+                    0.00015
+                } else {
+                    0.0001
+                };
                 let clearance = find_arg(&m.args, "clearance", 99)
                     .map(|a| eval_expr(&a.value, env, a.span).map(|v| v.to_si_number()))
                     .transpose()?
-                    .unwrap_or(0.0001);
+                    .unwrap_or(default_clearance);
 
                 // Support distance from entity origin to lowest point along surface normal
-                let bottom_offset =
-                    bottom_extent_along_normal(&entity.primitive, combined_q, normal);
+                let bottom_offset = bottom_extent_along_normal_entity(&entity, combined_q, normal);
                 let final_pos = base_pos + normal * (bottom_offset + clearance);
                 entity.pose.pos = final_pos.to_array();
             }
@@ -1141,7 +1175,16 @@ fn parse_rot_args(
     }
 }
 
-/// Computes distance from entity origin to its lowest point in the `-normal` direction.
+/// Computes distance from entity origin to its lowest point in the `-normal` direction,
+/// including full support for `Assembly` sub-parts and real `Robot` base-link geometry probing.
+fn bottom_extent_along_normal_entity(entity: &EntitySpec, q: DQuat, normal: DVec3) -> f64 {
+    match &entity.primitive {
+        GeometryPrimitive::Robot { .. } => probe_robot_base_min_z(entity.robot.as_ref()),
+        other => bottom_extent_along_normal(other, q, normal),
+    }
+}
+
+/// Computes distance from primitive origin to its lowest point in the `-normal` direction.
 fn bottom_extent_along_normal(prim: &GeometryPrimitive, q: DQuat, normal: DVec3) -> f64 {
     let n_local = (q.inverse() * normal).normalize_or_zero();
     match prim {
@@ -1173,9 +1216,587 @@ fn bottom_extent_along_normal(prim: &GeometryPrimitive, q: DQuat, normal: DVec3)
                 0.0
             }
         }
+        GeometryPrimitive::Assembly { parts } => {
+            let mut min_proj = f64::INFINITY;
+            for part in parts {
+                let pq = DQuat::from_xyzw(
+                    part.local_pose.quat[1],
+                    part.local_pose.quat[2],
+                    part.local_pose.quat[3],
+                    part.local_pose.quat[0],
+                )
+                .normalize();
+                let part_world_q = (q * pq).normalize();
+                let part_center = DVec3::from_array(part.local_pose.pos).dot(n_local);
+                let part_bot = bottom_extent_along_normal(&part.primitive, part_world_q, normal);
+                min_proj = min_proj.min(part_center - part_bot);
+            }
+            if min_proj.is_finite() {
+                (-min_proj).max(0.0)
+            } else {
+                0.0
+            }
+        }
         GeometryPrimitive::Robot { .. } => 0.0,
         _ => 0.0,
     }
+}
+
+/// Probe the lowest Z extent (`(-min_z).max(0.0)`) of a robot's base link from its sanitized
+/// XML & preloaded VFS mesh assets so `on_top_of`/`mount_on` seats robots flush without hover or penetration.
+fn probe_robot_base_min_z(robot: Option<&RobotSpec>) -> f64 {
+    let Some(r) = robot else {
+        return 0.0;
+    };
+    let Some(ref xml) = r.xml_content else {
+        return 0.0;
+    };
+    // Inspect the root body's direct `<geom .../>` tags (before nested child `<body>`s) or URDF first `<link>`.
+    let mut min_z = f64::INFINITY;
+    let body_slice = if let Some(wb_idx) = xml.find("<worldbody") {
+        let after_wb = &xml[wb_idx..];
+        if let Some(b_start) = after_wb.find("<body") {
+            let b_after = &after_wb[b_start + 5..];
+            // Stop at the first nested child `<body` or `</body>`
+            let end = b_after
+                .find("<body")
+                .into_iter()
+                .chain(b_after.find("</body>"))
+                .min()
+                .unwrap_or(b_after.len());
+            &b_after[..end]
+        } else {
+            ""
+        }
+    } else if let Some(l_start) = xml.find("<link") {
+        let l_after = &xml[l_start + 5..];
+        let end = l_after.find("</link>").unwrap_or(l_after.len());
+        &l_after[..end]
+    } else {
+        ""
+    };
+
+    // Parse base body offset if any (`pos="x y z"`)
+    let mut cursor = 0usize;
+    while let Some(rel) = body_slice[cursor..].find("<geom") {
+        let g_start = cursor + rel;
+        let Some(g_end_rel) = body_slice[g_start..].find('>') else {
+            break;
+        };
+        let tag = &body_slice[g_start..g_start + g_end_rel + 1];
+        cursor = g_start + g_end_rel + 1;
+
+        let pos_z = extract_xml_vec(tag, "pos")
+            .and_then(|v| v.get(2).copied())
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        let gtype = extract_xml_attr(tag, "type").unwrap_or_default();
+        match gtype.as_str() {
+            "box" => {
+                if let Some(hz) = extract_xml_vec(tag, "size")
+                    .and_then(|sz| sz.get(2).copied())
+                    .filter(|v| v.is_finite())
+                {
+                    min_z = min_z.min(pos_z - hz.abs());
+                }
+            }
+            "cylinder" => {
+                if let Some(sz) = extract_xml_vec(tag, "size") {
+                    if let Some(hh) = sz
+                        .get(1)
+                        .copied()
+                        .or_else(|| sz.first().copied())
+                        .filter(|v| v.is_finite())
+                    {
+                        min_z = min_z.min(pos_z - hh.abs());
+                    }
+                }
+            }
+            "capsule" => {
+                if let Some(sz) = extract_xml_vec(tag, "size") {
+                    if let Some(r) = sz.first().copied().filter(|v| v.is_finite()) {
+                        let hl = sz
+                            .get(1)
+                            .copied()
+                            .filter(|v| v.is_finite())
+                            .unwrap_or(0.0)
+                            .abs();
+                        min_z = min_z.min(pos_z - (r.abs() + hl));
+                    }
+                }
+            }
+            "sphere" => {
+                if let Some(r) = extract_xml_vec(tag, "size")
+                    .and_then(|sz| sz.first().copied())
+                    .filter(|v| v.is_finite())
+                {
+                    min_z = min_z.min(pos_z - r.abs());
+                }
+            }
+            "mesh" | "" => {
+                if let Some(mesh_name) = extract_xml_attr(tag, "mesh") {
+                    // Find matching VFS mesh asset by name stem
+                    for (vfs_key, bytes) in &r.vfs_assets {
+                        let stem = std::path::Path::new(vfs_key)
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("");
+                        if stem == mesh_name || vfs_key == &mesh_name {
+                            let fmt = match std::path::Path::new(vfs_key)
+                                .extension()
+                                .and_then(|s| s.to_str())
+                                .map(|s| s.to_ascii_lowercase())
+                                .as_deref()
+                            {
+                                Some("stl") => Some(MeshFormat::Stl),
+                                Some("obj") => Some(MeshFormat::Obj),
+                                _ => None,
+                            };
+                            if let Some(f) = fmt {
+                                if let Ok(tri) = load_mesh_bytes(bytes, f, 1.0) {
+                                    for v in &tri.vertices {
+                                        if v[2].is_finite() {
+                                            min_z = min_z.min(pos_z + v[2]);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if min_z.is_finite() && min_z < 0.0 && min_z > -2.0 {
+        -min_z
+    } else {
+        0.0
+    }
+}
+
+fn extract_xml_attr(tag: &str, attr: &str) -> Option<String> {
+    let needle = format!("{attr}=\"");
+    let start = tag.find(&needle)? + needle.len();
+    let end = tag[start..].find('"')?;
+    Some(tag[start..start + end].to_string())
+}
+
+fn extract_xml_vec(tag: &str, attr: &str) -> Option<Vec<f64>> {
+    let val = extract_xml_attr(tag, attr)?;
+    let nums: Vec<f64> = val
+        .split_whitespace()
+        .filter_map(|t| t.parse::<f64>().ok())
+        .collect();
+    if nums.is_empty() {
+        None
+    } else {
+        Some(nums)
+    }
+}
+
+fn desugar_robot_block(rb: &RobotBlockDecl) -> Result<EntityDecl, CompileError> {
+    let mut source_expr: Option<(Expr, SourceSpan)> = None;
+    let mut format_expr: Option<(Expr, SourceSpan)> = None;
+    let mut mount_target: Option<(Expr, SourceSpan)> = None;
+    let mut base_pos: Option<(Expr, SourceSpan)> = None;
+    let mut base_rot: Option<(Expr, SourceSpan)> = None;
+    let mut modifiers: Vec<ModifierDecl> = Vec::new();
+
+    for (key, val, span) in &rb.fields {
+        match key.as_str() {
+            "source" | "uri" | "file" => source_expr = Some((val.clone(), *span)),
+            "format" => format_expr = Some((val.clone(), *span)),
+            "keyframe" | "pose" => {
+                modifiers.push(ModifierDecl {
+                    name: "keyframe".to_string(),
+                    args: vec![CallArg {
+                        name: None,
+                        value: val.clone(),
+                        span: *span,
+                    }],
+                    span: *span,
+                });
+            }
+            "mount_on" | "on_top_of" | "resting_on" => {
+                mount_target = Some((val.clone(), *span));
+            }
+            "base_pos" | "offset" => base_pos = Some((val.clone(), *span)),
+            "base_rot" | "rot" => base_rot = Some((val.clone(), *span)),
+            "ee" => {
+                let args = match val {
+                    Expr::Call { args, .. } => args.clone(),
+                    other => vec![CallArg {
+                        name: Some("site".to_string()),
+                        value: other.clone(),
+                        span: *span,
+                    }],
+                };
+                modifiers.push(ModifierDecl {
+                    name: "ee".to_string(),
+                    args,
+                    span: *span,
+                });
+            }
+            "gripper" | "groups" | "actuator" => {
+                if let Expr::Call { args, .. } = val {
+                    modifiers.push(ModifierDecl {
+                        name: key.clone(),
+                        args: args.clone(),
+                        span: *span,
+                    });
+                }
+            }
+            "probe" | "probes" => {
+                let args = match val {
+                    Expr::List(items) => items
+                        .iter()
+                        .map(|e| CallArg {
+                            name: None,
+                            value: e.clone(),
+                            span: *span,
+                        })
+                        .collect(),
+                    other => vec![CallArg {
+                        name: None,
+                        value: other.clone(),
+                        span: *span,
+                    }],
+                };
+                modifiers.push(ModifierDecl {
+                    name: "probe".to_string(),
+                    args,
+                    span: *span,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    let (src_val, src_span) = source_expr.ok_or_else(|| CompileError::Semantic {
+        line: rb.span.line,
+        col: rb.span.col,
+        message: format!("robot \"{}\" block requires a 'source:' field", rb.name),
+    })?;
+
+    let mut args = vec![CallArg {
+        name: None,
+        value: src_val,
+        span: src_span,
+    }];
+    if let Some((fmt_val, fmt_span)) = format_expr {
+        args.push(CallArg {
+            name: Some("format".to_string()),
+            value: fmt_val,
+            span: fmt_span,
+        });
+    }
+
+    if let Some((rot_val, rot_span)) = base_rot {
+        let rot_args = match rot_val {
+            Expr::Tuple(items) | Expr::List(items) => items
+                .into_iter()
+                .map(|e| CallArg {
+                    name: None,
+                    value: e,
+                    span: rot_span,
+                })
+                .collect(),
+            other => vec![CallArg {
+                name: None,
+                value: other,
+                span: rot_span,
+            }],
+        };
+        modifiers.push(ModifierDecl {
+            name: "rot".to_string(),
+            args: rot_args,
+            span: rot_span,
+        });
+    }
+
+    if let Some((tgt_val, tgt_span)) = mount_target {
+        let mut m_args = vec![CallArg {
+            name: None,
+            value: tgt_val,
+            span: tgt_span,
+        }];
+        if let Some((pos_val, pos_span)) = base_pos {
+            m_args.push(CallArg {
+                name: Some("offset".to_string()),
+                value: pos_val,
+                span: pos_span,
+            });
+        }
+        modifiers.push(ModifierDecl {
+            name: "mount_on".to_string(),
+            args: m_args,
+            span: tgt_span,
+        });
+    } else if let Some((pos_val, pos_span)) = base_pos {
+        modifiers.push(ModifierDecl {
+            name: "at".to_string(),
+            args: vec![CallArg {
+                name: None,
+                value: pos_val,
+                span: pos_span,
+            }],
+            span: pos_span,
+        });
+    }
+
+    Ok(EntityDecl {
+        name: rb.name.clone(),
+        primitive: "robot".to_string(),
+        args,
+        modifiers,
+        span: rb.span,
+    })
+}
+
+fn compile_assembly(
+    asm: &AssemblyDecl,
+    scene: &mut SceneSpec,
+    env: &BTreeMap<String, EvalVal>,
+    opts: &CompileOptions,
+) -> Result<EntitySpec, CompileError> {
+    if asm.parts.is_empty() {
+        return Err(CompileError::Semantic {
+            line: asm.span.line,
+            col: asm.span.col,
+            message: format!("assembly \"{}\" must declare at least one 'part'", asm.name),
+        });
+    }
+
+    // Compile each `part` inside a local coordinate scene so parts can stack via `on_top_of(prev_part)`.
+    let mut local_scene = SceneSpec::default();
+    local_scene.anchors.insert(
+        "world.origin".to_string(),
+        AnchorFrame {
+            pos: [0.0, 0.0, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            tangent: [1.0, 0.0, 0.0],
+            quat: [1.0, 0.0, 0.0, 0.0],
+        },
+    );
+
+    let mut sub_parts = Vec::with_capacity(asm.parts.len());
+    for part_decl in &asm.parts {
+        let compiled_part = compile_entity(part_decl, &mut local_scene, env, opts)?;
+        register_entity_anchors(&compiled_part, &mut local_scene.anchors);
+        sub_parts.push(SubPartSpec {
+            name: compiled_part.name.clone(),
+            primitive: compiled_part.primitive.clone(),
+            material: compiled_part.material.clone(),
+            collider: compiled_part.collider.clone(),
+            local_pose: compiled_part.pose,
+            mesh_analysis: compiled_part.mesh_analysis.clone(),
+        });
+        local_scene.entities.push(compiled_part);
+    }
+
+    let mut is_static = false;
+    let mut mass_override = None;
+    let mut probes = Vec::new();
+    let mut place_modifiers: Vec<ModifierDecl> = Vec::new();
+
+    for (key, val, span) in &asm.fields {
+        match key.as_str() {
+            "static" => {
+                if let Expr::Bool(b) = val {
+                    is_static = *b;
+                }
+            }
+            "mass" => {
+                mass_override = Some(eval_expr(val, env, *span)?.to_si_number());
+            }
+            "probe" | "probes" => match val {
+                Expr::List(items) => {
+                    for it in items {
+                        probes.push(it.to_canonical_string());
+                    }
+                }
+                other => probes.push(other.to_canonical_string()),
+            },
+            "place" => match val {
+                Expr::Call { callee, args } => {
+                    let cname = callee.last().cloned().unwrap_or_else(|| "on_top_of".into());
+                    place_modifiers.push(ModifierDecl {
+                        name: cname,
+                        args: args.clone(),
+                        span: *span,
+                    });
+                }
+                other => {
+                    place_modifiers.push(ModifierDecl {
+                        name: "on_top_of".to_string(),
+                        args: vec![CallArg {
+                            name: None,
+                            value: other.clone(),
+                            span: *span,
+                        }],
+                        span: *span,
+                    });
+                }
+            },
+            "on_top_of" | "resting_on" | "mount_on" | "at" | "rot" => {
+                let args = match val {
+                    Expr::Call { args, .. } => args.clone(),
+                    other => vec![CallArg {
+                        name: None,
+                        value: other.clone(),
+                        span: *span,
+                    }],
+                };
+                place_modifiers.push(ModifierDecl {
+                    name: key.clone(),
+                    args,
+                    span: *span,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    let primary_mat = sub_parts
+        .first()
+        .map(|p| p.material.clone())
+        .unwrap_or_default();
+
+    let mut entity = EntitySpec {
+        name: asm.name.clone(),
+        primitive: GeometryPrimitive::Assembly { parts: sub_parts },
+        is_static,
+        material: primary_mat,
+        mass_override,
+        inertia_override: None,
+        collider: ColliderSpec::default(),
+        pose: Pose::identity(),
+        initial_vel: [0.0; 3],
+        initial_ang_vel: [0.0; 3],
+        probes,
+        mount_parent: None,
+        actuator: None,
+        camera: None,
+        source_span: Some(asm.span),
+        mesh_analysis: None,
+        robot: None,
+    };
+
+    // Collect rotation first
+    let mut user_rot = DQuat::IDENTITY;
+    for m in &place_modifiers {
+        if m.name == "rot" {
+            let (rx_deg, ry_deg, rz_deg) = parse_rot_args(&m.args, env)?;
+            let q = DQuat::from_euler(
+                EulerRot::XYZ,
+                rx_deg.to_radians(),
+                ry_deg.to_radians(),
+                rz_deg.to_radians(),
+            );
+            user_rot = (user_rot * q).normalize();
+        }
+    }
+    entity.pose.quat = [user_rot.w, user_rot.x, user_rot.y, user_rot.z];
+
+    // Apply placement (`at`, `on_top_of`, `resting_on`, `mount_on`, `on`)
+    for m in &place_modifiers {
+        match m.name.as_str() {
+            "at" => {
+                if let Some(first) = m.args.first() {
+                    entity.pose.pos = eval_vec3(&first.value, env, first.span)?;
+                }
+            }
+            "on" | "on_top_of" | "resting_on" | "mount_on" => {
+                let target_arg =
+                    find_arg(&m.args, "surface", 0).ok_or_else(|| CompileError::Semantic {
+                        line: m.span.line,
+                        col: m.span.col,
+                        message: format!("{}() requires a surface anchor target", m.name),
+                    })?;
+                let raw_target = eval_string(&target_arg.value, target_arg.span)?;
+                let resolved_anchor = scene
+                    .anchors
+                    .get(&raw_target)
+                    .copied()
+                    .or_else(|| scene.anchors.get(&format!("{raw_target}.top")).copied());
+                let Some(anchor) = resolved_anchor else {
+                    scene.unresolved_refs.push(UnresolvedRef {
+                        entity: entity.name.clone(),
+                        kind: m.name.clone(),
+                        target: raw_target,
+                        span: Some(m.span),
+                    });
+                    continue;
+                };
+                let anchor_q = DQuat::from_xyzw(
+                    anchor.quat[1],
+                    anchor.quat[2],
+                    anchor.quat[3],
+                    anchor.quat[0],
+                )
+                .normalize();
+                let combined_q = (anchor_q * user_rot).normalize();
+                entity.pose.quat = [combined_q.w, combined_q.x, combined_q.y, combined_q.z];
+                let normal = DVec3::from_array(anchor.normal).normalize_or_zero();
+                let mut base_pos = DVec3::from_array(anchor.pos);
+                if let Some(at_arg) = find_arg(&m.args, "at", 99) {
+                    let v = eval_vec3(&at_arg.value, env, at_arg.span)?;
+                    base_pos.x = v[0];
+                    base_pos.y = v[1];
+                }
+                if let Some(off_arg) = find_arg(&m.args, "offset", 99) {
+                    let off = eval_vec3(&off_arg.value, env, off_arg.span)?;
+                    base_pos += DVec3::from_array(off);
+                }
+                let default_clearance = if m.name == "mount_on" || entity.is_static {
+                    0.0
+                } else {
+                    0.00015
+                };
+                let clearance = find_arg(&m.args, "clearance", 99)
+                    .map(|a| eval_expr(&a.value, env, a.span).map(|v| v.to_si_number()))
+                    .transpose()?
+                    .unwrap_or(default_clearance);
+                let bottom_offset = bottom_extent_along_normal_entity(&entity, combined_q, normal);
+                entity.pose.pos = (base_pos + normal * (bottom_offset + clearance)).to_array();
+            }
+            _ => {}
+        }
+    }
+
+    // Register transformed world-space anchors for every sub-part (`assembly.part.top`, etc.)
+    let asm_pos = DVec3::from_array(entity.pose.pos);
+    let asm_q = DQuat::from_xyzw(
+        entity.pose.quat[1],
+        entity.pose.quat[2],
+        entity.pose.quat[3],
+        entity.pose.quat[0],
+    )
+    .normalize();
+    for (local_key, frame) in &local_scene.anchors {
+        if local_key.starts_with("world.") {
+            continue;
+        }
+        let fq = DQuat::from_xyzw(frame.quat[1], frame.quat[2], frame.quat[3], frame.quat[0])
+            .normalize();
+        let w_pos = asm_pos + asm_q * DVec3::from_array(frame.pos);
+        let w_n = (asm_q * DVec3::from_array(frame.normal)).normalize_or_zero();
+        let w_t = (asm_q * DVec3::from_array(frame.tangent)).normalize_or_zero();
+        let w_q = (asm_q * fq).normalize();
+        scene.anchors.insert(
+            format!("{}.{local_key}", entity.name),
+            AnchorFrame {
+                pos: w_pos.to_array(),
+                normal: w_n.to_array(),
+                tangent: w_t.to_array(),
+                quat: [w_q.w, w_q.x, w_q.y, w_q.z],
+            },
+        );
+    }
+
+    Ok(entity)
 }
 
 /// Compute MuJoCo camera/object look-at quaternion aligning local `-Z` toward `target` and `+Y` upward.
@@ -1381,6 +2002,39 @@ fn register_entity_anchors(entity: &EntitySpec, anchors: &mut BTreeMap<String, A
                 );
             }
         }
+        GeometryPrimitive::Assembly { parts } => {
+            let mut zmin = f64::INFINITY;
+            let mut zmax = f64::NEG_INFINITY;
+            for p in parts {
+                let pq = DQuat::from_xyzw(
+                    p.local_pose.quat[1],
+                    p.local_pose.quat[2],
+                    p.local_pose.quat[3],
+                    p.local_pose.quat[0],
+                )
+                .normalize();
+                let bot = bottom_extent_along_normal(&p.primitive, pq, DVec3::Z);
+                let top = bottom_extent_along_normal(&p.primitive, pq, -DVec3::Z);
+                zmin = zmin.min(p.local_pose.pos[2] - bot);
+                zmax = zmax.max(p.local_pose.pos[2] + top);
+            }
+            if zmin.is_finite() && zmax.is_finite() {
+                insert(
+                    "top",
+                    DVec3::new(0.0, 0.0, zmax),
+                    DVec3::Z,
+                    DVec3::X,
+                    DQuat::IDENTITY,
+                );
+                insert(
+                    "bottom",
+                    DVec3::new(0.0, 0.0, zmin),
+                    -DVec3::Z,
+                    DVec3::X,
+                    DQuat::IDENTITY,
+                );
+            }
+        }
         GeometryPrimitive::Robot { .. } => {
             insert("base", DVec3::ZERO, DVec3::Z, DVec3::X, DQuat::IDENTITY);
             insert(
@@ -1433,7 +2087,8 @@ fn compile_joint(
         "slide" | "prismatic" => JointKind::Slide,
         "ball" | "spherical" => JointKind::Ball,
         "free" => JointKind::Free,
-        "fixed" | "weld" => JointKind::Fixed,
+        "fixed" => JointKind::Fixed,
+        "weld" => JointKind::Weld,
         other => {
             return Err(CompileError::Semantic {
                 line: decl.span.line,

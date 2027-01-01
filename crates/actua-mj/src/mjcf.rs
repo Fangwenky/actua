@@ -140,6 +140,77 @@ pub fn scene_to_mjcf(scene: &SceneSpec) -> String {
                     }
                 }
             }
+            GeometryPrimitive::Assembly { parts } => {
+                for part in parts {
+                    let prefix = format!("{}_{}", entity.name, part.name);
+                    match &part.primitive {
+                        GeometryPrimitive::Ramp {
+                            length,
+                            width,
+                            angle_deg,
+                        } => {
+                            let verts = ramp_wedge_vertices(*length, *width, *angle_deg);
+                            let vstr = format_vertices(&verts);
+                            let _ = writeln!(
+                                assets_xml,
+                                "    <mesh name=\"{}_ramp_mesh\" vertex=\"{}\"/>",
+                                xml_escape(&prefix),
+                                vstr
+                            );
+                        }
+                        GeometryPrimitive::Mesh { mesh, .. } => {
+                            if let Some(ref analysis) = part.mesh_analysis {
+                                for (hi, hull) in analysis.hulls.iter().enumerate() {
+                                    if hull.vertices.len() >= 4 {
+                                        let vstr = format_vertices(&hull.vertices);
+                                        let _ = writeln!(
+                                            assets_xml,
+                                            "    <mesh name=\"{}_hull_{hi}\" vertex=\"{}\"/>",
+                                            xml_escape(&prefix),
+                                            vstr
+                                        );
+                                    }
+                                }
+                                if let Some(ref tri) = mesh {
+                                    if tri.vertices.len() >= 4 && !tri.triangles.is_empty() {
+                                        let vstr = format_vertices(&tri.vertices);
+                                        let fstr = format_faces(&tri.triangles);
+                                        let _ = writeln!(
+                                            assets_xml,
+                                            "    <mesh name=\"{}_visual_mesh\" vertex=\"{}\" face=\"{}\"/>",
+                                            xml_escape(&prefix),
+                                            vstr,
+                                            fstr
+                                        );
+                                    }
+                                }
+                            } else if let Some(ref tri) = mesh {
+                                if tri.vertices.len() >= 4 {
+                                    let vstr = format_vertices(&tri.vertices);
+                                    if !tri.triangles.is_empty() {
+                                        let fstr = format_faces(&tri.triangles);
+                                        let _ = writeln!(
+                                            assets_xml,
+                                            "    <mesh name=\"{}_raw_mesh\" vertex=\"{}\" face=\"{}\"/>",
+                                            xml_escape(&prefix),
+                                            vstr,
+                                            fstr
+                                        );
+                                    } else {
+                                        let _ = writeln!(
+                                            assets_xml,
+                                            "    <mesh name=\"{}_raw_mesh\" vertex=\"{}\"/>",
+                                            xml_escape(&prefix),
+                                            vstr
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -150,10 +221,14 @@ pub fn scene_to_mjcf(scene: &SceneSpec) -> String {
         let _ = writeln!(xml, "  </asset>");
     }
 
-    // Build parent -> child joint lookup so explicit joints nest cleanly in MuJoCo's tree
+    // Build parent -> child joint lookup so explicit tree joints nest cleanly in MuJoCo's tree.
+    // `JointKind::Weld` is emitted in `<equality><weld .../>` without reparenting so closed chains work!
     let mut child_joints: HashMap<&str, Vec<&JointSpec>> = HashMap::new();
     let mut attached_children: HashSet<&str> = HashSet::new();
     for j in &scene.joints {
+        if j.kind == JointKind::Weld {
+            continue;
+        }
         child_joints.entry(j.parent.as_str()).or_default().push(j);
         attached_children.insert(j.child.as_str());
     }
@@ -312,6 +387,25 @@ pub fn scene_to_mjcf(scene: &SceneSpec) -> String {
         let _ = writeln!(xml, "  </actuator>");
     }
 
+    // 5. Explicit weld equality constraints (`joint ... : weld(a, b)`)
+    let mut eq_xml = String::new();
+    for j in &scene.joints {
+        if j.kind == JointKind::Weld {
+            let _ = writeln!(
+                eq_xml,
+                "    <weld name=\"{}\" body1=\"{}\" body2=\"{}\"/>",
+                xml_escape(&j.name),
+                xml_escape(&j.parent),
+                xml_escape(&j.child),
+            );
+        }
+    }
+    if !eq_xml.is_empty() {
+        let _ = writeln!(xml, "  <equality>");
+        xml.push_str(&eq_xml);
+        let _ = writeln!(xml, "  </equality>");
+    }
+
     let _ = writeln!(xml, "</mujoco>");
     xml
 }
@@ -393,7 +487,7 @@ fn write_body_recursive<'a>(
     // Joint declaration
     if let Some(j) = incoming_joint {
         match j.kind {
-            JointKind::Fixed => {}
+            JointKind::Fixed | JointKind::Weld => {}
             JointKind::Free => {
                 let _ = writeln!(xml, "{inner}<freejoint name=\"{}\"/>", xml_escape(&j.name));
             }
@@ -571,6 +665,104 @@ fn write_body_recursive<'a>(
                     xml,
                     "{inner}<geom name=\"{name}_geom\" type=\"mesh\" mesh=\"{name}_raw_mesh\" {common_attrs}/>"
                 );
+            }
+        }
+        GeometryPrimitive::Assembly { parts } => {
+            for part in parts {
+                let pname = xml_escape(&format!("{}.{}", entity.name, part.name));
+                let mprefix = xml_escape(&format!("{}_{}", entity.name, part.name));
+                let p_solref = restitution_to_solref(part.material.restitution, dt_s);
+                let pose_attr = format!(
+                    "pos=\"{:.9} {:.9} {:.9}\" quat=\"{:.9} {:.9} {:.9} {:.9}\"",
+                    part.local_pose.pos[0],
+                    part.local_pose.pos[1],
+                    part.local_pose.pos[2],
+                    part.local_pose.quat[0],
+                    part.local_pose.quat[1],
+                    part.local_pose.quat[2],
+                    part.local_pose.quat[3],
+                );
+                let density_attr = if entity.is_static || entity.mass_override.is_some() {
+                    String::new()
+                } else {
+                    format!(" density=\"{:.6}\"", part.material.density_kg_m3)
+                };
+                let p_common = format!(
+                    "{pose_attr} friction=\"{:.6} {:.6} {:.6}\" solref=\"{:.6} {:.6}\" rgba=\"{:.4} {:.4} {:.4} {:.4}\"{density_attr}",
+                    part.material.mu_slide,
+                    part.material.mu_spin,
+                    part.material.mu_roll,
+                    p_solref[0],
+                    p_solref[1],
+                    part.material.rgba[0],
+                    part.material.rgba[1],
+                    part.material.rgba[2],
+                    part.material.rgba[3],
+                );
+                match &part.primitive {
+                    GeometryPrimitive::Box { size } => {
+                        let _ = writeln!(
+                            xml,
+                            "{inner}<geom name=\"{pname}\" type=\"box\" size=\"{:.9} {:.9} {:.9}\" {p_common}/>",
+                            size[0] * 0.5,
+                            size[1] * 0.5,
+                            size[2] * 0.5,
+                        );
+                    }
+                    GeometryPrimitive::Sphere { radius } => {
+                        let _ = writeln!(
+                            xml,
+                            "{inner}<geom name=\"{pname}\" type=\"sphere\" size=\"{:.9}\" {p_common}/>",
+                            radius
+                        );
+                    }
+                    GeometryPrimitive::Cylinder { radius, height } => {
+                        let _ = writeln!(
+                            xml,
+                            "{inner}<geom name=\"{pname}\" type=\"cylinder\" size=\"{:.9} {:.9}\" {p_common}/>",
+                            radius,
+                            height * 0.5,
+                        );
+                    }
+                    GeometryPrimitive::Ramp { .. } => {
+                        let _ = writeln!(
+                            xml,
+                            "{inner}<geom name=\"{pname}\" type=\"mesh\" mesh=\"{mprefix}_ramp_mesh\" {p_common}/>"
+                        );
+                    }
+                    GeometryPrimitive::Mesh { mesh, .. } => {
+                        if let Some(ref analysis) = part.mesh_analysis {
+                            let has_vis = mesh
+                                .as_ref()
+                                .is_some_and(|t| t.vertices.len() >= 4 && !t.triangles.is_empty());
+                            if has_vis {
+                                let _ = writeln!(
+                                    xml,
+                                    "{inner}<geom name=\"{pname}_visual\" type=\"mesh\" mesh=\"{mprefix}_visual_mesh\" {pose_attr} group=\"2\" contype=\"0\" conaffinity=\"0\" mass=\"0\" rgba=\"{:.4} {:.4} {:.4} {:.4}\"/>",
+                                    part.material.rgba[0],
+                                    part.material.rgba[1],
+                                    part.material.rgba[2],
+                                    part.material.rgba[3],
+                                );
+                            }
+                            let hgrp = if has_vis { " group=\"3\"" } else { "" };
+                            for (hi, hull) in analysis.hulls.iter().enumerate() {
+                                if hull.vertices.len() >= 4 {
+                                    let _ = writeln!(
+                                        xml,
+                                        "{inner}<geom name=\"{pname}_hull_{hi}\" type=\"mesh\" mesh=\"{mprefix}_hull_{hi}\"{hgrp} {p_common}/>"
+                                    );
+                                }
+                            }
+                        } else {
+                            let _ = writeln!(
+                                xml,
+                                "{inner}<geom name=\"{pname}\" type=\"mesh\" mesh=\"{mprefix}_raw_mesh\" {p_common}/>"
+                            );
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         GeometryPrimitive::Robot { .. } => {

@@ -1,7 +1,7 @@
 // Copyright 2026 Actua Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Abstract Syntax Tree for Actua DSL v0.1.
+//! Abstract Syntax Tree for Actua DSL v0.2.
 
 use actua_kernel::SourceSpan;
 
@@ -15,9 +15,28 @@ pub enum Statement {
     World(WorldDecl),
     Param(ParamDecl),
     Entity(EntityDecl),
+    RobotBlock(RobotBlockDecl),
+    Assembly(AssemblyDecl),
     Joint(JointDecl),
     Goal(GoalDecl),
     Assert(AssertDecl),
+}
+
+/// First-class declarative robot block: `robot "panda" { source: "...", keyframe: "home", mount_on: "table", ... }`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RobotBlockDecl {
+    pub name: String,
+    pub fields: Vec<(String, Expr, SourceSpan)>,
+    pub span: SourceSpan,
+}
+
+/// Composite multi-part rigid body assembly block: `assembly "stand" { place: ..., part p = ... }`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AssemblyDecl {
+    pub name: String,
+    pub fields: Vec<(String, Expr, SourceSpan)>,
+    pub parts: Vec<EntityDecl>,
+    pub span: SourceSpan,
 }
 
 #[derive(Debug, Clone, PartialEq)]

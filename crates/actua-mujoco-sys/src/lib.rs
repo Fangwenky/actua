@@ -726,6 +726,7 @@ extern "C" {
         distmax: f64,
         fromto: *mut f64,
     ) -> f64;
+    pub fn actua_mjs_exclude_adjacent_bodies(spec: *mut mjSpec);
 }
 
 /// Safe helper returning the linked MuJoCo integer version (e.g. `420` for 4.2.0).

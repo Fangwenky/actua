@@ -280,6 +280,15 @@ pub unsafe fn attach_robots_and_cameras(
             robot_keyframes.insert(entity.name.clone(), extracted_keys);
         }
 
+        // G7: Raw ROS URDFs do not carry MoveIt SRDF `<disable_collisions>`, so concave STL link
+        // housings converted to convex hulls by MuJoCo often overlap at adjacent joints.
+        // Exclude adjacent parent-child & grandparent-child link contacts automatically for URDFs.
+        if is_urdf {
+            unsafe {
+                sys::actua_mjs_exclude_adjacent_bodies(robot_spec);
+            }
+        }
+
         let frame = unsafe { sys::mjs_addFrame(world_body, ptr::null_mut()) };
         if frame.is_null() {
             unsafe { sys::mj_deleteSpec(robot_spec) };

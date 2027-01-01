@@ -9,7 +9,8 @@ use crate::MuJoCoKernel;
 use actua_kernel::{
     encode_f32_le_b64, encode_u32_le_b64, CompiledSceneGraph, RenderMesh, SceneBounds,
     SceneGraphActuator, SceneGraphBody, SceneGraphCamera, SceneGraphGeom, SceneGraphJoint,
-    SceneGraphMesh, SceneGraphSite, MAX_SCENE_GRAPH_MESH_VERTICES, SCENE_GRAPH_SCHEMA_VERSION,
+    SceneGraphMesh, SceneGraphSite, SimKernel, MAX_SCENE_GRAPH_MESH_VERTICES,
+    SCENE_GRAPH_SCHEMA_VERSION,
 };
 use actua_mujoco_sys as sys;
 use glam::{DQuat, DVec3, Vec3};
@@ -180,7 +181,10 @@ pub(crate) unsafe fn extract_render_mesh(model: *const sys::mjModel, mid: usize)
         unsafe { [*verts.add(base), *verts.add(base + 1), *verts.add(base + 2)] }
     };
 
-    // Case 1: Model has explicit normals (e.g. OBJ with `vn` / `mesh_facenormal`)
+    // Case 1: Model has explicit normals (e.g. OBJ with `vn` / `mesh_facenormal`).
+    // Verify that stored normals do not smooth across hard >35° creases (e.g. MuJoCo's
+    // averaged vertex normals on vertex-only convex hulls like ramp wedges); if any triangle
+    // deviates from its geometric face normal by >35°, fall through to Case 2 crease splitting.
     if nn > 0 && !norms.is_null() && !fnorms.is_null() {
         let mut key_to_idx: HashMap<(i32, i32), u32> = HashMap::with_capacity(vn.min(65536));
         let mut out_verts: Vec<[f32; 3]> =
@@ -188,12 +192,15 @@ pub(crate) unsafe fn extract_render_mesh(model: *const sys::mjModel, mid: usize)
         let mut out_norms: Vec<[f32; 3]> =
             Vec::with_capacity(vn.min(MAX_SCENE_GRAPH_MESH_VERTICES));
         let mut out_faces: Vec<[u32; 3]> = Vec::with_capacity(fnm);
+        let mut needs_crease_split = false;
 
         for fi in 0..fnm {
             let fbase = (fadr + fi) * 3;
             let mut tri = [0u32; 3];
+            let mut tri_pos = [Vec3::ZERO; 3];
+            let mut tri_nrm = [Vec3::Z; 3];
             let mut valid = true;
-            for (c, tri_slot) in tri.iter_mut().enumerate() {
+            for c in 0..3 {
                 let vi = unsafe { *faces.add(fbase + c) };
                 let ni = unsafe { *fnorms.add(fbase + c) };
                 if vi < 0 || (vi as usize) >= vn {
@@ -206,14 +213,17 @@ pub(crate) unsafe fn extract_render_mesh(model: *const sys::mjModel, mid: usize)
                     -1
                 };
                 if let Some(&existing) = key_to_idx.get(&(vi, safe_ni)) {
-                    *tri_slot = existing;
+                    tri[c] = existing;
+                    tri_pos[c] = Vec3::from_array(out_verts[existing as usize]);
+                    tri_nrm[c] = Vec3::from_array(out_norms[existing as usize]);
                 } else {
                     if out_verts.len() >= MAX_SCENE_GRAPH_MESH_VERTICES {
                         valid = false;
                         break;
                     }
                     let idx = out_verts.len() as u32;
-                    out_verts.push(read_vert(vi as usize));
+                    let vp = read_vert(vi as usize);
+                    out_verts.push(vp);
                     let n_vec = if safe_ni >= 0 {
                         let nb = (nadr + safe_ni as usize) * 3;
                         let n = unsafe {
@@ -230,18 +240,33 @@ pub(crate) unsafe fn extract_render_mesh(model: *const sys::mjModel, mid: usize)
                     };
                     out_norms.push(n_vec);
                     key_to_idx.insert((vi, safe_ni), idx);
-                    *tri_slot = idx;
+                    tri[c] = idx;
+                    tri_pos[c] = Vec3::from_array(vp);
+                    tri_nrm[c] = Vec3::from_array(n_vec);
                 }
             }
             if valid {
+                let face_n = (tri_pos[1] - tri_pos[0])
+                    .cross(tri_pos[2] - tri_pos[0])
+                    .normalize_or_zero();
+                if face_n.length_squared() > 1e-8
+                    && tri_nrm
+                        .iter()
+                        .any(|&n| n.dot(face_n) < CREASE_COS_THRESHOLD)
+                {
+                    needs_crease_split = true;
+                    break;
+                }
                 out_faces.push(tri);
             }
         }
-        return RenderMesh {
-            vertices: out_verts,
-            normals: out_norms,
-            indices: out_faces,
-        };
+        if !needs_crease_split {
+            return RenderMesh {
+                vertices: out_verts,
+                normals: out_norms,
+                indices: out_faces,
+            };
+        }
     }
 
     // Case 2: No normals stored (e.g. binary STL / convex hull) -> 35° crease-split smooth normals
@@ -999,5 +1024,208 @@ impl MuJoCoKernel {
             }
             out
         }
+    }
+
+    /// Compact millimeter-precision assembly feedback (`observe.measure`) using live `mj_geomDistance`
+    /// (`distmax = 0.5m` pruning), active contacts, and dynamic body stability metrics.
+    pub fn measure_assembly_report(&self) -> serde_json::Value {
+        let contacts = self.contacts();
+        let bodies = self.body_states();
+
+        // 1. Top active contacts (deduplicated by body pair, worst penetration + peak normal force)
+        let mut contact_map: std::collections::BTreeMap<(String, String), (f64, f64)> =
+            std::collections::BTreeMap::new();
+        for c in &contacts {
+            let (a, b) = if c.body_a <= c.body_b {
+                (c.body_a.clone(), c.body_b.clone())
+            } else {
+                (c.body_b.clone(), c.body_a.clone())
+            };
+            let pen_mm = (-c.dist_m).max(0.0) * 1000.0;
+            let entry = contact_map.entry((a, b)).or_insert((0.0, 0.0));
+            entry.0 = entry.0.max(pen_mm);
+            entry.1 = entry.1.max(c.normal_force_n);
+        }
+
+        let mut contacts_mm: Vec<serde_json::Value> = contact_map
+            .iter()
+            .take(4)
+            .map(|((a, b), (pen, fn_n))| {
+                serde_json::json!({
+                    "pair": [a, b],
+                    "pen_mm": (pen * 100.0).round() / 100.0,
+                    "fn_N": (fn_n * 100.0).round() / 100.0,
+                })
+            })
+            .collect();
+        contacts_mm.truncate(4);
+
+        // 2. Minimum non-contacting clearances between distinct bodies via `mj_geomDistance`
+        let mut clearances: Vec<(f64, String, String)> = Vec::new();
+        unsafe {
+            let ngeom = sys::actua_mj_model_ngeom(self.model).max(0) as usize;
+            let gbody = sys::actua_mj_model_geom_bodyid(self.model);
+            let gtype = sys::actua_mj_model_geom_type(self.model);
+            let gct = sys::actua_mj_model_geom_contype(self.model);
+            let gca = sys::actua_mj_model_geom_conaffinity(self.model);
+            let bparent = sys::actua_mj_model_body_parentid(self.model);
+            let bdof = sys::actua_mj_model_body_dofnum(self.model);
+
+            // Collect collision geoms (skip planes & visual-only geoms) and prioritize dynamic
+            // workpieces + end-effector/gripper links before capping at 48 geoms (P2-6).
+            let mut col_geoms: Vec<(u8, i32, usize, &str)> = Vec::new();
+            for gid in 0..ngeom {
+                if *gtype.add(gid) == sys::mjGEOM_PLANE {
+                    continue;
+                }
+                if *gct.add(gid) == 0 && *gca.add(gid) == 0 {
+                    continue;
+                }
+                let bid = (*gbody.add(gid)).max(0) as usize;
+                let bname = self
+                    .body_id_to_name
+                    .get(bid)
+                    .map(String::as_str)
+                    .unwrap_or("world");
+                let is_dynamic = *bdof.add(bid) > 0;
+                let lower = bname.to_ascii_lowercase();
+                let is_ee_or_gripper = lower.contains("finger")
+                    || lower.contains("gripper")
+                    || lower.contains("hand")
+                    || lower.contains("jaw")
+                    || lower.contains("wrist")
+                    || lower.contains("pad")
+                    || lower.ends_with(".ee");
+                let priority: u8 = if is_dynamic && !bname.contains('.') {
+                    0 // Dynamic standalone workpieces (e.g. cup, flange_bracket, slider)
+                } else if is_ee_or_gripper {
+                    1 // End-effector & gripper fingertips
+                } else if is_dynamic {
+                    2 // Other articulated robot links
+                } else {
+                    3 // Static environment fixtures / tables / ramps
+                };
+                col_geoms.push((priority, gid as i32, bid, bname));
+            }
+            col_geoms.sort_by_key(|&(prio, gid, _, _)| (prio, gid));
+            // Limit O(N^2) pair budget on very dense scenes
+            let max_geoms = col_geoms.len().min(48);
+            let mut pair_best: std::collections::BTreeMap<(String, String), f64> =
+                std::collections::BTreeMap::new();
+            for i in 0..max_geoms {
+                let (_, g1, b1, n1) = col_geoms[i];
+                let p1 = *bparent.add(b1);
+                for &(_, g2, b2, n2) in col_geoms.iter().take(max_geoms).skip(i + 1) {
+                    if b1 == b2 {
+                        continue;
+                    }
+                    // Skip parent-child links (always touching at joint!)
+                    let p2 = *bparent.add(b2);
+                    if p1 == b2 as i32 || p2 == b1 as i32 {
+                        continue;
+                    }
+                    // Skip internal sibling links of the same robot namespace (e.g. `arm.link1` vs `arm.link2`)
+                    if let (Some((ns1, _)), Some((ns2, _))) =
+                        (n1.split_once('.'), n2.split_once('.'))
+                    {
+                        if ns1 == ns2 {
+                            continue;
+                        }
+                    }
+                    let mut fromto = [0.0f64; 6];
+                    let dist_m = sys::actua_mj_geom_distance(
+                        self.model,
+                        self.data,
+                        g1,
+                        g2,
+                        0.5,
+                        fromto.as_mut_ptr(),
+                    );
+                    if (0.0..0.499).contains(&dist_m) {
+                        let key = if n1 <= n2 {
+                            (n1.to_string(), n2.to_string())
+                        } else {
+                            (n2.to_string(), n1.to_string())
+                        };
+                        if !contact_map.contains_key(&key) {
+                            let entry = pair_best.entry(key).or_insert(f64::INFINITY);
+                            if dist_m < *entry {
+                                *entry = dist_m;
+                            }
+                        }
+                    }
+                }
+            }
+            for ((a, b), d) in pair_best {
+                clearances.push((d * 1000.0, a, b));
+            }
+        }
+        clearances.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let min_clearances_mm: Vec<serde_json::Value> = clearances
+            .into_iter()
+            .take(3)
+            .map(|(gap_mm, a, b)| {
+                serde_json::json!({
+                    "pair": [a, b],
+                    "gap_mm": (gap_mm * 10.0).round() / 10.0,
+                })
+            })
+            .collect();
+
+        // 3. Dynamic non-robot body stability (only bodies with dofnum > 0)
+        let mut stability: Vec<serde_json::Value> = Vec::new();
+        let dynamic_bodies: std::collections::HashSet<&str> = unsafe {
+            let nbody = sys::actua_mj_model_nbody(self.model).max(0) as usize;
+            let bdof = sys::actua_mj_model_body_dofnum(self.model);
+            let mut set = std::collections::HashSet::new();
+            for bid in 1..nbody {
+                if *bdof.add(bid) > 0 {
+                    if let Some(name) = self.body_id_to_name.get(bid) {
+                        set.insert(name.as_str());
+                    }
+                }
+            }
+            set
+        };
+        for b in &bodies {
+            if b.mass_kg <= 0.0 || b.name.contains('.') || !dynamic_bodies.contains(b.name.as_str())
+            {
+                continue;
+            }
+            let tilt_deg = b.up_world[2].clamp(-1.0, 1.0).acos().to_degrees();
+            let speed = (b.lin_vel[0].powi(2) + b.lin_vel[1].powi(2) + b.lin_vel[2].powi(2)).sqrt();
+            let resting_on = contacts
+                .iter()
+                .find_map(|c| {
+                    if c.body_a == b.name {
+                        Some(c.body_b.as_str())
+                    } else if c.body_b == b.name {
+                        Some(c.body_a.as_str())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or("none");
+            stability.push(serde_json::json!({
+                "entity": b.name,
+                "resting_on": resting_on,
+                "com_mm": [
+                    (b.com[0] * 10000.0).round() / 10.0,
+                    (b.com[1] * 10000.0).round() / 10.0,
+                    (b.com[2] * 10000.0).round() / 10.0,
+                ],
+                "tilt_deg": (tilt_deg * 10.0).round() / 10.0,
+                "stable": speed < 0.05 && tilt_deg < 15.0,
+            }));
+            if stability.len() >= 3 {
+                break;
+            }
+        }
+
+        serde_json::json!({
+            "min_clearances_mm": min_clearances_mm,
+            "contacts_mm": contacts_mm,
+            "stability": stability,
+        })
     }
 }

@@ -822,4 +822,252 @@ f 3 1 4
 
         let _ = std::fs::remove_dir_all(&out_dir);
     }
+
+    #[test]
+    fn v02_mcp_source_file_measure_render_size_and_scene_graph_export_with_sandbox() {
+        let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let out_dir = std::env::temp_dir().join(format!("actua_mcp_v02_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out_dir);
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let sandbox = Sandbox::new(vec![repo_root.clone(), out_dir.clone()]).unwrap();
+        let mut session = McpSession::new(sandbox);
+
+        // 1. Verify strictly 5 canonical MCP primitives in tools/list
+        let tools_payload = crate::schema::tools_list_payload();
+        let tool_names: Vec<&str> = tools_payload["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(
+            tool_names,
+            vec!["define", "simulate", "observe", "intervene", "export"]
+        );
+
+        // 2. `define.source_file` directly loads Franka Panda inside --root
+        let def = session
+            .dispatch_tool(
+                "define",
+                &json!({
+                    "source_file": repo_root.join("examples/robots/franka_emika_panda/panda.xml").to_string_lossy(),
+                    "strict": false
+                }),
+            )
+            .unwrap();
+        assert_eq!(def.json["committed"], true);
+
+        // Reject `define.source_file` outside --root sandbox
+        let bad_src = session.dispatch_tool("define", &json!({ "source_file": "/etc/passwd" }));
+        assert!(
+            bad_src.is_err(),
+            "source_file outside --root must be rejected"
+        );
+
+        // 3. `define` DSL v0.2 precision assembly (`on_top_of` + `assembly` + `weld`) -> simulate -> `observe(measure=true, render={size:[640,480]})`
+        let dsl = r#"
+world { gravity: -9.81 m/s^2; dt: 2ms; seed: 7; }
+floor = plane() | mat("concrete")
+table = box(1.0m, 0.8m, 0.70m) | static | mat("wood") | on_top_of(floor)
+assembly "stand" {
+  place: on_top_of("table", offset=(-0.20m, 0.0, 0.0))
+  static: true
+  part base = box(0.20m, 0.20m, 0.02m) | mat("aluminum") | at(0, 0, 0.01m)
+  part post = cyl(0.02m, 0.15m) | mat("steel") | on_top_of(base)
+}
+cup = box(0.07m, 0.07m, 0.09m) | mat("ceramic") | mass(0.3kg) | on_top_of(table, offset=(0.15m, 0.0, 0.0))
+"#;
+        let def_asm = session
+            .dispatch_tool("define", &json!({ "code": dsl, "strict": true }))
+            .unwrap();
+        assert_eq!(def_asm.json["committed"], true, "got: {}", def_asm.json);
+
+        let sim = session
+            .dispatch_tool("simulate", &json!({ "duration_s": 0.5 }))
+            .unwrap();
+        assert!(!sim.is_error);
+
+        let obs = session
+            .dispatch_tool(
+                "observe",
+                &json!({
+                    "detail": "summary",
+                    "measure": true,
+                    "render": { "views": ["iso"], "size": [320, 240], "inline": true }
+                }),
+            )
+            .unwrap();
+        assert!(obs.json["assembly"].is_object(), "expected assembly report");
+        let contacts = obs.json["assembly"]["contacts_mm"].as_array().unwrap();
+        let clearances = obs.json["assembly"]["min_clearances_mm"]
+            .as_array()
+            .unwrap();
+        let cup_seated_ok = contacts.iter().any(|c| {
+            let p = c["pair"].as_array().unwrap();
+            p.iter().any(|x| x == "cup") && c["pen_mm"].as_f64().unwrap() < 0.5
+        }) || clearances.iter().any(|c| {
+            let p = c["pair"].as_array().unwrap();
+            p.iter().any(|x| x == "cup")
+                && p.iter().any(|x| x == "table")
+                && c["gap_mm"].as_f64().unwrap() < 0.5
+        });
+        assert!(
+            cup_seated_ok,
+            "expected cup seated on table within < 0.5mm, got {:?}",
+            obs.json["assembly"]
+        );
+        let stability = obs.json["assembly"]["stability"].as_array().unwrap();
+        assert!(
+            stability
+                .iter()
+                .any(|s| s["entity"] == "cup" && s["stable"] == true),
+            "expected cup stable=true, got {:?}",
+            stability
+        );
+        assert_eq!(obs.images_base64.len(), 1);
+
+        // 4. `export(format="scene_graph")` strictly inside --root sandbox
+        let sg_out = out_dir.join("scene_graph.json");
+        let exp_sg = session
+            .dispatch_tool(
+                "export",
+                &json!({ "format": "scene_graph", "out": sg_out.to_string_lossy() }),
+            )
+            .unwrap();
+        assert_eq!(exp_sg.json["exported"], true);
+        assert_eq!(exp_sg.json["format"], "scene_graph");
+        let sg_val: Value =
+            serde_json::from_str(&std::fs::read_to_string(&sg_out).unwrap()).unwrap();
+        assert_eq!(sg_val["schema_ver"], "0.4.0");
+        assert!(sg_val["geoms"].as_array().unwrap().len() >= 4);
+
+        // Reject scene_graph export outside --root
+        let bad_sg = session.dispatch_tool(
+            "export",
+            &json!({ "format": "scene_graph", "out": "/tmp/evil_sg.json" }),
+        );
+        assert!(bad_sg.is_err());
+
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn p1_3_p1_4_p1_5_standalone_mjcf_atomic_scene_graph_and_strict_render_size() {
+        let tmp = std::env::temp_dir().join(format!(
+            "actua-mcp-pr20-review-fixes-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // P1-3: Standalone MJCF containing `<geom type="plane"/>` + dynamic `<body name="ball">`
+        let standalone_xml = r#"<mujoco model="standalone_scene">
+  <option timestep="0.002"/>
+  <worldbody>
+    <geom name="ground" type="plane" size="2 2 0.1" rgba="0.5 0.5 0.5 1"/>
+    <body name="ball" pos="0 0 0.5">
+      <freejoint/>
+      <geom name="ball_geom" type="sphere" size="0.08" mass="0.5" rgba="0.8 0.2 0.2 1"/>
+    </body>
+  </worldbody>
+</mujoco>"#;
+        let xml_path = tmp.join("standalone_scene.xml");
+        std::fs::write(&xml_path, standalone_xml).unwrap();
+
+        let sandbox = Sandbox::new(vec![tmp.clone()]).unwrap();
+        let mut session = McpSession::new(sandbox);
+
+        let def = session
+            .dispatch_tool(
+                "define",
+                &json!({ "source_file": xml_path.to_string_lossy() }),
+            )
+            .unwrap();
+        assert_eq!(def.json["committed"], true);
+        assert!(
+            def.json["scene_summary"]["bodies"].as_u64().unwrap() >= 2,
+            "standalone MJCF must load real bodies, got {}",
+            def.json
+        );
+
+        let sim = session
+            .dispatch_tool("simulate", &json!({ "steps": 25 }))
+            .unwrap();
+        assert_eq!(sim.json["status"], "completed");
+
+        // P1-5: Strictly reject invalid `observe.render.size` inputs with InvalidArgs
+        for bad_size in [
+            json!([0, 512]),
+            json!([-64, 64]),
+            json!([4096, 512]),
+            json!([512]),
+            json!([512, 512, 512]),
+            json!(["512", 512]),
+            json!([256.5, 256]),
+            json!([true, 256]),
+            json!("gigantic"),
+        ] {
+            let err = session
+                .dispatch_tool(
+                    "observe",
+                    &json!({
+                        "detail": "summary",
+                        "render": { "views": ["iso"], "size": bad_size, "inline": true }
+                    }),
+                )
+                .expect_err(&format!("expected InvalidArgs for render.size={bad_size}"));
+            assert!(
+                matches!(err, ToolError::InvalidArgs(_)),
+                "expected ToolError::InvalidArgs for render.size={bad_size}, got {err:?}"
+            );
+        }
+
+        // Valid `[256, 256]` succeeds cleanly
+        let ok_obs = session
+            .dispatch_tool(
+                "observe",
+                &json!({
+                    "detail": "summary",
+                    "render": { "views": ["iso"], "size": [256, 256], "inline": true }
+                }),
+            )
+            .unwrap();
+        assert_eq!(ok_obs.images_base64.len(), 1);
+
+        // P1-4: Atomic scene_graph export + 32 MiB cap guard
+        let sg_path = tmp.join("standalone_sg.json");
+        let exp = session
+            .dispatch_tool(
+                "export",
+                &json!({ "format": "scene_graph", "out": sg_path.to_string_lossy() }),
+            )
+            .unwrap();
+        assert_eq!(exp.json["exported"], true);
+        let sg_val: Value =
+            serde_json::from_str(&std::fs::read_to_string(&sg_path).unwrap()).unwrap();
+        assert!(sg_val["geoms"].as_array().unwrap().len() >= 2);
+        // No leftover temp files in directory
+        for entry in std::fs::read_dir(&tmp).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().to_string();
+            assert!(
+                !name.starts_with(".actua_sg_tmp_"),
+                "temp file leaked: {name}"
+            );
+        }
+
+        // Oversized payload rejected cleanly by `write_scene_graph_json_atomic`
+        let cap_dest = tmp.join("too_big.json");
+        let cap_err = crate::session::write_scene_graph_json_atomic(&cap_dest, &[b'a'; 128], 64)
+            .expect_err("payload over max_bytes must fail");
+        assert!(matches!(cap_err, ToolError::Runtime(_)));
+        assert!(!cap_dest.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

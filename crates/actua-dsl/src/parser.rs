@@ -4,8 +4,8 @@
 //! Recursive-descent parser for Actua DSL v0.1.
 
 use crate::ast::{
-    AssertDecl, BinOp, CallArg, EntityDecl, Expr, GoalDecl, JointDecl, ModifierDecl, ParamDecl,
-    Program, Statement, WorldDecl,
+    AssemblyDecl, AssertDecl, BinOp, CallArg, EntityDecl, Expr, GoalDecl, JointDecl, ModifierDecl,
+    ParamDecl, Program, RobotBlockDecl, Statement, WorldDecl,
 };
 use crate::lexer::{tokenize, LexError, Token, TokenKind};
 use actua_kernel::SourceSpan;
@@ -144,6 +144,12 @@ impl Parser {
             {
                 Ok(Statement::World(self.parse_world()?))
             }
+            TokenKind::Ident(ref kw) if kw == "robot" && self.is_named_block_start() => {
+                Ok(Statement::RobotBlock(self.parse_robot_block()?))
+            }
+            TokenKind::Ident(ref kw) if kw == "assembly" && self.is_named_block_start() => {
+                Ok(Statement::Assembly(self.parse_assembly_block()?))
+            }
             TokenKind::Ident(ref kw) if kw == "param" => Ok(Statement::Param(self.parse_param()?)),
             TokenKind::Ident(ref kw) if kw == "joint" => Ok(Statement::Joint(self.parse_joint()?)),
             TokenKind::Ident(ref kw) if kw == "goal" => Ok(Statement::Goal(self.parse_goal()?)),
@@ -164,6 +170,102 @@ impl Parser {
             .get(p)
             .map(|t| t.kind.clone())
             .unwrap_or(TokenKind::Eof)
+    }
+
+    /// True if current token is followed by `<String|Ident> '{'` (e.g., `robot "panda" { ... }`
+    /// or `assembly "fixture" { ... }`), distinguishing block syntax from pipe `robot = ...`.
+    fn is_named_block_start(&self) -> bool {
+        let mut p = self.pos + 1;
+        while p < self.tokens.len() && self.tokens[p].kind == TokenKind::Newline {
+            p += 1;
+        }
+        let Some(name_tok) = self.tokens.get(p) else {
+            return false;
+        };
+        if !matches!(name_tok.kind, TokenKind::Str(_) | TokenKind::Ident(_)) {
+            return false;
+        }
+        p += 1;
+        while p < self.tokens.len() && self.tokens[p].kind == TokenKind::Newline {
+            p += 1;
+        }
+        matches!(self.tokens.get(p).map(|t| &t.kind), Some(TokenKind::LBrace))
+    }
+
+    fn expect_block_name(&mut self, label: &str) -> Result<String, ParseError> {
+        match self.peek().kind.clone() {
+            TokenKind::Str(s) => {
+                self.bump();
+                Ok(s)
+            }
+            TokenKind::Ident(s) => {
+                self.bump();
+                Ok(s)
+            }
+            other => self.err(format!("expected {label}, found {other:?}")),
+        }
+    }
+
+    fn parse_robot_block(&mut self) -> Result<RobotBlockDecl, ParseError> {
+        let (_, span) = self.expect_ident("robot")?;
+        self.skip_newlines();
+        let name = self.expect_block_name("robot name")?;
+        self.skip_newlines();
+        self.expect(TokenKind::LBrace, "'{'")?;
+        let mut fields = Vec::new();
+        loop {
+            self.skip_newlines();
+            if self.peek().kind == TokenKind::RBrace {
+                self.bump();
+                break;
+            }
+            let (key, kspan) = self.expect_ident("robot field name")?;
+            self.expect(TokenKind::Colon, "':'")?;
+            let val = self.parse_expr()?;
+            fields.push((key, val, kspan));
+            if matches!(self.peek().kind, TokenKind::Comma | TokenKind::Semicolon) {
+                self.bump();
+            }
+        }
+        Ok(RobotBlockDecl { name, fields, span })
+    }
+
+    fn parse_assembly_block(&mut self) -> Result<AssemblyDecl, ParseError> {
+        let (_, span) = self.expect_ident("assembly")?;
+        self.skip_newlines();
+        let name = self.expect_block_name("assembly name")?;
+        self.skip_newlines();
+        self.expect(TokenKind::LBrace, "'{'")?;
+        let mut fields = Vec::new();
+        let mut parts = Vec::new();
+        loop {
+            self.skip_newlines();
+            if self.peek().kind == TokenKind::RBrace {
+                self.bump();
+                break;
+            }
+            if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "part")
+                && self.peek_non_newline_after(1) != TokenKind::Colon
+            {
+                self.bump(); // consume 'part'
+                self.skip_newlines();
+                parts.push(self.parse_entity()?);
+            } else {
+                let (key, kspan) = self.expect_ident("assembly field or 'part'")?;
+                self.expect(TokenKind::Colon, "':'")?;
+                let val = self.parse_expr()?;
+                fields.push((key, val, kspan));
+            }
+            if matches!(self.peek().kind, TokenKind::Comma | TokenKind::Semicolon) {
+                self.bump();
+            }
+        }
+        Ok(AssemblyDecl {
+            name,
+            fields,
+            parts,
+            span,
+        })
     }
 
     fn parse_world(&mut self) -> Result<WorldDecl, ParseError> {

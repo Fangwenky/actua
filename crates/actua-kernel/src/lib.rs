@@ -53,6 +53,6 @@ pub use types::{
     ActuatorSpec, AnchorFrame, CameraSpec, ColliderMode, ColliderSpec, ConvexHullMesh, Diagnostic,
     EntitySpec, GeometryPrimitive, GoalSpec, GripperSpec, Integrator, JointKind, JointSpec,
     LintSeverity, MassProperties, MaterialSpec, MeshAnalysis, ParamSpec, Pose, RobotActuatorSpec,
-    RobotSpec, SceneSpec, SourceSpan, StaticStabilityReport, TriangleMesh, UnresolvedRef,
-    UrdfMimicJoint, WorldConfig,
+    RobotSpec, SceneSpec, SourceSpan, StaticStabilityReport, SubPartSpec, TriangleMesh,
+    UnresolvedRef, UrdfMimicJoint, WorldConfig,
 };

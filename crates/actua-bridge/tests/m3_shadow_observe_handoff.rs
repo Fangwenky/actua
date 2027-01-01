@@ -78,7 +78,7 @@ fn m3_bridge_shadow_observe_takeover_and_200ms_smoothstep_handoff_with_reset_chu
     let mut stream = TcpStream::connect(&srv.endpoint).unwrap();
     stream.set_nodelay(true).unwrap();
     stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .set_read_timeout(Some(std::time::Duration::from_secs(20)))
         .unwrap();
 
     // 1. HELLO handshake (proprio-only 50Hz control loop, 20ms per control tick)

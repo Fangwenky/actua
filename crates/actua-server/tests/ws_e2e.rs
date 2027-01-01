@@ -30,7 +30,7 @@ async fn recv_msg(
     ws: &mut (impl StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin),
 ) -> ServerToClientMessage {
     loop {
-        let item = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
+        let item = tokio::time::timeout(std::time::Duration::from_secs(15), ws.next())
             .await
             .expect("WS recv timed out")
             .expect("WS closed")

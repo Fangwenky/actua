@@ -1,0 +1,39 @@
+# Scenario C (SO-100 ROS URDF): Real Official ROS URDF Out-of-the-Box Tabletop Physics
+# Apache-2.0 `TheRobotStudio/SO-ARM100` official `so100.urdf` with auto-injected MuJoCo compiler
+
+world {
+  gravity: -9.81 m/s^2
+  dt: 2ms
+  integrator: "implicitfast"
+  solver_iters: 60
+  control_rate: 50Hz
+  seed: 2026
+}
+
+floor = plane() | mat("concrete")
+
+table = box(1.00m, 0.70m, 0.72m)
+  | static
+  | mat("wood", mu=0.55)
+  | on_top_of(floor, at=(0, 0))
+
+robot "so100" {
+  source: "robots/trs_so_arm100/so100.urdf"
+  format: "urdf"
+  mount_on: "table"
+  base_pos: (-0.22m, 0.0, 0.0)
+  actuator: actuator(mode="position", kp=80, kv=8, max_torque=25 N*m)
+  probe: [qpos, qvel, ee_pose]
+}
+
+cam_front = camera(res=(224, 224), fov=52deg, channels=["rgb", "depth", "seg"], near=0.05m, far=3.0m)
+  | at(0.58m, -0.32m, 1.18m)
+  | facing(table.top, offset=(0.0, 0.0, 0.12m))
+
+block = box(0.06m, 0.06m, 0.06m)
+  | mat("aluminum", mu=0.60)
+  | mass(0.18kg)
+  | on_top_of(table, offset=(0.10m, 0.0, 0))
+  | probe(pos, vel)
+
+goal settled: speed(block) < 0.02 m/s hold(0.3s)

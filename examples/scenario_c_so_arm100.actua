@@ -1,0 +1,45 @@
+# Scenario C (SO-ARM100 MJCF): Real 6-DoF Open-Source Desktop Manipulator Tabletop Workspace
+# Apache-2.0 MuJoCo Menagerie `trs_so_arm100/so_arm100.xml` with DSL v0.2 first-class `robot` block
+
+world {
+  gravity: -9.81 m/s^2
+  dt: 2ms
+  integrator: "implicitfast"
+  solver_iters: 60
+  control_rate: 50Hz
+  seed: 2026
+}
+
+floor = plane() | mat("concrete")
+
+table = box(1.00m, 0.70m, 0.72m)
+  | static
+  | mat("wood", mu=0.55)
+  | on_top_of(floor, at=(0, 0))
+
+robot "so_arm100" {
+  source: "robots/trs_so_arm100/so_arm100.xml"
+  format: "mjcf"
+  keyframe: "home"
+  mount_on: "table"
+  base_pos: (-0.22m, 0.0, 0.0)
+  ee: ee(site="ee", body="Fixed_Jaw", offset=(0, -0.05m, 0))
+  probe: [qpos, qvel, ee_pose]
+}
+
+cam_front = camera(res=(224, 224), fov=52deg, channels=["rgb", "depth", "seg"], near=0.05m, far=3.0m)
+  | at(0.58m, -0.32m, 1.18m)
+  | facing(table.top, offset=(0.0, 0.0, 0.12m))
+
+cup = mesh("assets/ceramic_mug.obj", unit="m", repair="auto")
+  | mat("ceramic", mu=0.70, restitution=0.10)
+  | mass(0.22kg)
+  | collider("coacd", max_hulls=10, threshold=0.04)
+  | on_top_of(table, offset=(0.08m, -0.04m, 0))
+  | probe(pos, vel)
+
+target_zone = region_circle(radius=0.07m)
+  | on_top_of(table, offset=(0.08m, 0.15m, 0))
+
+goal lifted: cup.pos.z > 0.84m hold(0.4s)
+goal placed: within(cup.com, target_zone) and on_surface(cup, table) hold(0.4s)

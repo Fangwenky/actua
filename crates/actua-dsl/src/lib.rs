@@ -537,4 +537,164 @@ endsolid tetra
 
         let _ = std::fs::remove_dir_all(&root_dir);
     }
+
+    #[test]
+    fn dsl_v02_on_top_of_robot_block_assembly_and_weld_compile_cleanly() {
+        let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let src = r#"
+world {
+  gravity: -9.81 m/s^2
+  dt: 2ms
+  seed: 42
+}
+floor = plane() | mat("concrete")
+table = box(1.2m, 0.8m, 0.75m) | static | mat("wood") | on_top_of(floor)
+
+robot "panda" {
+  source: "examples/robots/franka_emika_panda/panda.xml"
+  keyframe: "home"
+  mount_on: "table"
+  base_pos: (-0.30m, 0.0, 0.0)
+}
+
+assembly "fixture_stand" {
+  place: on_top_of("table", offset=(0.25m, 0.0, 0.0))
+  static: true
+  part base_plate = box(0.24m, 0.18m, 0.02m) | mat("aluminum") | at(0, 0, 0.01m)
+  part pillar     = cyl(0.025m, 0.20m)       | mat("steel")    | on_top_of(base_plate)
+}
+
+lid = box(0.12m, 0.10m, 0.015m) | mat("pla") | on_top_of(fixture_stand.pillar)
+joint lid_hinge : hinge(fixture_stand.pillar.top, lid.back, axis=(0, 1, 0), range=(0deg, 110deg), damping=0.4)
+block_a = box(0.05m, 0.05m, 0.05m) | mat("steel") | resting_on(table, offset=(0.0, 0.2m, 0.0))
+joint lock_a : weld(table, block_a)
+"#;
+        let opts = CompileOptions {
+            base_dir: Some(repo_root.clone()),
+            sandbox_roots: vec![repo_root],
+            load_meshes: true,
+            ..Default::default()
+        };
+        let scene = compile_dsl(src, &opts).expect("compile DSL v0.2");
+
+        // Table top is at z = 0.75m; panda base seated cleanly on table.top (< 0.5mm error)
+        let table = scene.find_entity("table").expect("table entity");
+        assert!((table.pose.pos[2] - 0.375).abs() < 5e-4);
+        let panda = scene.find_entity("panda").expect("panda entity");
+        assert!((panda.pose.pos[2] - 0.75).abs() < 5e-4);
+        assert_eq!(
+            panda.robot.as_ref().unwrap().initial_pose_name.as_deref(),
+            Some("home")
+        );
+
+        // Composite assembly compiled with 2 sub-parts & seated flush on table.top
+        let stand = scene.find_entity("fixture_stand").expect("fixture_stand");
+        match &stand.primitive {
+            actua_kernel::GeometryPrimitive::Assembly { parts } => {
+                assert_eq!(parts.len(), 2);
+                assert_eq!(parts[0].name, "base_plate");
+                assert_eq!(parts[1].name, "pillar");
+            }
+            other => panic!("expected Assembly primitive, got {other:?}"),
+        }
+        assert!(scene.anchors.contains_key("fixture_stand.pillar.top"));
+
+        // Lid seated cleanly on top of fixture_stand.pillar (table 0.75 + plate 0.02 + pillar 0.20 + lid_half 0.0075 = 0.9775m)
+        let lid = scene.find_entity("lid").expect("lid");
+        assert!(
+            (lid.pose.pos[2] - 0.9775).abs() < 1e-3,
+            "lid seated z={}",
+            lid.pose.pos[2]
+        );
+
+        // Both hinge and weld joints compiled
+        assert!(scene
+            .joints
+            .iter()
+            .any(|j| j.name == "lid_hinge" && j.kind == actua_kernel::JointKind::Hinge));
+        assert!(scene
+            .joints
+            .iter()
+            .any(|j| j.name == "lock_a" && j.kind == actua_kernel::JointKind::Weld));
+
+        // GBNF grammar synced with v0.2 keywords
+        for kw in [
+            "robot-stmt",
+            "assembly-stmt",
+            "on_top_of",
+            "resting_on",
+            "weld",
+        ] {
+            assert!(
+                ACTUA_GBNF.contains(kw),
+                "actua.gbnf missing DSL v0.2 rule '{kw}'"
+            );
+        }
+    }
+
+    #[test]
+    fn p0_1_probe_robot_base_min_z_handles_short_and_malformed_xml_vectors_without_panic() {
+        let tmp =
+            std::env::temp_dir().join(format!("actua-p0-1-short-xml-vec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let cases = [
+            (
+                "sphere_1elem.xml",
+                r#"<mujoco model="s1"><worldbody><body name="base"><geom type="sphere" size="0.05"/></body></worldbody></mujoco>"#,
+                0.05_f64,
+            ),
+            (
+                "cyl_2elem.xml",
+                r#"<mujoco model="c2"><worldbody><body name="base"><geom type="cylinder" size="0.04 0.12"/></body></worldbody></mujoco>"#,
+                0.12_f64,
+            ),
+            (
+                "capsule_2elem.xml",
+                r#"<mujoco model="cap2"><worldbody><body name="base"><geom type="capsule" size="0.03 0.07"/></body></worldbody></mujoco>"#,
+                0.10_f64,
+            ),
+            (
+                "malformed_short_box_and_pos.xml",
+                r#"<mujoco model="bad"><worldbody><body name="base"><geom type="box" pos="0.1 0.2" size="0.05"/><geom type="box" pos="0.1" size="0.05 0.06"/><geom type="sphere" pos="0.0" size="bad"/><geom type="cylinder" size="0.08"/></body></worldbody></mujoco>"#,
+                0.08_f64,
+            ),
+        ];
+
+        let opts = CompileOptions {
+            base_dir: Some(tmp.clone()),
+            cache_dir: Some(tmp.join(".actua-cache")),
+            sandbox_roots: vec![std::fs::canonicalize(&tmp).unwrap()],
+            load_meshes: true,
+            ..Default::default()
+        };
+
+        for (fname, xml, expected_lift) in cases {
+            std::fs::write(tmp.join(fname), xml).unwrap();
+            let dsl = format!(
+                r#"
+world {{ gravity: -9.81 m/s^2, dt: 2ms, seed: 1 }}
+table = box(1m, 1m, 0.5m) | static | at(0, 0, 0.25m)
+bot = robot("{fname}", format="mjcf") | on_top_of(table, at=(0, 0))
+"#
+            );
+            let scene = compile_dsl(&dsl, &opts)
+                .unwrap_or_else(|e| panic!("case '{fname}' failed to compile: {e}"));
+            let bot = scene.find_entity("bot").expect("bot entity");
+            assert!(
+                (bot.pose.pos[2] - (0.5 + expected_lift)).abs() < 5e-4,
+                "case '{fname}': expected z={} (+0.15mm clearance), got {}",
+                0.5 + expected_lift,
+                bot.pose.pos[2]
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

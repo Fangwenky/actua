@@ -7,17 +7,101 @@
 //! - Exact camera-space near-plane Sutherland-Hodgman clipping (`z_cam <= -near`)
 //! - Exact planar optical-axis Z depth (`d = -z_cam` for `opengl_mujoco`, `d = +z_cam` for `opencv`)
 //! - Perspective-correct `1 / d` barycentric interpolation at `(u + 0.5, v + 0.5)` pixel centers
-//! - Top-to-bottom row layout (no Y-axis flip)
-//! - Incremental edge-function inner loop for high FPS at `224x224` dual-camera resolutions
+//! - Studio 3-Point Engineering Shading (key + fill + Fresnel rim + hemisphere ambient +
+//!   Blinn-Phong metallic/roughness specular + ACES filmic rolloff) evaluated cleanly per vertex
+//!   so dual 224x224 RGB-D comfortably exceeds >= 30 Hz even on 55k-triangle Franka Panda meshes.
 
-use crate::geometry::SceneGeometry;
+use crate::geometry::{SceneGeometry, VERTEX_FLAG_PLANE};
 use crate::rgbd::{depth_m_to_u16_mm, CameraConvention, RenderBackendKind, RgbdCamera, RgbdFrame};
-use glam::{DQuat, DVec3, Vec3};
+use glam::{DQuat, DVec3, Quat, Vec3};
 
 #[derive(Clone, Copy)]
 struct CamVert {
     /// Camera-space coordinates in canonical `opengl_mujoco` frame (+X right, +Y up, -Z forward).
     pos: Vec3,
+    /// Pre-shaded linear/sRGB color `[r, g, b]` in `0..=255`.
+    col: [f32; 3],
+}
+
+/// Evaluate Studio 3-Point Engineering Shading (aligned with `wgpu_backend.rs` and `raster.rs`).
+#[inline]
+pub fn shade_studio_3point(
+    world_pos: Vec3,
+    normal: Vec3,
+    base_rgb: [f32; 3],
+    metallic: f32,
+    roughness: f32,
+    eye_world: Vec3,
+) -> [f32; 3] {
+    let n = if normal.length_squared() > 1e-8 {
+        normal.normalize()
+    } else {
+        Vec3::Z
+    };
+    let v = (eye_world - world_pos).normalize_or_zero();
+    // Ensure lighting works reliably even on thin double-sided meshes
+    let n = if n.dot(v) < 0.0 { -n } else { n };
+
+    let l_key = Vec3::new(0.55, -0.45, 0.78).normalize();
+    let l_fill = Vec3::new(-0.65, 0.55, 0.45).normalize();
+    let l_rim = Vec3::new(-0.25, 0.85, 0.45).normalize();
+
+    let ndl_key = n.dot(l_key).max(0.0);
+    let ndl_fill = n.dot(l_fill).max(0.0);
+    let ndv = n.dot(v).max(0.0);
+
+    // Key + Fill diffuse
+    let key_col = Vec3::new(1.00, 0.98, 0.95) * (ndl_key * 0.78);
+    let fill_col = Vec3::new(0.80, 0.88, 1.00) * (ndl_fill * 0.30);
+
+    // Hemisphere ambient (ground bounce -> sky tint)
+    let hemi_t = (n.z * 0.5 + 0.5).clamp(0.0, 1.0);
+    let hemi_col = Vec3::new(0.14, 0.16, 0.20).lerp(Vec3::new(0.24, 0.28, 0.34), hemi_t);
+
+    // Rim Fresnel edge separation (highlights dark robot links against dark studio backdrop)
+    let fresnel = (1.0 - ndv).powi(3);
+    let rim_gate = 0.35 + 0.65 * n.dot(l_rim).max(0.0);
+    let rim_col = Vec3::new(0.75, 0.90, 1.00) * (fresnel * rim_gate * 0.28);
+
+    // Blinn-Phong metallic/roughness specular (fast squaring approximation, zero slow powf)
+    let rough = roughness.clamp(0.08, 0.98);
+    let metal = metallic.clamp(0.0, 1.0);
+    let h_key = (l_key + v).normalize_or_zero();
+    let ndh = n.dot(h_key).max(0.0);
+    let ndh2 = ndh * ndh;
+    let ndh4 = ndh2 * ndh2;
+    let ndh8 = ndh4 * ndh4;
+    let ndh16 = ndh8 * ndh8;
+    let ndh64 = ndh16 * ndh16 * ndh16 * ndh16;
+    let spec_pow = if rough < 0.35 {
+        ndh64
+    } else if rough < 0.65 {
+        ndh16
+    } else {
+        ndh4
+    };
+    let spec_strength = (0.14 + 0.68 * metal) * (1.15 - 0.75 * rough);
+    let base = Vec3::from_array(base_rgb);
+    let spec_tint = Vec3::ONE.lerp(base, metal);
+    let spec_col = spec_tint * (spec_pow * spec_strength);
+
+    // Metals absorb slightly more diffuse and shift energy into specular
+    let diff_weight = 1.0 - 0.42 * metal;
+    let lit = base * (hemi_col + (key_col + fill_col) * diff_weight) + spec_col + rim_col;
+
+    // Gentle ACES-inspired filmic highlight rolloff so white Franka links retain volume
+    let mapped = Vec3::new(aces_approx(lit.x), aces_approx(lit.y), aces_approx(lit.z));
+    [
+        (mapped.x * 255.0).clamp(0.0, 255.0),
+        (mapped.y * 255.0).clamp(0.0, 255.0),
+        (mapped.z * 255.0).clamp(0.0, 255.0),
+    ]
+}
+
+#[inline]
+fn aces_approx(x: f32) -> f32 {
+    let x = (x * 1.06).max(0.0);
+    ((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)).clamp(0.0, 1.0)
 }
 
 /// Render a full RGB8 + linear planar `depth_f32` + `depth_u16_mm` + optional `seg_id` frame on CPU.
@@ -52,12 +136,12 @@ pub fn render_cpu_rgbd(geom: &SceneGeometry, camera: &RgbdCamera) -> RgbdFrame {
         Vec::new()
     };
 
-    // Precision dark-slate studio sky gradient background
+    // Dark engineering studio vertical gradient (#141C29 top -> #0C111A bottom)
     for y in 0..h {
         let t = (y as f32) / (h.max(1) as f32);
-        let r = (14.0 + 10.0 * t) as u8;
-        let g = (20.0 + 14.0 * t) as u8;
-        let b = (30.0 + 20.0 * t) as u8;
+        let r = (20.0 - 8.0 * t) as u8;
+        let g = (28.0 - 11.0 * t) as u8;
+        let b = (41.0 - 15.0 * t) as u8;
         let row_start = y * w * 3;
         for x in 0..w {
             let idx = row_start + x * 3;
@@ -67,15 +151,20 @@ pub fn render_cpu_rgbd(geom: &SceneGeometry, camera: &RgbdCamera) -> RgbdFrame {
         }
     }
 
-    let cam_pos = DVec3::from_array(camera.pos);
+    let cam_pos_d = DVec3::from_array(camera.pos);
+    let cam_pos_f = Vec3::new(cam_pos_d.x as f32, cam_pos_d.y as f32, cam_pos_d.z as f32);
     let cam_q = match actua_kernel::validate_and_normalize_quat(camera.quat) {
         Ok(q) => DQuat::from_xyzw(q[1], q[2], q[3], q[0]),
         Err(_) => DQuat::IDENTITY,
     };
-    let cam_q_inv = cam_q.inverse();
+    let cam_q_inv_d = cam_q.inverse();
+    let cam_q_inv_f = Quat::from_xyzw(
+        cam_q_inv_d.x as f32,
+        cam_q_inv_d.y as f32,
+        cam_q_inv_d.z as f32,
+        cam_q_inv_d.w as f32,
+    );
 
-    // Transform world-space positions into canonical `opengl_mujoco` camera space (+X right, +Y up, -Z forward).
-    // For `OpenCv` convention (+X right, +Y down, +Z forward), flip Y and Z so projection math is unified!
     let flip_cv = matches!(camera.convention, CameraConvention::OpenCv);
 
     let fx = intr.fx as f32;
@@ -87,93 +176,112 @@ pub fn render_cpu_rgbd(geom: &SceneGeometry, camera: &RgbdCamera) -> RgbdFrame {
     let inv_far = 1.0 / far;
     let inv_near = 1.0 / near;
 
-    let light_dir = Vec3::new(0.45, -0.55, 0.85).normalize();
-    let fill_dir = Vec3::new(-0.5, 0.6, 0.4).normalize();
-
-    // Pre-transform all vertices once per camera
-    let mut cam_positions: Vec<Vec3> = Vec::with_capacity(geom.vertices.len());
+    // Pre-transform and studio-shade all unique vertices ONCE per camera
+    let mut cam_verts: Vec<CamVert> = Vec::with_capacity(geom.vertices.len());
     for v in &geom.vertices {
-        let pw = DVec3::new(v.pos[0] as f64, v.pos[1] as f64, v.pos[2] as f64);
-        let mut pc = cam_q_inv * (pw - cam_pos);
+        let pw = Vec3::from_array(v.pos);
+        let mut pc = cam_q_inv_f * (pw - cam_pos_f);
         if flip_cv {
             pc.y = -pc.y;
             pc.z = -pc.z;
         }
-        cam_positions.push(Vec3::new(pc.x as f32, pc.y as f32, pc.z as f32));
+        let col = if (v.flags & VERTEX_FLAG_PLANE) != 0 {
+            // Subtle cool studio floor tone
+            [36.0, 44.0, 56.0]
+        } else {
+            shade_studio_3point(
+                pw,
+                Vec3::from_array(v.normal),
+                [v.color[0], v.color[1], v.color[2]],
+                v.metallic,
+                v.roughness,
+                cam_pos_f,
+            )
+        };
+        cam_verts.push(CamVert { pos: pc, col });
     }
 
-    let mut clipped: [CamVert; 4] = [CamVert { pos: Vec3::ZERO }; 4];
+    let mut clipped: [CamVert; 4] = [CamVert {
+        pos: Vec3::ZERO,
+        col: [0.0; 3],
+    }; 4];
     let want_seg = camera.render_seg;
+    let w_lim = (w - 1) as f32;
+    let h_lim = (h - 1) as f32;
 
     for tri in geom.indices.chunks_exact(3) {
         let i0 = tri[0] as usize;
         let i1 = tri[1] as usize;
         let i2 = tri[2] as usize;
-        let v0 = &geom.vertices[i0];
-        let c0 = cam_positions[i0];
-        let c1 = cam_positions[i1];
-        let c2 = cam_positions[i2];
+        let cv0 = cam_verts[i0];
+        let cv1 = cam_verts[i1];
+        let cv2 = cam_verts[i2];
 
         // Quick frustum rejection on Z (everything behind near or beyond far)
-        if c0.z > -near && c1.z > -near && c2.z > -near {
+        if cv0.pos.z > -near && cv1.pos.z > -near && cv2.pos.z > -near {
             continue;
         }
-        if c0.z < -far && c1.z < -far && c2.z < -far {
+        if cv0.pos.z < -far && cv1.pos.z < -far && cv2.pos.z < -far {
             continue;
         }
 
-        // Compute flat shading color in world space (matches wgpu WGSL shader!)
-        let n = Vec3::from_array(v0.normal);
-        let key = n.dot(light_dir).max(0.0) * 0.62 + n.dot(light_dir).abs() * 0.10;
-        let fill = n.dot(fill_dir).max(0.0) * 0.18;
-        let hemi = (n.z * 0.5 + 0.5) * 0.14 + 0.16;
-        let shade = (key + fill + hemi).min(1.0);
-        let r = (v0.color[0] * shade * 255.0).clamp(0.0, 255.0) as u8;
-        let g = (v0.color[1] * shade * 255.0).clamp(0.0, 255.0) as u8;
-        let b = (v0.color[2] * shade * 255.0).clamp(0.0, 255.0) as u8;
-        let seg_id = v0.seg_id;
+        let seg_id = geom.vertices[i0].seg_id;
 
-        // Clip against near plane `z_cam <= -near` (produces 0, 3, or 4 vertices)
-        let n_clip = clip_triangle_near(c0, c1, c2, near, &mut clipped);
+        // Fast path: all 3 vertices strictly in front of near plane (99% of triangles!)
+        let n_clip = if cv0.pos.z <= -near && cv1.pos.z <= -near && cv2.pos.z <= -near {
+            clipped[0] = cv0;
+            clipped[1] = cv1;
+            clipped[2] = cv2;
+            3
+        } else {
+            clip_triangle_near(cv0, cv1, cv2, near, &mut clipped)
+        };
         if n_clip < 3 {
             continue;
         }
 
         let tri_count = n_clip - 2;
         for t in 0..tri_count {
-            let p0 = clipped[0].pos;
-            let p1 = clipped[t + 1].pos;
-            let p2 = clipped[t + 2].pos;
+            let v0 = clipped[0];
+            let v1 = clipped[t + 1];
+            let v2 = clipped[t + 2];
 
-            let inv_d0 = 1.0 / (-p0.z);
-            let inv_d1 = 1.0 / (-p1.z);
-            let inv_d2 = 1.0 / (-p2.z);
+            let inv_d0 = 1.0 / (-v0.pos.z);
+            let inv_d1 = 1.0 / (-v1.pos.z);
+            let inv_d2 = 1.0 / (-v2.pos.z);
 
-            let sx0 = cx + fx * (p0.x * inv_d0);
-            let sy0 = cy - fy * (p0.y * inv_d0);
-            let sx1 = cx + fx * (p1.x * inv_d1);
-            let sy1 = cy - fy * (p1.y * inv_d1);
-            let sx2 = cx + fx * (p2.x * inv_d2);
-            let sy2 = cy - fy * (p2.y * inv_d2);
+            let sx0 = cx + fx * (v0.pos.x * inv_d0);
+            let sy0 = cy - fy * (v0.pos.y * inv_d0);
+            let sx1 = cx + fx * (v1.pos.x * inv_d1);
+            let sy1 = cy - fy * (v1.pos.y * inv_d1);
+            let sx2 = cx + fx * (v2.pos.x * inv_d2);
+            let sy2 = cy - fy * (v2.pos.y * inv_d2);
+            if !sx0.is_finite()
+                || !sy0.is_finite()
+                || !sx1.is_finite()
+                || !sy1.is_finite()
+                || !sx2.is_finite()
+                || !sy2.is_finite()
+            {
+                continue;
+            }
 
             let area = (sx2 - sx0) * (sy1 - sy0) - (sy2 - sy0) * (sx1 - sx0);
-            if area.abs() < 1e-6 {
+            if !area.is_finite() || area.abs() < 1e-6 {
                 continue;
             }
 
             let min_x = sx0.min(sx1).min(sx2).floor().max(0.0) as i32;
-            let max_x = sx0.max(sx1).max(sx2).ceil().min((w - 1) as f32) as i32;
+            let max_x = sx0.max(sx1).max(sx2).ceil().min(w_lim) as i32;
             let min_y = sy0.min(sy1).min(sy2).floor().max(0.0) as i32;
-            let max_y = sy0.max(sy1).max(sy2).ceil().min((h - 1) as f32) as i32;
+            let max_y = sy0.max(sy1).max(sy2).ceil().min(h_lim) as i32;
             if min_x > max_x || min_y > max_y {
                 continue;
             }
 
-            // Orient edge functions so inside >= 0 regardless of winding (double-sided for robustness on open/plane meshes)
             let sign = if area > 0.0 { 1.0 } else { -1.0 };
             let inv_abs_area = 1.0 / area.abs();
 
-            // Edge equations e_i(x, y) = A_i * x + B_i * y + C_i
             let a0 = (sy2 - sy1) * sign;
             let b0 = (sx1 - sx2) * sign;
             let a1 = (sy0 - sy2) * sign;
@@ -194,11 +302,30 @@ pub fn render_cpu_rgbd(geom: &SceneGeometry, camera: &RgbdCamera) -> RgbdFrame {
             let mut row_inv_d =
                 (row_e0 * inv_d0 + row_e1 * inv_d1 + row_e2 * inv_d2) * inv_abs_area;
 
+            // Gouraud screen-space RGB gradients (super fast incremental additions!)
+            let dr_dx = (a0 * v0.col[0] + a1 * v1.col[0] + a2 * v2.col[0]) * inv_abs_area;
+            let dr_dy = (b0 * v0.col[0] + b1 * v1.col[0] + b2 * v2.col[0]) * inv_abs_area;
+            let mut row_r =
+                (row_e0 * v0.col[0] + row_e1 * v1.col[0] + row_e2 * v2.col[0]) * inv_abs_area;
+
+            let dg_dx = (a0 * v0.col[1] + a1 * v1.col[1] + a2 * v2.col[1]) * inv_abs_area;
+            let dg_dy = (b0 * v0.col[1] + b1 * v1.col[1] + b2 * v2.col[1]) * inv_abs_area;
+            let mut row_g =
+                (row_e0 * v0.col[1] + row_e1 * v1.col[1] + row_e2 * v2.col[1]) * inv_abs_area;
+
+            let db_dx = (a0 * v0.col[2] + a1 * v1.col[2] + a2 * v2.col[2]) * inv_abs_area;
+            let db_dy = (b0 * v0.col[2] + b1 * v1.col[2] + b2 * v2.col[2]) * inv_abs_area;
+            let mut row_b =
+                (row_e0 * v0.col[2] + row_e1 * v1.col[2] + row_e2 * v2.col[2]) * inv_abs_area;
+
             for y in min_y..=max_y {
                 let mut e0 = row_e0;
                 let mut e1 = row_e1;
                 let mut e2 = row_e2;
                 let mut inv_d = row_inv_d;
+                let mut cr = row_r;
+                let mut cg = row_g;
+                let mut cb = row_b;
                 let row_off = (y as usize) * w;
 
                 for x in min_x..=max_x {
@@ -208,9 +335,9 @@ pub fn render_cpu_rgbd(geom: &SceneGeometry, camera: &RgbdCamera) -> RgbdFrame {
                         if inv_d > inv_depth_buf[pidx] {
                             inv_depth_buf[pidx] = inv_d;
                             let cidx = pidx * 3;
-                            rgb8[cidx] = r;
-                            rgb8[cidx + 1] = g;
-                            rgb8[cidx + 2] = b;
+                            rgb8[cidx] = cr.clamp(0.0, 255.0) as u8;
+                            rgb8[cidx + 1] = cg.clamp(0.0, 255.0) as u8;
+                            rgb8[cidx + 2] = cb.clamp(0.0, 255.0) as u8;
                             if want_seg {
                                 seg_buf[pidx] = seg_id;
                             }
@@ -220,12 +347,18 @@ pub fn render_cpu_rgbd(geom: &SceneGeometry, camera: &RgbdCamera) -> RgbdFrame {
                     e1 += a1;
                     e2 += a2;
                     inv_d += dinv_dx;
+                    cr += dr_dx;
+                    cg += dg_dx;
+                    cb += db_dx;
                 }
 
                 row_e0 += b0;
                 row_e1 += b1;
                 row_e2 += b2;
                 row_inv_d += dinv_dy;
+                row_r += dr_dy;
+                row_g += dg_dy;
+                row_b += db_dy;
             }
         }
     }
@@ -258,31 +391,41 @@ pub fn render_cpu_rgbd(geom: &SceneGeometry, camera: &RgbdCamera) -> RgbdFrame {
 }
 
 /// Sutherland-Hodgman clip of triangle `(v0, v1, v2)` against the camera near plane `z <= -near`.
-/// Writes 0, 3, or 4 vertices into `out` and returns the vertex count.
 #[inline]
-fn clip_triangle_near(v0: Vec3, v1: Vec3, v2: Vec3, near: f32, out: &mut [CamVert; 4]) -> usize {
+fn clip_triangle_near(
+    v0: CamVert,
+    v1: CamVert,
+    v2: CamVert,
+    near: f32,
+    out: &mut [CamVert; 4],
+) -> usize {
     let inp = [v0, v1, v2];
     let mut count = 0usize;
     let z_lim = -near;
 
     let mut prev = inp[2];
-    let mut prev_in = prev.z <= z_lim;
+    let mut prev_in = prev.pos.z <= z_lim;
     for &curr in &inp {
-        let curr_in = curr.z <= z_lim;
+        let curr_in = curr.pos.z <= z_lim;
         if curr_in != prev_in {
-            let denom = curr.z - prev.z;
+            let denom = curr.pos.z - prev.pos.z;
             if denom.abs() > 1e-12 {
-                let t = ((z_lim - prev.z) / denom).clamp(0.0, 1.0);
+                let t = ((z_lim - prev.pos.z) / denom).clamp(0.0, 1.0);
                 if count < 4 {
                     out[count] = CamVert {
-                        pos: prev + (curr - prev) * t,
+                        pos: prev.pos + (curr.pos - prev.pos) * t,
+                        col: [
+                            prev.col[0] + (curr.col[0] - prev.col[0]) * t,
+                            prev.col[1] + (curr.col[1] - prev.col[1]) * t,
+                            prev.col[2] + (curr.col[2] - prev.col[2]) * t,
+                        ],
                     };
                     count += 1;
                 }
             }
         }
         if curr_in && count < 4 {
-            out[count] = CamVert { pos: curr };
+            out[count] = curr;
             count += 1;
         }
         prev = curr;

@@ -3215,4 +3215,98 @@ f 3 1 4
         assert!(kernel.read_site_pose_fast(nsite + 100).is_none());
         assert!(kernel.read_site_pose_fast(usize::MAX).is_none());
     }
+
+    #[test]
+    fn p1_1_convex_hull_wedge_splits_hard_creases_while_smooth_mesh_stays_smooth() {
+        // 1. Sharp vertex-only convex-hull ramp wedge (as emitted for `scenario_a_ramp.actua`)
+        //    must crease-split hard >35° edges so every vertex normal matches its flat face normal
+        //    (zero MuJoCo averaged-normal crescent shading artifact!).
+        let wedge_xml = r#"<mujoco model="ramp_wedge">
+  <asset>
+    <mesh name="ramp_mesh" vertex="-0.8 -0.225 0  0.8 -0.225 0  -0.8 -0.225 0.746  -0.8 0.225 0  0.8 0.225 0  -0.8 0.225 0.746"/>
+  </asset>
+  <worldbody>
+    <body name="ramp" pos="0 0 0">
+      <geom name="ramp_g" type="mesh" mesh="ramp_mesh"/>
+    </body>
+  </worldbody>
+</mujoco>"#;
+        let kernel = MuJoCoKernel::from_mjcf(wedge_xml).unwrap();
+        let snap = kernel.render_snapshot();
+        assert!(
+            !snap.meshes.is_empty(),
+            "ramp convex hull mesh must exist in render_snapshot"
+        );
+        let ramp_mesh = &snap.meshes[0];
+        assert!(ramp_mesh.indices.len() >= 8);
+        for &[i0, i1, i2] in &ramp_mesh.indices {
+            let v0 = glam::Vec3::from_array(ramp_mesh.vertices[i0 as usize]);
+            let v1 = glam::Vec3::from_array(ramp_mesh.vertices[i1 as usize]);
+            let v2 = glam::Vec3::from_array(ramp_mesh.vertices[i2 as usize]);
+            let face_n = (v1 - v0).cross(v2 - v0).normalize_or_zero();
+            if face_n.length_squared() < 1e-8 {
+                continue;
+            }
+            for &vi in &[i0, i1, i2] {
+                let vn = glam::Vec3::from_array(ramp_mesh.normals[vi as usize]).normalize_or_zero();
+                let d = vn.dot(face_n);
+                assert!(
+                    d > 0.99,
+                    "sharp ramp wedge normal must match flat face normal (dot={d:.4}, vn={vn:?}, face_n={face_n:?})"
+                );
+            }
+        }
+
+        // 2. Smooth curved mesh (24-segment cylinder OBJ without sharp creases between side facets:
+        //    360/24 = 15 deg < 35 deg) retains smooth interpolated normals on its curved side faces.
+        let mut obj = String::new();
+        let segs = 24usize;
+        for s in 0..segs {
+            let a = (s as f64) * std::f64::consts::TAU / (segs as f64);
+            let x = 0.2 * a.cos();
+            let y = 0.2 * a.sin();
+            obj.push_str(&format!("v {x:.6} {y:.6} 0.0\n"));
+            obj.push_str(&format!("v {x:.6} {y:.6} 0.4\n"));
+            obj.push_str(&format!("vn {:.6} {:.6} 0.0\n", a.cos(), a.sin()));
+        }
+        for s in 0..segs {
+            let n = (s + 1) % segs;
+            let b0 = s * 2 + 1;
+            let t0 = s * 2 + 2;
+            let b1 = n * 2 + 1;
+            let t1 = n * 2 + 2;
+            let ns = s + 1;
+            let nn = n + 1;
+            obj.push_str(&format!("f {b0}//{ns} {b1}//{nn} {t1}//{nn}\n"));
+            obj.push_str(&format!("f {b0}//{ns} {t1}//{nn} {t0}//{ns}\n"));
+        }
+        let xml = r#"<mujoco model="smooth_cyl">
+  <asset><mesh name="cyl" file="cyl.obj"/></asset>
+  <worldbody><body name="b" pos="0 0 0.2"><geom type="mesh" mesh="cyl"/></body></worldbody>
+</mujoco>"#;
+        let mut vfs = std::collections::BTreeMap::new();
+        vfs.insert("cyl.obj".to_string(), obj.into_bytes());
+        let san = actua_kernel::SanitizedRobotXml {
+            xml_content: xml.to_string(),
+            vfs_assets: vfs,
+            mimic_joints: Vec::new(),
+        };
+        let k_smooth =
+            MuJoCoKernel::from_sanitized_mjcf(&san, actua_kernel::SceneSpec::default(), None)
+                .unwrap();
+        let snap_s = k_smooth.render_snapshot();
+        let sm = &snap_s.meshes[0];
+        let mut distinct_tri_normals = 0usize;
+        for &[i0, i1, _i2] in &sm.indices {
+            let n0 = glam::Vec3::from_array(sm.normals[i0 as usize]);
+            let n1 = glam::Vec3::from_array(sm.normals[i1 as usize]);
+            if n0.dot(n1) < 0.999 && n0.dot(n1) > 0.85 {
+                distinct_tri_normals += 1;
+            }
+        }
+        assert!(
+            distinct_tri_normals > 0,
+            "smooth curved cylinder mesh must retain interpolated smooth vertex normals"
+        );
+    }
 }

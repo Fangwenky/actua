@@ -1,0 +1,29 @@
+# Scenario B (v0.2): Watertight ISO-9409-1-50-4-M6 Vision Flange Bracket CAD Drop & Stability Test
+# Pure Apache-2.0 6,200-triangle watertight STL with exact tetrahedral CoM/inertia & on_top_of seating
+
+world {
+  gravity: -9.81 m/s^2
+  dt: 1ms
+  solver_iters: 80
+  seed: 101
+}
+
+param drop_height = 0.22m range(0.02m .. 1.50m)
+param drop_pitch  = 8deg  range(0deg .. 45deg)
+
+test_plate = box(1.2m, 1.2m, 0.05m)
+  | static
+  | mat("steel", mu=0.48, restitution=0.18)
+  | at(0, 0, -0.025m)
+  | probe(contact_force)
+
+flange_bracket = mesh("assets/iso_flange_bracket.stl", unit="mm", repair="auto")
+  | mat("aluminum", density=2700 kg/m^3, mu=0.42, restitution=0.15)
+  | collider("hull")
+  | on_top_of(test_plate, offset=(0, 0, drop_height))
+  | rot(ry=drop_pitch, rx=3deg)
+  | probe(com, inertia, pos, vel, ang_vel, contact_force, peak_accel, upright_angle)
+
+goal landed_stable: speed(flange_bracket) < 0.02 m/s and ang_speed(flange_bracket) < 0.15 rad/s hold(0.4s)
+goal upright_ok:    angle(flange_bracket.up, world.up) < 25deg
+goal impact_safe:   peak_accel(flange_bracket) < 1200 m/s^2
