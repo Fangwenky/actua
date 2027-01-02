@@ -497,8 +497,9 @@ export interface SceneJointNode {
 export interface SceneActuatorNode {
   actuator_id: number;
   name: string;
-  joint_id: number;
-  joint_name: string;
+  joint_id?: number | null;
+  joint_name?: string | null;
+  tendon_name?: string | null;
   ctrl_limited: boolean;
   ctrl_range: [number, number];
   force_limited: boolean;
@@ -1193,8 +1194,9 @@ function isValidSceneActuatorNode(v: unknown): v is SceneActuatorNode {
   return (
     isNonNegativeInt(v.actuator_id) &&
     typeof v.name === 'string' &&
-    isNonNegativeInt(v.joint_id) &&
-    typeof v.joint_name === 'string' &&
+    (v.joint_id === undefined || v.joint_id === null || isNonNegativeInt(v.joint_id)) &&
+    (v.joint_name === undefined || v.joint_name === null || typeof v.joint_name === 'string') &&
+    (v.tendon_name === undefined || v.tendon_name === null || typeof v.tendon_name === 'string') &&
     typeof v.ctrl_limited === 'boolean' &&
     isVec2(v.ctrl_range) &&
     typeof v.force_limited === 'boolean' &&

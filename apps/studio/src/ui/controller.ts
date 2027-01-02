@@ -238,6 +238,7 @@ export class StudioController {
 
   private currentScene: SceneDefinition;
   private currentSceneGraph: SceneGraphPayload | null = null;
+  private currentSceneGraphIsLive = false;
   private activePresetId = 'franka_panda';
   private availablePresets: ScenePresetInfo[] = [...BUILTIN_MODEL_PRESETS];
   private sceneGraphFlags: SceneGraphVisibilityFlags = {
@@ -250,6 +251,7 @@ export class StudioController {
   private unreadEventsCount = 0;
   private offlineJointQpos: Record<string, number> = {};
   private sceneFetchAbort: AbortController | null = null;
+  private inFlightSceneGraphHash: string | null = null;
   private contextHintTimer: ReturnType<typeof setTimeout> | null = null;
   private dragDropDepth = 0;
 
@@ -307,9 +309,9 @@ export class StudioController {
     this.currentMode = config.mode ?? this.currentScene.mode;
     this.activePresetId =
       this.currentMode === 'A'
-        ? 'physics_lab'
+        ? 'physics_ramp'
         : this.currentMode === 'B'
-          ? 'iso9409_flange'
+          ? 'iso_flange_cad'
           : 'franka_panda';
     this.viewMode = config.isStandalone ? 'export' : 'workspace';
     this.overlays = { ...MODE_DEFAULT_OVERLAYS[this.currentMode] };
@@ -825,6 +827,7 @@ export class StudioController {
           this.selectedEntityId = bodyName;
           this.viewport.sceneGraphRenderer.setSelectedBody(bodyId);
           this.viewport.setSelectedEntity(bodyName);
+          this.viewport.markDirty(false);
           this.updateProbeHint(false);
         },
         onFocusBody: (bodyId) => {
@@ -832,9 +835,11 @@ export class StudioController {
         },
         onToggleVisibility: (bodyId, nextVisible) => {
           this.viewport.sceneGraphRenderer.setBodyVisibility(bodyId, nextVisible);
+          this.viewport.markDirty(true);
         },
         onIsolateBody: (bodyId) => {
           const nextIso = this.viewport.sceneGraphRenderer.isolateBody(bodyId);
+          this.viewport.markDirty(true);
           this.sceneTreePanel.setVisibilityState(
             this.viewport.sceneGraphRenderer.getHiddenBodyIds(),
             nextIso
@@ -867,10 +872,8 @@ export class StudioController {
           if (!canExecuteWriteAction(this.viewMode)) return;
           this.offlineJointQpos = this.jointControlPanel.applyHomeLocal();
           if (this.wsClient.isLiveConnected()) {
-            this.wsClient.sendResetHome({
-              keyframe: 'home',
-              branch_id: this.dagStore.getActiveBranch().id,
-            });
+            // Send exact unit-variant wire message `{ "type": "reset_home" }` for actua-server
+            this.wsClient.sendResetHome();
           } else if (this.currentSceneGraph) {
             const poses = evaluateSceneGraphFK(this.currentSceneGraph, this.offlineJointQpos);
             this.viewport.applySceneGraphPosesF32(poses);
@@ -881,10 +884,12 @@ export class StudioController {
           if (!canExecuteWriteAction(this.viewMode)) return;
           this.offlineJointQpos = this.jointControlPanel.applyZeroLocal();
           if (this.wsClient.isLiveConnected()) {
-            this.wsClient.sendResetHome({
-              zero: true,
-              branch_id: this.dagStore.getActiveBranch().id,
-            });
+            if (Object.keys(this.offlineJointQpos).length > 0) {
+              this.wsClient.sendSetJointTargets({
+                targets: this.offlineJointQpos,
+                branch_id: this.dagStore.getActiveBranch().id,
+              });
+            }
           } else if (this.currentSceneGraph) {
             const poses = evaluateSceneGraphFK(this.currentSceneGraph, this.offlineJointQpos);
             this.viewport.applySceneGraphPosesF32(poses);
@@ -1020,6 +1025,7 @@ export class StudioController {
     this.viewport = new ThreeViewport(host, impulseHud, {
       onSelectEntity: (entityId) => {
         this.selectedEntityId = entityId;
+        this.viewport.markDirty(false);
         this.renderSceneTree();
         this.updateProbeHint();
       },
@@ -1162,8 +1168,13 @@ export class StudioController {
     badge.classList.toggle('visible', this.unreadEventsCount > 0 && this.activeRightTab !== 'events');
   }
 
-  private applyLoadedSceneGraph(graph: SceneGraphPayload, autoFit = true): void {
+  private applyLoadedSceneGraph(
+    graph: SceneGraphPayload,
+    autoFit = true,
+    isLiveGraph = false
+  ): void {
     this.currentSceneGraph = graph;
+    this.currentSceneGraphIsLive = isLiveGraph;
     this.wsClient.setLoadedSceneGraphHash(graph.scene_graph_hash);
 
     this.offlineJointQpos = {};
@@ -1173,8 +1184,23 @@ export class StudioController {
 
     this.viewport.loadSceneGraph(graph, false);
     this.dragIk.setCoordinateFrame('mujoco_z_up');
-    const initialPoses = evaluateSceneGraphFK(graph, this.offlineJointQpos);
-    this.viewport.applySceneGraphPosesF32(initialPoses);
+    if (isLiveGraph) {
+      // Live actua-server SceneGraph already provides MuJoCo world initial_pos / initial_quat_wxyz.
+      // Never run offline parent-relative FK over live world poses; apply latest matching WS pose frame if present.
+      if (
+        this.livePoseFrame &&
+        this.livePoseFrame.scene_graph_hash === graph.scene_graph_hash &&
+        this.livePoseFrame.decoded_body_poses
+      ) {
+        this.viewport.applySceneGraphPosesF32(
+          this.livePoseFrame.decoded_body_poses,
+          this.livePoseFrame.ee_sites
+        );
+      }
+    } else {
+      const initialPoses = evaluateSceneGraphFK(graph, this.offlineJointQpos);
+      this.viewport.applySceneGraphPosesF32(initialPoses);
+    }
     this.viewport.setSceneGraphVisibilityFlags(this.sceneGraphFlags);
     if (autoFit) {
       this.viewport.fitView(false);
@@ -1182,8 +1208,24 @@ export class StudioController {
 
     this.sceneTreePanel.setGraph(graph);
     this.jointControlPanel.setSceneGraph(graph);
+    if (
+      isLiveGraph &&
+      this.livePoseFrame &&
+      this.livePoseFrame.scene_graph_hash === graph.scene_graph_hash &&
+      this.livePoseFrame.decoded_joint_qpos
+    ) {
+      this.jointControlPanel.syncLiveJointPositions(this.livePoseFrame.decoded_joint_qpos, null);
+    }
     this.q('#activeModelLabel').textContent = `▾ ${graph.scene_name}`;
     this.q('#exportTitleText').textContent = graph.scene_name;
+
+    const totalTriangles = graph.meshes.reduce((acc, m) => acc + m.triangle_count, 0);
+    const vpWrap = this.q<HTMLElement>('#viewportWrap');
+    vpWrap.dataset.sceneId = graph.scene_id;
+    vpWrap.dataset.sceneGraphHash = graph.scene_graph_hash;
+    vpWrap.dataset.sceneDof = String(graph.joints.length);
+    vpWrap.dataset.sceneTriangles = String(totalTriangles);
+    vpWrap.dataset.sceneLive = isLiveGraph ? 'true' : 'false';
 
     const dofLabel = graph.joints.length > 0 ? `${graph.joints.length}-DoF` : '0-DoF';
     this.q('#jointSourceTag').textContent = `${dofLabel} · ${this.wsClient.isLiveConnected() ? 'LIVE WS' : graph.scene_id}`;
@@ -1191,24 +1233,38 @@ export class StudioController {
     // Auto-hide PiP when loaded model has no cameras (SimDesigner §3.2)
     const pipWin = this.q('#pipWindow');
     pipWin.classList.toggle('no-cameras', graph.cameras.length === 0);
+    if (graph.cameras.length > 0) {
+      const hasWrist = graph.cameras.some((c) => c.name.toLowerCase().includes('wrist'));
+      if (!hasWrist && this.pipController.getView() === 'wrist') {
+        this.pipController.setView('third');
+      }
+    }
 
     this.renderModelPresetList();
   }
 
   private async fetchAndApplySceneGraph(urlPath: string, expectedHash?: string): Promise<void> {
+    if (expectedHash && expectedHash === this.inFlightSceneGraphHash) {
+      return;
+    }
     this.sceneFetchAbort?.abort();
     const abort = new AbortController();
     this.sceneFetchAbort = abort;
+    this.inFlightSceneGraphHash = expectedHash ?? null;
     try {
       const result = await this.apiClient.fetchSceneGraph(urlPath, expectedHash, abort.signal);
       if (abort.signal.aborted || !result) return;
-      this.applyLoadedSceneGraph(result.graph, true);
+      this.applyLoadedSceneGraph(result.graph, true, true);
       this.showToast(
         `Loaded SceneGraph: ${result.graph.scene_name} (${result.graph.joints.length} DoF${result.fromCache ? ' · cached' : ''})`,
         '--sem-policy-ok'
       );
     } catch {
       // Keep active fallback scene graph if server does not expose /api/scene-graph (0.1–0.3 server)
+    } finally {
+      if (this.sceneFetchAbort === abort) {
+        this.inFlightSceneGraphHash = null;
+      }
     }
   }
 
@@ -1259,19 +1315,22 @@ export class StudioController {
     this.applyDocumentAttributes();
 
     if (this.wsClient.isLiveConnected() && canExecuteWriteAction(this.viewMode)) {
+      this.resetTakeoverUiState();
+      this.livePoseFrame = null;
+      this.pipController.clearDecodedFrames();
       const res = await this.apiClient.loadPreset(preset.id);
       if (res.ok) {
-        if (res.scene_graph_url) {
-          await this.fetchAndApplySceneGraph(res.scene_graph_url, res.scene_graph_hash);
-        }
+        await this.fetchAndApplySceneGraph(res.scene_graph_url ?? '/api/scene-graph', res.scene_graph_hash);
         this.showToast(`Loaded live preset: ${preset.name}`, '--sem-policy-ok');
         return;
       }
+      this.showToast(`Preset load failed: ${res.error ?? 'error'}`, '--sem-alert');
+      return;
     }
 
     // Offline high-fidelity v0.2 SceneGraph preset switch
     const graph = getOfflineSceneGraphForPreset(preset.id);
-    this.applyLoadedSceneGraph(graph, true);
+    this.applyLoadedSceneGraph(graph, true, false);
     this.showToast(`Loaded ${preset.name} (Preview PBR SceneGraph)`, '--sem-human');
   }
 
@@ -1293,9 +1352,7 @@ export class StudioController {
         this.showToast(`Model load failed: ${res.error ?? 'unknown error'}`, '--sem-alert');
         return;
       }
-      if (res.scene_graph_url) {
-        await this.fetchAndApplySceneGraph(res.scene_graph_url, res.scene_graph_hash);
-      }
+      await this.fetchAndApplySceneGraph(res.scene_graph_url ?? '/api/scene-graph', res.scene_graph_hash);
       this.showToast(`Compiled & loaded ${files[0]!.name}`, '--sem-policy-ok');
       return;
     }
@@ -1650,6 +1707,24 @@ export class StudioController {
     this.currentMode = mode;
     this.overlays = { ...MODE_DEFAULT_OVERLAYS[mode] };
     this.tool = MODE_DEFAULT_TOOL[mode];
+    const presetForMode =
+      mode === 'A' ? 'physics_ramp' : mode === 'B' ? 'iso_flange_cad' : 'franka_panda';
+    this.activePresetId = presetForMode;
+
+    if (this.wsClient.isLiveConnected() && this.currentSceneGraphIsLive) {
+      this.applyDocumentAttributes();
+      this.viewport.setTool(this.tool);
+      this.viewport.setOverlays(this.overlays);
+      this.syncAllStaticUi();
+      const targetPreset =
+        this.availablePresets.find((p) => p.id === presetForMode) ??
+        BUILTIN_MODEL_PRESETS.find((p) => p.id === presetForMode);
+      if (targetPreset) {
+        void this.handleSelectModelPreset(targetPreset);
+      }
+      return;
+    }
+
     const targetScene = getSceneForMode(mode);
     if (targetScene.id !== this.currentScene.id) {
       this.switchScene(targetScene.id, false);
@@ -1661,12 +1736,7 @@ export class StudioController {
       this.syncAllStaticUi();
       this.viewport.resize();
     }
-    const presetForMode =
-      mode === 'A' ? 'physics_lab' : mode === 'B' ? 'iso9409_flange' : 'franka_panda';
-    this.activePresetId = presetForMode;
-    if (!this.wsClient.isLiveConnected()) {
-      this.applyLoadedSceneGraph(getOfflineSceneGraphForPreset(presetForMode), true);
-    }
+    this.applyLoadedSceneGraph(getOfflineSceneGraphForPreset(presetForMode), true, false);
     this.showToast(
       `Mode ${mode}: ${mode === 'A' ? 'Physics Lab' : mode === 'B' ? 'Structure Inspect' : 'Embodied Loop'}`
     );
@@ -1745,12 +1815,15 @@ export class StudioController {
         simulated: !isLive,
       });
       const branch = this.dagStore.recordTakeoverSpan(startS, endS, blendMs);
+      const handoffEntity = this.viewport.isSceneGraphActive()
+        ? (this.jointControlPanel.getSelectedIkTarget() || this.currentSceneGraph?.scene_id || 'arm')
+        : mapStudioEntityToNative('robot_arm', this.currentScene.id);
       this.wsClient.sendIntervention({
         action: 'takeover_handoff',
         branch: branch.id,
         at_step: this.wsClient.isLiveConnected() ? this.liveSimStep : this.dagStore.getCurrentStep(),
         actor: 'human:teleop_ik',
-        entity: mapStudioEntityToNative('robot_arm', this.currentScene.id),
+        entity: handoffEntity,
         payload: { blend_duration_ms: blendMs, reset_action_chunk: true },
       });
 
@@ -1845,6 +1918,8 @@ export class StudioController {
       diff,
       sceneGraph: this.currentSceneGraph,
       jointQpos: this.offlineJointQpos,
+      isLiveSceneGraph: this.currentSceneGraphIsLive,
+      bodyPosesF32: this.livePoseFrame?.decoded_body_poses ?? null,
     });
     const safeName = `${this.currentScene.id}-${activeBranch.id}.viewer.html`;
     downloadHtmlSnapshot(safeName, html);
@@ -2806,6 +2881,17 @@ export class StudioController {
         this.wsClient.getLatestJointTelemetry()
       );
       this.liveZOffsetM = adapted.zOffsetM;
+      if (this.viewport.isSceneGraphActive()) {
+        // In SceneGraph mode, geometry sits in true MuJoCo Z-up -> Three.js Y-up with zero vertical offset
+        return {
+          ...adapted.simFrame,
+          contacts: this.livePoseFrame.contacts.map((c) => ({
+            ...c,
+            point: [c.point[0], c.point[2], -c.point[1]] as Vec3,
+            normal: [c.normal[0], c.normal[2], -c.normal[1]] as Vec3,
+          })),
+        };
+      }
       return adapted.simFrame;
     }
     const dag = this.dagStore.getState();
@@ -2913,7 +2999,7 @@ export class StudioController {
         this.jointTelemetryPanel.update(jointFrame);
         this.q('#jointSourceTag').textContent = liveJoint
           ? `${jointFrame.joints.length}-DoF · LIVE WS`
-          : `${jointFrame.joints.length}-DoF · SO-ARM100`;
+          : `${jointFrame.joints.length}-DoF · ${this.currentSceneGraph?.scene_id ?? 'Preview'}`;
       }
     }
   }

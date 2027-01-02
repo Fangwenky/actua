@@ -608,7 +608,7 @@ export interface RobotCameraPipOptions {
 
 export const PIP_CAPSULE_WIDTH_PX = 220;
 export const PIP_CAPSULE_HEIGHT_PX = 30;
-export const PIP_EXPANDED_WIDTH_PX = 236;
+export const PIP_EXPANDED_WIDTH_PX = 268;
 export const PIP_EXPANDED_HEIGHT_PX = 166;
 
 interface DecodedFrameEntry {

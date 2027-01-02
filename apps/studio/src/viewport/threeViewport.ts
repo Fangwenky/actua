@@ -112,6 +112,38 @@ export function computeDragIkLiftHandleTransform(isMujocoZUp: boolean): {
   };
 }
 
+/**
+ * P2-2: Computes a compact adaptive world reference axis length from the loaded model's
+ * bounding sphere radius, clamped to `[0.12m, 0.32m]` so compact robots (e.g. SO-ARM100)
+ * do not have oversized axis lines piercing top viewport controls.
+ */
+export function computeAdaptiveAxisLength(boundsRadius: number): number {
+  if (!Number.isFinite(boundsRadius) || boundsRadius <= 0) return 0.24;
+  return Math.max(0.12, Math.min(0.32, Number((boundsRadius * 0.45).toFixed(3))));
+}
+
+/**
+ * P1-2: Pure render deduplication signature for on-demand dirty-flagged SceneGraph rendering.
+ * Includes `selectedIkTarget` and `eeQuatOverride` so switching IK targets or rotating the
+ * end-effector while paused always invalidates and redraws the viewport.
+ */
+export function computeSceneGraphRenderSig(input: {
+  takeoverActive: boolean;
+  isReadOnly?: boolean;
+  eePosOverride?: Vec3 | null;
+  eeQuatOverride?: Quat | null;
+  selectedIkTarget?: string | null;
+  step: number;
+  contactCount: number;
+  forces: boolean;
+  com: boolean;
+}): string {
+  const posStr = input.eePosOverride ? input.eePosOverride.map((v) => v.toFixed(4)).join(',') : '';
+  const quatStr = input.eeQuatOverride ? input.eeQuatOverride.map((v) => v.toFixed(4)).join(',') : '';
+  const targetStr = input.selectedIkTarget ?? '';
+  return `${input.takeoverActive ? 1 : 0}:${input.isReadOnly ? 1 : 0}:${targetStr}:${posStr}:${quatStr}:${input.step}:${input.contactCount}:${input.forces ? 1 : 0}:${input.com ? 1 : 0}`;
+}
+
 export interface PhysicsOverlayFlags {
   com: boolean;
   forces: boolean;
@@ -561,6 +593,9 @@ export class ThreeViewport {
 
   private resizeObserver: ResizeObserver | null = null;
   private webglReady = false;
+  private sceneDirty = true;
+  private shadowDirty = true;
+  private lastRenderSig = '';
 
   constructor(host: HTMLElement, impulseHudEl: HTMLElement | null, callbacks: ViewportCallbacks) {
     this.host = host;
@@ -724,6 +759,8 @@ export class ThreeViewport {
       renderer.toneMappingExposure = isLight ? PBR_EXPOSURE_LIGHT : PBR_EXPOSURE_DARK;
       renderer.shadowMap.enabled = true;
       renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      renderer.shadowMap.autoUpdate = false;
+      renderer.shadowMap.needsUpdate = true;
 
       // Zero-texture procedural studio IBL (SimDesigner §1.2)
       const pmremGenerator = new THREE.PMREMGenerator(renderer);
@@ -747,6 +784,9 @@ export class ThreeViewport {
       controls.maxPolarAngle = Math.PI * 0.495;
       controls.target.set(0, 0.24, 0);
       controls.update();
+      controls.addEventListener('change', () => {
+        this.sceneDirty = true;
+      });
       this.controls = controls;
 
       this.bindPointerEvents(renderer.domElement);
@@ -767,6 +807,13 @@ export class ThreeViewport {
     this.resizeObserver.observe(this.host);
   }
 
+  markDirty(updateShadow = false): void {
+    this.sceneDirty = true;
+    if (updateShadow) {
+      this.shadowDirty = true;
+    }
+  }
+
   resize(): void {
     if (!this.renderer) return;
     const w = Math.max(10, this.host.clientWidth);
@@ -774,6 +821,7 @@ export class ThreeViewport {
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h, false);
+    this.markDirty(false);
   }
 
   private buildFadingMetricGrid(): void {
@@ -794,11 +842,14 @@ export class ThreeViewport {
     this.gridGroup.add(gridLines);
   }
 
-  private buildAxes(): void {
+  private currentAxisLen = 0.28;
+
+  private buildAxes(axisLen = this.currentAxisLen): void {
     disposeObject3D(this.axesGroup);
     this.axesGroup.clear();
 
-    const len = 0.42;
+    const len = Math.max(0.12, Math.min(0.32, Number.isFinite(axisLen) ? axisLen : 0.28));
+    this.currentAxisLen = len;
     const makeAxis = (dir: Vec3, cssVarName: string, fallback: string) => {
       const color = new THREE.Color(readCssToken(cssVarName, fallback));
       const geo = new THREE.BufferGeometry().setFromPoints([
@@ -951,6 +1002,7 @@ export class ThreeViewport {
         item.mesh.scale.setScalar(1.0);
       }
     }
+    this.markDirty(false);
   }
 
   private initShadowPolicyPreview(): void {
@@ -1015,10 +1067,12 @@ export class ThreeViewport {
     this.updateDragIkLiftHandleOrientation(true);
 
     const box = this.sceneGraphRenderer.computeModelBoundingBox(true);
+    this.buildAxes(computeAdaptiveAxisLength(graph.bounds.radius));
     this.fitShadowCameraToBounds(box);
     if (autoFit) {
       this.fitView(false);
     }
+    this.markDirty(true);
   }
 
   isSceneGraphActive(): boolean {
@@ -1031,11 +1085,15 @@ export class ThreeViewport {
     if (eeSites) {
       this.sceneGraphRenderer.updateEeSites(eeSites);
     }
+    if (ok) {
+      this.markDirty(true);
+    }
     return ok;
   }
 
   setSceneGraphVisibilityFlags(flags: Partial<SceneGraphVisibilityFlags>): void {
     this.sceneGraphRenderer.setVisibilityFlags(flags);
+    this.markDirty(true);
   }
 
   getCameraQuaternion(): THREE.Quaternion {
@@ -1136,8 +1194,10 @@ export class ThreeViewport {
       this.camera.position.copy(toPos);
       this.controls.target.copy(toTarget);
       this.controls.update();
+      this.markDirty(false);
       return;
     }
+    this.markDirty(false);
     this.cameraAnim = {
       startMs: performance.now(),
       durationMs,
@@ -1156,6 +1216,7 @@ export class ThreeViewport {
     this.sceneGraphActive = false;
     this.sceneRoot.visible = false;
     this.entityGroup.visible = true;
+    this.buildAxes(0.28);
     if (this.dragIkGroup.parent !== this.scene) {
       this.scene.add(this.dragIkGroup);
     }
@@ -1229,6 +1290,7 @@ export class ThreeViewport {
     this.selectedEntityId = sceneDef.defaultSelectedEntity;
     this.resetCameraForScene(sceneDef.id);
     this.refreshSelectionStyles();
+    this.markDirty(true);
   }
 
   updateRampSlope(slopeDeg: number): void {
@@ -1327,6 +1389,7 @@ export class ThreeViewport {
       }
     }
     this.refreshSelectionStyles();
+    this.markDirty(true);
   }
 
   setTool(tool: ViewportTool): void {
@@ -1337,11 +1400,13 @@ export class ThreeViewport {
 
   setOverlays(flags: PhysicsOverlayFlags): void {
     this.overlays = { ...flags };
+    this.markDirty(false);
   }
 
   setSelectedEntity(entityId: string | null): void {
     this.selectedEntityId = entityId;
     this.refreshSelectionStyles();
+    this.markDirty(false);
   }
 
   setEntityVisibility(entityId: string, visible: boolean): void {
@@ -1554,14 +1619,47 @@ export class ThreeViewport {
       const ease = 1 - Math.pow(1 - rawT, 3);
       this.camera.position.lerpVectors(this.cameraAnim.fromPos, this.cameraAnim.toPos, ease);
       this.controls.target.lerpVectors(this.cameraAnim.fromTarget, this.cameraAnim.toTarget, ease);
+      this.markDirty(false);
       if (rawT >= 1) {
         this.cameraAnim = null;
       }
     }
 
     if (this.controls) this.controls.update();
-    if (this.renderer && this.webglReady) {
+
+    const sig = this.sceneGraphActive
+      ? computeSceneGraphRenderSig({
+          takeoverActive: options.takeoverActive,
+          isReadOnly: options.isReadOnly,
+          eePosOverride: options.eePosOverride,
+          eeQuatOverride: options.eeQuatOverride,
+          selectedIkTarget: options.selectedIkTarget,
+          step: options.activeFrame.step,
+          contactCount: options.activeFrame.contacts.length,
+          forces: this.overlays.forces,
+          com: this.overlays.com,
+        })
+      : '';
+    if (!this.sceneGraphActive || sig !== this.lastRenderSig) {
+      this.sceneDirty = true;
+      this.lastRenderSig = sig;
+    }
+
+    const needsRender =
+      !this.sceneGraphActive ||
+      this.sceneDirty ||
+      this.cameraAnim !== null ||
+      this.dragState !== null ||
+      this.dragIkState !== null ||
+      this.pulseRing !== null;
+
+    if (this.renderer && this.webglReady && needsRender) {
+      if (this.shadowDirty || !this.sceneGraphActive) {
+        this.renderer.shadowMap.needsUpdate = true;
+        this.shadowDirty = false;
+      }
       this.renderer.render(this.scene, this.camera);
+      this.sceneDirty = false;
     }
   }
 
@@ -1731,8 +1829,8 @@ export class ThreeViewport {
       }
     }
 
-    // Velocity vectors (pooled non-shared arrows)
-    if (this.overlays.vel) {
+    // Velocity vectors (skip legacy shifted bodies in SceneGraph mode)
+    if (this.overlays.vel && !this.sceneGraphActive) {
       for (const pose of activeBodies) {
         const speed = Math.hypot(pose.lin_vel[0], pose.lin_vel[1], pose.lin_vel[2]);
         if (speed < 0.04) continue;
@@ -1746,8 +1844,8 @@ export class ThreeViewport {
 
     this.resetPooledArrows();
 
-    // Trajectory ribbons
-    if (this.overlays.traj && activeTrail.length >= 2) {
+    // Trajectory ribbons (skip offline legacy replay ribbons when live SceneGraphRenderer is active)
+    if (this.overlays.traj && !this.sceneGraphActive && activeTrail.length >= 2) {
       const pts = activeTrail.map((p) => new THREE.Vector3(p[0], p[1], p[2]));
       const geo = new THREE.BufferGeometry().setFromPoints(pts);
       const trailColor =
@@ -1776,7 +1874,7 @@ export class ThreeViewport {
     }
 
     // Ghost displacement ruler line between primary baseline and active body
-    if (baselineFrame && this.currentScene) {
+    if (baselineFrame && !this.sceneGraphActive && this.currentScene) {
       const primary = this.currentScene.primaryDynamicEntity;
       const ab = activeBodies.find((b) => b.entity === primary);
       const bb = baselineFrame.bodies.find((b) => b.entity === primary);
@@ -1809,6 +1907,7 @@ export class ThreeViewport {
         const scale = 1 + p * 3.8;
         this.pulseRing.mesh.scale.set(scale, scale, 1);
         (this.pulseRing.mesh.material as THREE.MeshBasicMaterial).opacity = (1 - p) * 0.78;
+        this.markDirty(false);
       }
     }
   }
@@ -1819,6 +1918,7 @@ export class ThreeViewport {
     this.pulseRing.mesh.geometry.dispose();
     (this.pulseRing.mesh.material as THREE.Material).dispose();
     this.pulseRing = null;
+    this.markDirty(false);
   }
 
   private spawnPulseRing(pos: THREE.Vector3): void {
@@ -1835,6 +1935,7 @@ export class ThreeViewport {
     mesh.position.set(pos.x, Math.max(0.03, pos.y), pos.z);
     this.interactionGroup.add(mesh);
     this.pulseRing = { mesh, startMs: performance.now() };
+    this.markDirty(false);
   }
 
   private refreshSelectionStyles(): void {
@@ -1968,6 +2069,7 @@ export class ThreeViewport {
         }
         this.callbacks.onSelectEntity(picked.entityId);
         this.refreshSelectionStyles();
+        this.markDirty(false);
 
         if (isExportView) return;
 
@@ -2096,7 +2198,11 @@ export class ThreeViewport {
         const nextHover = picked?.entityId ?? null;
         if (nextHover !== this.hoveredEntityId) {
           this.hoveredEntityId = nextHover;
+          if (this.sceneGraphActive) {
+            this.sceneGraphRenderer.setHoveredBody(picked?.bodyId ?? null);
+          }
           this.refreshSelectionStyles();
+          this.markDirty(false);
         }
       },
       { signal }
@@ -2125,6 +2231,7 @@ export class ThreeViewport {
       if (this.controls) this.controls.enabled = true;
       this.host.classList.remove('dragging');
       this.callbacks.onInteractionStateChange?.(false, null);
+      this.markDirty(false);
       return;
     }
 
@@ -2138,6 +2245,7 @@ export class ThreeViewport {
     if (this.controls) this.controls.enabled = true;
     this.host.classList.remove('dragging');
     this.callbacks.onInteractionStateChange?.(false, null);
+    this.markDirty(false);
 
     const outcome = evaluateDragTermination({
       mode,
@@ -2315,6 +2423,7 @@ export class ThreeViewport {
     if (this.impulseHudEl) {
       this.impulseHudEl.classList.remove('visible');
     }
+    this.markDirty(false);
   }
 
   getLatestFrame(): SimFrame | null {

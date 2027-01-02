@@ -110,6 +110,19 @@ export function classifyPbrMaterial(
   const hsl = rgbToHsl(r, g, b);
   const chroma = Math.max(r, g, b) - Math.min(r, g, b);
 
+  // 0. Non-ground plane geom fallback -> matte studio surface (never metallic mirror)
+  if (geom.geom_type === 'plane') {
+    const planeColor = new THREE.Color(isLight ? '#E8EDF3' : '#161C26');
+    const mat = new THREE.MeshStandardMaterial({
+      color: planeColor,
+      roughness: 0.92,
+      metalness: 0.0,
+      transparent: isTransparent,
+      opacity: isTransparent ? a : 1.0,
+    });
+    return { kind: 'workbench_table', material: mat };
+  }
+
   // 1. Workbench / Table surface
   if (isTable) {
     const tableColor = new THREE.Color(isLight ? '#D8C7B0' : '#252C38');
@@ -569,28 +582,35 @@ export class SceneGraphRenderer {
       };
 
       if (geom.is_visual) {
-        // Infinite/ground planes are handled gracefully by ShadowMaterial + fading grid;
-        // still attach non-ground or finite visual planes cleanly with receiveShadow.
-        const classified = classifyPbrMaterial(geom, isLight);
-        this.ownedMaterials.add(classified.material);
-        rec.visualMaterials.push(classified.material);
+        // World ground planes (body 0 at z≈0) are rendered by ThreeViewport's theme-synced
+        // ShadowMaterial + 4-component fading metric grid; skip opaque duplicate planes to
+        // prevent z-fighting and metallic specular glare over the studio floor.
+        const isWorldGroundPlane =
+          geom.geom_type === 'plane' &&
+          geom.body_id === 0 &&
+          Math.abs(geom.local_pos[2]) < 0.002;
+        if (!isWorldGroundPlane) {
+          const classified = classifyPbrMaterial(geom, isLight);
+          this.ownedMaterials.add(classified.material);
+          rec.visualMaterials.push(classified.material);
 
-        const mesh = new THREE.Mesh(built.geometry, classified.material);
-        mesh.name = geom.name;
-        mesh.castShadow = geom.geom_type !== 'plane';
-        mesh.receiveShadow = true;
-        mesh.userData.pbrClass = classified.kind;
-        applyLocalTransform(mesh);
-        rec.visualGroup.add(mesh);
+          const mesh = new THREE.Mesh(built.geometry, classified.material);
+          mesh.name = geom.name;
+          mesh.castShadow = geom.geom_type !== 'plane';
+          mesh.receiveShadow = true;
+          mesh.userData.pbrClass = classified.kind;
+          applyLocalTransform(mesh);
+          rec.visualGroup.add(mesh);
 
-        // Optional wireframe topology overlay (only visible when Wire toggle is ON)
-        if (geom.geom_type !== 'plane' && this.topoWireMat) {
-          const wireGeo = new THREE.WireframeGeometry(built.geometry);
-          this.ownedGeometries.add(wireGeo);
-          const wire = new THREE.LineSegments(wireGeo, this.topoWireMat);
-          wire.name = `${geom.name}:wire`;
-          applyLocalTransform(wire);
-          rec.wireframeGroup.add(wire);
+          // Optional wireframe topology overlay (only visible when Wire toggle is ON)
+          if (geom.geom_type !== 'plane' && this.topoWireMat) {
+            const wireGeo = new THREE.WireframeGeometry(built.geometry);
+            this.ownedGeometries.add(wireGeo);
+            const wire = new THREE.LineSegments(wireGeo, this.topoWireMat);
+            wire.name = `${geom.name}:wire`;
+            applyLocalTransform(wire);
+            rec.wireframeGroup.add(wire);
+          }
         }
       }
 

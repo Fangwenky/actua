@@ -251,9 +251,9 @@ export function buildInterventionDiffExportCard(
   exportBtnRow.className = 'diff-export-btns';
 
   const formats: Array<{ format: DatasetExportFormat; label: string; testId: string }> = [
-    { format: 'lerobot', label: 'Export LeRobot', testId: 'btn-export-lerobot' },
-    { format: 'rlds', label: 'Export RLDS', testId: 'btn-export-rlds' },
-    { format: 'actuabundle', label: 'Export Bundle', testId: 'btn-export-bundle' },
+    { format: 'lerobot', label: 'LeRobot v2', testId: 'btn-export-lerobot' },
+    { format: 'rlds', label: 'RLDS', testId: 'btn-export-rlds' },
+    { format: 'actuabundle', label: 'Bundle', testId: 'btn-export-bundle' },
   ];
 
   for (const item of formats) {
